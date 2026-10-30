@@ -1,0 +1,12 @@
+id,name,department,role,location,email,annual_leave_days,salary_usd
+1,Alice Johnson,Engineering,Principal Software Engineer,San Francisco,alice@company.com,25,185000
+2,Bob Smith,Engineering,DevOps Lead,Remote - US,bob@company.com,20,160000
+3,Carol Danvers,Product,Director of Product,New York,carol@company.com,22,175000
+4,David Miller,Human Resources,HR Business Partner,London,david@company.com,28,95000
+5,Emma Watson,Marketing,Head of Growth,San Francisco,emma@company.com,20,140000
+6,Frank Castle,Security,Chief Information Security Officer,Remote - US,frank@company.com,25,190000
+7,Grace Hopper,Engineering,AI Research Scientist,New York,grace@company.com,25,180000
+8,Henry Cavill,Customer Support,Support Team Lead,London,henry@company.com,25,85000
+9,Iris West,Finance,Senior Financial Analyst,San Francisco,iris@company.com,20,120000
+10,Jack Reacher,Operations,Global Logistics Manager,Berlin,jack@company.com,30,130000
+

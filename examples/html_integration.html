@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GlobalChatbot — Demo Website</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      background: #FDFBF8;
+      color: #1E293B;
+      line-height: 1.6;
+    }
+    header {
+      background: #FFFFFF;
+      border-bottom: 1px solid #F2ECE4;
+      padding: 18px 40px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .logo {
+      font-size: 20px;
+      font-weight: 800;
+      color: #FF6A00;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      text-decoration: none;
+    }
+    .hero {
+      max-width: 900px;
+      margin: 80px auto;
+      padding: 0 24px;
+      text-align: center;
+    }
+    .badge {
+      display: inline-block;
+      padding: 6px 14px;
+      background: #FFF1E6;
+      color: #EA580C;
+      font-size: 13px;
+      font-weight: 600;
+      border-radius: 20px;
+      margin-bottom: 20px;
+    }
+    h1 {
+      font-size: 48px;
+      font-weight: 800;
+      line-height: 1.2;
+      color: #0F172A;
+      margin-bottom: 20px;
+      letter-spacing: -1px;
+    }
+    h1 span {
+      background: linear-gradient(135deg, #FF6A00, #FF5100);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    p.subtitle {
+      font-size: 18px;
+      color: #64748B;
+      max-width: 650px;
+      margin: 0 auto 36px;
+    }
+    .card {
+      background: #FFFFFF;
+      border: 1px solid #F2ECE4;
+      border-radius: 16px;
+      padding: 30px;
+      text-align: left;
+      box-shadow: 0 4px 20px rgba(0,0,0,0.04);
+      margin-top: 40px;
+    }
+    .card h2 {
+      font-size: 18px;
+      margin-bottom: 12px;
+      color: #1E293B;
+    }
+    pre {
+      background: #1E293B;
+      color: #F8FAFC;
+      padding: 16px 20px;
+      border-radius: 12px;
+      font-size: 13.5px;
+      overflow-x: auto;
+      line-height: 1.5;
+    }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  </style>
+</head>
+<body>
+  <header>
+    <a href="#" class="logo">⚡ GlobalChatbot</a>
+    <span style="font-size: 13px; color: #94A3B8;">Embedded Widget Live Demo</span>
+  </header>
+
+  <main class="hero">
+    <div class="badge">🚀 Production-Ready RAG Widget</div>
+    <h1>Instant AI Assistant for <span>Your Website</span></h1>
+    <p class="subtitle">
+      Click the orange chat button in the bottom-right corner to test the chatbot with our company knowledge base!
+    </p>
+
+    <div class="card">
+      <h2>One-Line Embed Code</h2>
+      <pre><code>&lt;script
+  src="http://localhost:8000/widget.js"
+  data-api-key="globalchatbot-default-key-change-me"
+  data-api-url="http://localhost:8000"
+  data-title="Company Assistant"
+  data-position="bottom-right"
+&gt;&lt;/script&gt;</code></pre>
+    </div>
+  </main>
+
+  <!-- 🤖 GlobalChatbot Widget with Warm Orange Theme -->
+  <script
+    src="http://localhost:8000/widget.js"
+    data-api-key="globalchatbot-default-key-change-me"
+    data-api-url="http://localhost:8000"
+    data-title="Company Assistant"
+    data-position="bottom-right"
+  ></script>
+</body>
+</html>

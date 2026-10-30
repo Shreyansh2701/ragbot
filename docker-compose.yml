@@ -1,0 +1,44 @@
+# ============================================================
+# GlobalChatbot — Docker Compose
+# Runs the chatbot API alongside a local Qdrant instance.
+# For development/self-hosted deployment.
+# ============================================================
+
+version: "3.9"
+
+services:
+  # --- Qdrant Vector Database ---
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: globalchatbot-qdrant
+    ports:
+      - "6333:6333"   # REST API
+      - "6334:6334"   # gRPC
+    volumes:
+      - qdrant_data:/qdrant/storage
+    environment:
+      - QDRANT__SERVICE__GRPC_PORT=6334
+    restart: unless-stopped
+
+  # --- GlobalChatbot API ---
+  chatbot:
+    build: .
+    container_name: globalchatbot-api
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      # Override Qdrant URL to point to the local container
+      # Comment these out if using Qdrant Cloud instead
+      - QDRANT_URL=http://qdrant:6333
+      - QDRANT_API_KEY=
+    volumes:
+      - ./knowledge:/app/knowledge
+    depends_on:
+      - qdrant
+    restart: unless-stopped
+
+volumes:
+  qdrant_data:
+    driver: local

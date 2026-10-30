@@ -1,0 +1,6 @@
+Employee recieves 24 paid leaves in a year.
+Employee work from office on Tuesday, Wednesday and Thursday.
+Employee work from home on Monday and Friday.
+Employee recieves Rs 5000 per month for gym reimbursement.
+Employee can claim Rs 1000 per month for internet
+Employee have a 90days notice period.

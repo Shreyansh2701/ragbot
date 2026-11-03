@@ -9,7 +9,7 @@ slowapi>=0.1.9
 # Database & Migrations
 sqlalchemy>=2.0.0
 alembic>=1.13.0
-psycopg2-binary>=2.9.9
+psycopg2-binary>=2.9.13
 tomli>=2.0.0;python_version<"3.11"
 
 # Auth & Cryptography

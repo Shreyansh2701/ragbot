@@ -81,11 +81,6 @@ from config import settings
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Create all tables (Alembic manages this in prod; this handles dev cold-starts)
-# ---------------------------------------------------------------------------
-Base.metadata.create_all(bind=engine)
-
-# ---------------------------------------------------------------------------
 # Rate limiter
 # ---------------------------------------------------------------------------
 limiter = Limiter(key_func=get_remote_address)
@@ -191,6 +186,10 @@ def _kb_vectors_count(kb: KnowledgeBase) -> int:
 @app.on_event("startup")
 async def on_startup():
     logger.info("GlobalChatbot API starting…")
+    try:
+        Base.metadata.create_all(bind=engine)
+    except Exception as exc:
+        logger.warning("Base.metadata.create_all: %s", exc)
     db = next(get_db())
     try:
         user_count = db.query(User).count()

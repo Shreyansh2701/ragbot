@@ -4,6 +4,7 @@ Loads all settings from environment variables and .env file with sensible defaul
 """
 
 import os
+import sys
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -13,6 +14,8 @@ if env_path.exists():
     load_dotenv(dotenv_path=env_path)
 else:
     load_dotenv()
+
+_DEFAULT_SENTINEL = "globalchatbot-default-key-change-me"
 
 
 class Settings:
@@ -37,7 +40,7 @@ class Settings:
     TOP_K: int = int(os.getenv("TOP_K", "5"))
 
     # --- API Configuration ---
-    API_KEY: str = os.getenv("API_KEY", "globalchatbot-default-key-change-me")
+    API_KEY: str = os.getenv("API_KEY", _DEFAULT_SENTINEL)
     ALLOWED_ORIGINS: str = os.getenv("ALLOWED_ORIGINS", "*")
     HOST: str = os.getenv("HOST", "0.0.0.0")
     PORT: int = int(os.getenv("PORT", "8000"))
@@ -49,3 +52,16 @@ class Settings:
 
 # Singleton settings instance
 settings = Settings()
+
+# Fail fast if the API key is unset or still holds the insecure default value.
+# This prevents the server from starting with an open or well-known secret.
+_api_key_value = settings.API_KEY.strip()
+if not _api_key_value or _api_key_value == _DEFAULT_SENTINEL:
+    print(
+        "FATAL: API_KEY is not configured or is still set to the insecure default.\n"
+        "Set a strong, unique secret in your .env file or environment:\n\n"
+        "  API_KEY=<your-secret-here>\n\n"
+        "Refusing to start.",
+        file=sys.stderr,
+    )
+    sys.exit(1)

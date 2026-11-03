@@ -14,6 +14,9 @@
   const POSITION = scriptTag?.getAttribute("data-position") || "bottom-right";
   const TITLE = scriptTag?.getAttribute("data-title") || "Chat with us";
   const THEME = scriptTag?.getAttribute("data-theme-color") || "#FF6A00";
+  let CURRENT_KB = scriptTag?.getAttribute("data-knowledge-base") || scriptTag?.getAttribute("data-collection") || "";
+  // data-allow-upload="true" enables in-widget document upload for end users
+  const ALLOW_UPLOAD = (scriptTag?.getAttribute("data-allow-upload") || "").toLowerCase() === "true";
 
   // --- Modern Orange Styles ---
   const STYLES = `
@@ -101,6 +104,14 @@
       font-weight: 700;
       letter-spacing: -0.2px;
       line-height: 1.2;
+    }
+    .gcb-header-kb {
+      font-size: 11px;
+      opacity: 0.88;
+      margin-top: 2px;
+      display: flex;
+      align-items: center;
+      gap: 4px;
     }
     .gcb-header-status {
       font-size: 12px;
@@ -233,6 +244,36 @@
       background: #FFFFFF;
       gap: 10px;
     }
+    #gcb-upload-btn {
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      border: 1.5px solid #E5E7EB;
+      background: #FDFBF9;
+      color: #6B7280;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      transition: all 0.2s;
+      font-size: 15px;
+    }
+    #gcb-upload-btn:hover {
+      border-color: #FF6A00;
+      color: #FF6A00;
+      background: #FFF7ED;
+    }
+    .gcb-msg.system {
+      align-self: center;
+      background: #FFF7ED;
+      color: #C2410C;
+      border: 1px dashed #FDBA74;
+      border-radius: 12px;
+      font-size: 12.5px;
+      padding: 7px 13px !important;
+      text-align: center;
+    }
     #gcb-input {
       flex: 1;
       border: 1.5px solid #E5E7EB;
@@ -292,48 +333,133 @@
     }
   `;
 
-  // --- Build DOM ---
+  // --- Build DOM safely (no innerHTML for any user/config-supplied value) ---
+
+  // Inject styles (STYLES is a static string defined above — no user data)
+  const styleEl = document.createElement("style");
+  styleEl.textContent = STYLES;
+
+  // Container
   const container = document.createElement("div");
   container.id = "gcb-widget-container";
+  container.appendChild(styleEl);
 
-  container.innerHTML = `
-    <style>${STYLES}</style>
-    <div id="gcb-chat-window">
-      <div id="gcb-header">
-        <div class="gcb-header-info">
-          <div>
-            <div class="gcb-header-title">${TITLE}</div>
-          </div>
-        </div>
-        <button id="gcb-close-btn" aria-label="Close">✕</button>
-      </div>
-      <div id="gcb-messages">
-        <div class="gcb-msg-row bot">
-          <div class="gcb-avatar-small">🤖</div>
-          <div class="gcb-msg bot">Hello! How can I help you today?</div>
-        </div>
-      </div>
-      <div id="gcb-input-area">
-        <textarea id="gcb-input" placeholder="Type a message..." rows="1"></textarea>
-        <button id="gcb-send-btn" aria-label="Send">
-          <svg viewBox="0 0 24 24"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
-        </button>
-      </div>
-    </div>
-    <button id="gcb-toggle-btn" aria-label="Open chat">
-      <svg viewBox="0 0 24 24"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H6l-2 2V4h16v12z"/></svg>
-    </button>
-  `;
+  // --- Chat window ---
+  const chatWindow = document.createElement("div");
+  chatWindow.id = "gcb-chat-window";
 
+  // Header
+  const header = document.createElement("div");
+  header.id = "gcb-header";
+
+  const headerInfo = document.createElement("div");
+  headerInfo.className = "gcb-header-info";
+
+  const headerTextWrap = document.createElement("div");
+
+  const headerTitle = document.createElement("div");
+  headerTitle.className = "gcb-header-title";
+  headerTitle.textContent = TITLE;       // safe: textContent; TITLE comes from data-attribute
+
+  headerTextWrap.appendChild(headerTitle);
+
+  // Optional KB label
+  if (CURRENT_KB) {
+    const kbRow = document.createElement("div");
+    kbRow.className = "gcb-header-kb";
+    const kbIcon = document.createElement("span");
+    kbIcon.textContent = "📚";
+    const kbLabel = document.createElement("span");
+    kbLabel.id = "gcb-kb-label";
+    kbLabel.textContent = CURRENT_KB;   // safe: textContent
+    kbRow.appendChild(kbIcon);
+    kbRow.appendChild(kbLabel);
+    headerTextWrap.appendChild(kbRow);
+  }
+
+  headerInfo.appendChild(headerTextWrap);
+
+  const closeBtn = document.createElement("button");
+  closeBtn.id = "gcb-close-btn";
+  closeBtn.setAttribute("aria-label", "Close");
+  closeBtn.textContent = "✕";
+
+  header.appendChild(headerInfo);
+  header.appendChild(closeBtn);
+
+  // Messages area
+  const messagesDiv = document.createElement("div");
+  messagesDiv.id = "gcb-messages";
+
+  // Initial bot greeting (static — no user data)
+  const greetRow = document.createElement("div");
+  greetRow.className = "gcb-msg-row bot";
+  const greetAvatar = document.createElement("div");
+  greetAvatar.className = "gcb-avatar-small";
+  greetAvatar.textContent = "🤖";
+  const greetBubble = document.createElement("div");
+  greetBubble.className = "gcb-msg bot";
+  greetBubble.textContent = "Hello! How can I help you today?";
+  greetRow.appendChild(greetAvatar);
+  greetRow.appendChild(greetBubble);
+  messagesDiv.appendChild(greetRow);
+
+  // Input area
+  const inputArea = document.createElement("div");
+  inputArea.id = "gcb-input-area";
+
+  if (ALLOW_UPLOAD) {
+    const uploadLabel = document.createElement("label");
+    uploadLabel.id = "gcb-upload-btn";
+    uploadLabel.title = "Upload a document into this knowledge base";
+
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.id = "gcb-file-input";
+    fileInput.style.display = "none";
+    fileInput.accept = ".csv,.pdf,.docx,.txt,.md";
+
+    uploadLabel.appendChild(fileInput);
+    uploadLabel.appendChild(document.createTextNode("📎"));
+    inputArea.appendChild(uploadLabel);
+  }
+
+  const inputEl = document.createElement("textarea");
+  inputEl.id = "gcb-input";
+  inputEl.placeholder = "Type a message...";
+  inputEl.rows = 1;
+
+  const sendBtn = document.createElement("button");
+  sendBtn.id = "gcb-send-btn";
+  sendBtn.setAttribute("aria-label", "Send");
+  const sendSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  sendSvg.setAttribute("viewBox", "0 0 24 24");
+  const sendPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  sendPath.setAttribute("d", "M2.01 21L23 12 2.01 3 2 10l15 2-15 2z");
+  sendSvg.appendChild(sendPath);
+  sendBtn.appendChild(sendSvg);
+
+  inputArea.appendChild(inputEl);
+  inputArea.appendChild(sendBtn);
+
+  chatWindow.appendChild(header);
+  chatWindow.appendChild(messagesDiv);
+  chatWindow.appendChild(inputArea);
+
+  // --- Toggle button ---
+  const toggleBtn = document.createElement("button");
+  toggleBtn.id = "gcb-toggle-btn";
+  toggleBtn.setAttribute("aria-label", "Open chat");
+  const toggleSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  toggleSvg.setAttribute("viewBox", "0 0 24 24");
+  const togglePath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  togglePath.setAttribute("d", "M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H6l-2 2V4h16v12z");
+  toggleSvg.appendChild(togglePath);
+  toggleBtn.appendChild(toggleSvg);
+
+  container.appendChild(chatWindow);
+  container.appendChild(toggleBtn);
   document.body.appendChild(container);
-
-  // --- References ---
-  const chatWindow = document.getElementById("gcb-chat-window");
-  const toggleBtn = document.getElementById("gcb-toggle-btn");
-  const closeBtn = document.getElementById("gcb-close-btn");
-  const messagesDiv = document.getElementById("gcb-messages");
-  const inputEl = document.getElementById("gcb-input");
-  const sendBtn = document.getElementById("gcb-send-btn");
 
   // --- Toggle chat ---
   toggleBtn.addEventListener("click", () => {
@@ -345,6 +471,38 @@
   });
   closeBtn.addEventListener("click", () => chatWindow.classList.remove("open"));
 
+  // --- Upload handler (when data-allow-upload="true") ---
+  if (ALLOW_UPLOAD) {
+    const fileInput = document.getElementById("gcb-file-input");
+    fileInput && fileInput.addEventListener("change", async () => {
+      const file = fileInput.files[0];
+      if (!file) return;
+      fileInput.value = "";
+
+      const kb = CURRENT_KB || "default";
+      // addSystemMessage uses textContent — safe against XSS
+      addSystemMessage(`⏳ Uploading "${file.name}" into knowledge base "${kb}"…`);
+
+      const form = new FormData();
+      form.append("file", file);
+      form.append("knowledge_base", kb);
+
+      try {
+        const res = await fetch(`${API_URL}/upload`, {
+          method: "POST",
+          headers: { "X-API-Key": API_KEY },
+          body: form,
+        });
+        if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
+        const data = await res.json();
+        // data.file is server-returned — safe via textContent in addSystemMessage
+        addSystemMessage(`✅ "${data.file}" indexed — ${data.chunks} chunks added to "${data.knowledge_base || kb}".`);
+      } catch (err) {
+        addSystemMessage(`❌ Upload failed: ${err.message}`);
+      }
+    });
+  }
+
   // --- Send message ---
   async function sendMessage() {
     const query = inputEl.value.trim();
@@ -354,25 +512,39 @@
     inputEl.value = "";
     sendBtn.disabled = true;
 
-    // Show typing indicator
+    // Show typing indicator — built with DOM methods, no innerHTML
     const typing = document.createElement("div");
     typing.className = "gcb-msg-row bot";
     typing.id = "gcb-current-typing";
-    typing.innerHTML = `
-      <div class="gcb-avatar-small">🤖</div>
-      <div class="gcb-typing"><span></span><span></span><span></span></div>
-    `;
+
+    const typingAvatar = document.createElement("div");
+    typingAvatar.className = "gcb-avatar-small";
+    typingAvatar.textContent = "🤖";
+
+    const typingDots = document.createElement("div");
+    typingDots.className = "gcb-typing";
+    typingDots.appendChild(document.createElement("span"));
+    typingDots.appendChild(document.createElement("span"));
+    typingDots.appendChild(document.createElement("span"));
+
+    typing.appendChild(typingAvatar);
+    typing.appendChild(typingDots);
     messagesDiv.appendChild(typing);
     scrollToBottom();
 
     try {
+      const payload = { query };
+      if (CURRENT_KB) {
+        payload.knowledge_base = CURRENT_KB;
+      }
+
       const res = await fetch(`${API_URL}/chat`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "X-API-Key": API_KEY,
         },
-        body: JSON.stringify({ query }),
+        body: JSON.stringify(payload),
       });
 
       const typingEl = document.getElementById("gcb-current-typing");
@@ -400,16 +572,41 @@
     row.className = `gcb-msg-row ${role}`;
     
     if (role === "bot") {
-      row.innerHTML = `
-        <div class="gcb-avatar-small">🤖</div>
-        <div class="gcb-msg bot"></div>
-      `;
-      row.querySelector(".gcb-msg").textContent = content;
+      const avatar = document.createElement("div");
+      avatar.className = "gcb-avatar-small";
+      avatar.textContent = "🤖";
+
+      const bubble = document.createElement("div");
+      bubble.className = "gcb-msg bot";
+      bubble.textContent = content;      // safe: textContent
+
+      row.appendChild(avatar);
+      row.appendChild(bubble);
     } else {
-      row.innerHTML = `<div class="gcb-msg user"></div>`;
-      row.querySelector(".gcb-msg").textContent = content;
+      const bubble = document.createElement("div");
+      bubble.className = "gcb-msg user";
+      bubble.textContent = content;      // safe: textContent
+      row.appendChild(bubble);
     }
 
+    messagesDiv.appendChild(row);
+    scrollToBottom();
+  }
+
+  /**
+   * Display a system/status message (upload progress, errors, etc.).
+   * Uses textContent so that server-returned filenames, KB names, and error
+   * messages cannot inject HTML or execute scripts.
+   */
+  function addSystemMessage(text) {
+    const row = document.createElement("div");
+    row.className = "gcb-msg-row";
+
+    const bubble = document.createElement("div");
+    bubble.className = "gcb-msg system";
+    bubble.textContent = text;           // safe: textContent
+
+    row.appendChild(bubble);
     messagesDiv.appendChild(row);
     scrollToBottom();
   }
@@ -425,4 +622,18 @@
       sendMessage();
     }
   });
+
+  // --- Public Runtime API ---
+  // Allows the embedding page to change the knowledge base dynamically:
+  //   window.GlobalChatbot.setKnowledgeBase("new_kb_name");
+  window.GlobalChatbot = window.GlobalChatbot || {};
+  window.GlobalChatbot.setKnowledgeBase = function(name) {
+    CURRENT_KB = name || "";
+    // Update the KB label in the header safely via textContent
+    const label = document.getElementById("gcb-kb-label");
+    if (label) label.textContent = CURRENT_KB;
+    // Announce the switch — addSystemMessage uses textContent, so safe
+    addSystemMessage(`📚 Knowledge base switched to: ${CURRENT_KB || "default"}`);
+  };
+  window.GlobalChatbot.getKnowledgeBase = function() { return CURRENT_KB; };
 })();

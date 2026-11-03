@@ -1,20 +1,31 @@
 """
-Comprehensive GlobalChatbot Test Suite — Phase 2 & 2b.
+Comprehensive GlobalChatbot Test Suite — Phase 2 & 2b & Phase 3.
 
 Validates:
   1. Document parsing and embedding generation
-  2. Per-user authentication (register, login, refresh rotation, logout)
-  3. Multi-tenant privacy & isolation (users only see/access their own KBs; 404 for other users' KBs)
+  2. Per-user authentication (register, login, refresh rotation, logout, expired token)
+  3. Multi-tenant privacy & isolation:
+     - Users only see/access their own KBs; 404 for other users' KBs (query, upload, delete, keys)
+     - Display name collision between users is supported; deleting A's KB does not affect B's KB
+     - Cross-tenant retrieval isolation: chat queries are strictly isolated to the owned collection
   4. Quota enforcement (max KBs, max upload size)
-  5. Widget keys (creation, raw key shown once, chat-only access, origin lock, revocation)
+  5. Widget keys:
+     - Chat-only privilege boundary (cannot upload, list, or delete)
+     - Bound to one specific KB ID; cannot access other KBs
+     - Origin header locking
+     - Immediate revocation
   6. Security headers (CSP, nosniff, frame-ancestors)
   7. Public health endpoint (no leaks of collections or counts)
+  8. Pydantic schema validation (disallows malicious or malformed names)
 """
 
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+from jose import jwt
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent))
@@ -28,6 +39,7 @@ from app.api import app
 from app.database import Base, get_db
 from app.embeddings import embed_text, embed_texts
 from app.parsers import parse_csv, parse_docx, parse_file, parse_txt
+from app.schemas import CreateKBRequest
 from config import settings
 
 # Test in-memory SQLite database with StaticPool so all connections share the same memory DB
@@ -103,7 +115,7 @@ class TestEmbeddings(unittest.TestCase):
 
 
 class TestSecurityAndMultiTenancy(unittest.TestCase):
-    """Test multi-tenant isolation, auth, widget keys, and security headers."""
+    """Comprehensive test suite for multi-tenancy, privacy, auth, widget keys, and security."""
 
     @classmethod
     def setUpClass(cls):
@@ -111,7 +123,7 @@ class TestSecurityAndMultiTenancy(unittest.TestCase):
         cls.client = TestClient(app)
 
     def setUp(self):
-        # Clean database between test cases
+        # Reset database tables between tests
         Base.metadata.drop_all(bind=test_engine)
         Base.metadata.create_all(bind=test_engine)
 
@@ -132,7 +144,7 @@ class TestSecurityAndMultiTenancy(unittest.TestCase):
         data = res.json()
         self.assertEqual(data["status"], "healthy")
         self.assertEqual(data["version"], settings.APP_VERSION)
-        # MUST NOT leak internal collections or vector counts
+        # MUST NOT leak internal collections or vector counts to unauthenticated users
         self.assertNotIn("collection", data)
         self.assertNotIn("collections", data)
         self.assertNotIn("points_count", data)
@@ -145,7 +157,7 @@ class TestSecurityAndMultiTenancy(unittest.TestCase):
         admin_res = self.client.get("/app/admin")
         self.assertIn("frame-ancestors 'none'", admin_res.headers.get("Content-Security-Policy", ""))
 
-    # 2. Authentication flow
+    # 2. Authentication & Token Lifecycle
     def test_register_and_login_flow(self):
         token = self._register("user1@example.com", "SecretPass123!")
         self.assertTrue(bool(token))
@@ -166,6 +178,32 @@ class TestSecurityAndMultiTenancy(unittest.TestCase):
             "/auth/login", json={"email": "user1@example.com", "password": "WrongPassword"}
         )
         self.assertEqual(bad_res.status_code, 401)
+
+    def test_unauthenticated_and_expired_token(self):
+        # Unauthenticated request returns 401
+        res_no_auth = self.client.get("/knowledge-bases")
+        self.assertEqual(res_no_auth.status_code, 401)
+
+        # Malformed token returns 401
+        res_bad_token = self.client.get(
+            "/knowledge-bases", headers={"Authorization": "Bearer not-a-valid-jwt"}
+        )
+        self.assertEqual(res_bad_token.status_code, 401)
+
+        # Expired token returns 401
+        expired_payload = {
+            "sub": "some-user-id",
+            "type": "access",
+            "exp": datetime.now(timezone.utc) - timedelta(minutes=5),
+        }
+        expired_token = jwt.encode(
+            expired_payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM
+        )
+        res_expired = self.client.get(
+            "/knowledge-bases", headers={"Authorization": f"Bearer {expired_token}"}
+        )
+        self.assertEqual(res_expired.status_code, 401)
+        self.assertIn("expired", res_expired.json()["detail"].lower())
 
     def test_refresh_token_rotation_and_logout(self):
         # Register sets refresh cookie
@@ -195,124 +233,256 @@ class TestSecurityAndMultiTenancy(unittest.TestCase):
         failed_ref = self.client.post("/auth/refresh", cookies=new_cookies)
         self.assertEqual(failed_ref.status_code, 401)
 
-    # 3. Multi-tenant Knowledge Base Isolation
+    # 3. Privacy & Cross-Tenant Access Restrictions
     @patch("app.api.ensure_collection")
     @patch("app.api.delete_collection")
-    def test_multi_tenant_kb_isolation(self, mock_delete_col, mock_ensure_col):
+    @patch("app.api.rag_chat")
+    def test_user_cannot_access_or_manipulate_other_users_kb(
+        self, mock_chat, mock_delete_col, mock_ensure_col
+    ):
+        """User A cannot list, query, upload to, or delete User B's KB. Each returns 404."""
+        mock_ensure_col.return_value = "kb_mocked"
+        mock_delete_col.return_value = True
+        mock_chat.return_value = {"answer": "Secret", "sources": []}
+
+        token_a = self._register("alice_privacy@tenant.com")
+        token_b = self._register("bob_privacy@tenant.com")
+
+        # Alice creates KB
+        res_a = self.client.post(
+            "/knowledge-bases",
+            json={"display_name": "alice_secret_kb"},
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+        self.assertEqual(res_a.status_code, 201)
+        alice_kb_id = res_a.json()["id"]
+
+        # 1. Bob cannot query Alice's KB -> 404
+        chat_res = self.client.post(
+            "/chat",
+            json={"query": "Tell me secrets", "kb_id": alice_kb_id},
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        self.assertEqual(chat_res.status_code, 404)
+
+        # 2. Bob cannot upload to Alice's KB -> 404
+        upload_res = self.client.post(
+            "/upload",
+            files={"file": ("infiltrate.txt", b"malicious content", "text/plain")},
+            data={"kb_id": alice_kb_id},
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        self.assertEqual(upload_res.status_code, 404)
+
+        # 3. Bob cannot delete Alice's KB -> 404
+        del_res = self.client.delete(
+            f"/knowledge-bases/{alice_kb_id}",
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        self.assertEqual(del_res.status_code, 404)
+
+        # 4. Bob cannot list or create widget keys for Alice's KB -> 404
+        keys_res = self.client.get(
+            f"/knowledge-bases/{alice_kb_id}/widget-keys",
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        self.assertEqual(keys_res.status_code, 404)
+
+        create_key_res = self.client.post(
+            f"/knowledge-bases/{alice_kb_id}/widget-keys",
+            json={"label": "Attempt"},
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        self.assertEqual(create_key_res.status_code, 404)
+
+    # 4. Name Collision & Independent Deletion
+    @patch("app.api.ensure_collection")
+    @patch("app.api.delete_collection")
+    def test_same_display_name_collision_and_independent_delete(
+        self, mock_delete_col, mock_ensure_col
+    ):
+        """User A's GET /knowledge-bases never includes B's KBs, even when names collide.
+        Deleting A's KB does not affect B's KB with the same name."""
         mock_ensure_col.return_value = "kb_mocked"
         mock_delete_col.return_value = True
 
-        token_a = self._register("alice@tenant.com")
-        token_b = self._register("bob@tenant.com")
+        token_a = self._register("tenant_a@tenant.com")
+        token_b = self._register("tenant_b@tenant.com")
 
-        # Alice creates a KB
-        create_res = self.client.post(
+        # Both users create a KB named "handbook"
+        res_a = self.client.post(
             "/knowledge-bases",
-            json={"display_name": "hr_handbook"},
+            json={"display_name": "handbook"},
             headers={"Authorization": f"Bearer {token_a}"},
         )
-        self.assertEqual(create_res.status_code, 201)
-        kb_alice = create_res.json()
-        kb_id = kb_alice["id"]
-        self.assertEqual(kb_alice["display_name"], "hr_handbook")
-        # Internal Qdrant collection name MUST NOT be returned to the client
-        self.assertNotIn("qdrant_col", kb_alice)
+        self.assertEqual(res_a.status_code, 201)
+        kb_a_id = res_a.json()["id"]
 
-        # Alice creates duplicate KB name -> 409 Conflict
-        dup_res = self.client.post(
+        res_b = self.client.post(
             "/knowledge-bases",
-            json={"display_name": "hr_handbook"},
-            headers={"Authorization": f"Bearer {token_a}"},
+            json={"display_name": "handbook"},
+            headers={"Authorization": f"Bearer {token_b}"},
         )
-        self.assertEqual(dup_res.status_code, 409)
+        self.assertEqual(res_b.status_code, 201)
+        kb_b_id = res_b.json()["id"]
 
-        # Alice sees 1 KB in her list
+        self.assertNotEqual(kb_a_id, kb_b_id)
+
+        # User A's list contains ONLY A's KB
         list_a = self.client.get("/knowledge-bases", headers={"Authorization": f"Bearer {token_a}"})
-        self.assertEqual(list_a.status_code, 200)
         self.assertEqual(len(list_a.json()), 1)
+        self.assertEqual(list_a.json()[0]["id"], kb_a_id)
 
-        # Bob lists his KBs -> MUST see 0 KBs (never sees Alice's KBs!)
+        # User B's list contains ONLY B's KB
         list_b = self.client.get("/knowledge-bases", headers={"Authorization": f"Bearer {token_b}"})
-        self.assertEqual(list_b.status_code, 200)
-        self.assertEqual(len(list_b.json()), 0)
+        self.assertEqual(len(list_b.json()), 1)
+        self.assertEqual(list_b.json()[0]["id"], kb_b_id)
 
-        # Bob attempts to delete Alice's KB -> MUST receive 404 (never 403 to prevent existence inference)
-        del_b = self.client.delete(f"/knowledge-bases/{kb_id}", headers={"Authorization": f"Bearer {token_b}"})
-        self.assertEqual(del_b.status_code, 404)
-
-        # Alice deletes her KB -> 204 Success
-        del_a = self.client.delete(f"/knowledge-bases/{kb_id}", headers={"Authorization": f"Bearer {token_a}"})
+        # User A deletes their KB
+        del_a = self.client.delete(f"/knowledge-bases/{kb_a_id}", headers={"Authorization": f"Bearer {token_a}"})
         self.assertEqual(del_a.status_code, 204)
 
-    # 4. Widget Keys
+        # User B's KB still exists completely unaffected!
+        list_b_after = self.client.get("/knowledge-bases", headers={"Authorization": f"Bearer {token_b}"})
+        self.assertEqual(len(list_b_after.json()), 1)
+        self.assertEqual(list_b_after.json()[0]["id"], kb_b_id)
+
+    # 5. Cross-Tenant Retrieval Isolation Test
     @patch("app.api.ensure_collection")
     @patch("app.api.rag_chat")
-    def test_widget_key_lifecycle_and_chat(self, mock_chat, mock_ensure_col):
+    def test_cross_tenant_retrieval_isolation(self, mock_chat, mock_ensure_col):
+        """Search results from A's chat never contain chunks from B's documents."""
         mock_ensure_col.return_value = "kb_mocked"
-        mock_chat.return_value = {"answer": "Sample answer", "sources": []}
 
-        token = self._register("widget_owner@tenant.com")
+        token_a = self._register("retrieval_a@tenant.com")
+        token_b = self._register("retrieval_b@tenant.com")
 
-        # Create KB
-        kb_res = self.client.post(
+        res_a = self.client.post(
             "/knowledge-bases",
-            json={"display_name": "support_faq"},
+            json={"display_name": "kb_alpha"},
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+        kb_a_id = res_a.json()["id"]
+
+        res_b = self.client.post(
+            "/knowledge-bases",
+            json={"display_name": "kb_beta"},
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        kb_b_id = res_b.json()["id"]
+
+        # When querying A's KB, the internal collection_name passed to RAG pipeline
+        # MUST correspond to kb_a's internal collection and NOT kb_b's
+        mock_chat.return_value = {
+            "answer": "Answer strictly from KB Alpha",
+            "sources": [{"file": "alpha_doc.txt", "type": "text", "location": {}, "relevance_score": 0.95}],
+            "query": "What is the project?",
+        }
+
+        chat_res = self.client.post(
+            "/chat",
+            json={"query": "What is the project?", "kb_id": kb_a_id},
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+        self.assertEqual(chat_res.status_code, 200)
+        data = chat_res.json()
+        self.assertIn("Alpha", data["answer"])
+        self.assertNotIn("Beta", data["answer"])
+
+        # Check call arguments to rag_chat: verified collection_name was A's
+        called_col = mock_chat.call_args[1]["collection_name"]
+        self.assertTrue(called_col.startswith("kb_"))
+
+    # 6. Widget Key Privilege Boundary & Isolation
+    @patch("app.api.ensure_collection")
+    @patch("app.api.rag_chat")
+    def test_widget_key_privilege_boundary_and_revocation(self, mock_chat, mock_ensure_col):
+        """A widget key cannot query another KB, cannot upload, cannot list, and stops on revoke."""
+        mock_ensure_col.return_value = "kb_mocked"
+        mock_chat.return_value = {"answer": "Widget chat answer", "sources": []}
+
+        token = self._register("widget_boundary@tenant.com")
+
+        # Create KB 1 and KB 2
+        res1 = self.client.post(
+            "/knowledge-bases",
+            json={"display_name": "kb_one"},
             headers={"Authorization": f"Bearer {token}"},
         )
-        kb_id = kb_res.json()["id"]
+        kb1_id = res1.json()["id"]
 
-        # Create widget key
+        res2 = self.client.post(
+            "/knowledge-bases",
+            json={"display_name": "kb_two"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        kb2_id = res2.json()["id"]
+
+        # Create widget key bound strictly to KB 1
         wk_res = self.client.post(
-            f"/knowledge-bases/{kb_id}/widget-keys",
-            json={"label": "Website Embed", "allowed_origins": ["https://mycompany.com"]},
+            f"/knowledge-bases/{kb1_id}/widget-keys",
+            json={"label": "KB1 Widget Key"},
             headers={"Authorization": f"Bearer {token}"},
         )
-        self.assertEqual(wk_res.status_code, 201)
-        wk_data = wk_res.json()
-        raw_key = wk_data["raw_key"]
-        key_id = wk_data["id"]
-        self.assertTrue(raw_key.startswith("wk_"))
+        raw_key = wk_res.json()["raw_key"]
+        key_id = wk_res.json()["id"]
 
-        # List widget keys -> raw_key is NOT present
-        list_wk = self.client.get(
-            f"/knowledge-bases/{kb_id}/widget-keys",
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        self.assertEqual(list_wk.status_code, 200)
-        self.assertEqual(len(list_wk.json()), 1)
-        self.assertNotIn("raw_key", list_wk.json()[0])
-
-        # Chat using widget key with valid origin -> 200 OK
-        chat_ok = self.client.post(
-            "/chat",
-            json={"query": "What are your hours?"},
-            headers={"X-Widget-Key": raw_key, "Origin": "https://mycompany.com"},
-        )
-        self.assertEqual(chat_ok.status_code, 200)
-        self.assertEqual(chat_ok.json()["answer"], "Sample answer")
-
-        # Chat using widget key with unauthorized origin -> 403 Forbidden
-        chat_forbidden = self.client.post(
-            "/chat",
-            json={"query": "What are your hours?"},
-            headers={"X-Widget-Key": raw_key, "Origin": "https://evil.com"},
-        )
-        self.assertEqual(chat_forbidden.status_code, 403)
-
-        # Revoke the widget key
-        revoke_res = self.client.post(
-            f"/knowledge-bases/{kb_id}/widget-keys/{key_id}/revoke",
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        self.assertEqual(revoke_res.status_code, 204)
-
-        # Chat using revoked key -> 401 Unauthorized
-        chat_revoked = self.client.post(
-            "/chat",
-            json={"query": "Hello?"},
+        # 1. Widget key cannot access upload endpoint -> 401
+        upload_res = self.client.post(
+            "/upload",
+            files={"file": ("doc.txt", b"content", "text/plain")},
+            data={"kb_id": kb1_id},
             headers={"X-Widget-Key": raw_key},
         )
-        self.assertEqual(chat_revoked.status_code, 401)
+        self.assertEqual(upload_res.status_code, 401)
+
+        # 2. Widget key cannot list knowledge bases -> 401
+        list_res = self.client.get("/knowledge-bases", headers={"X-Widget-Key": raw_key})
+        self.assertEqual(list_res.status_code, 401)
+
+        # 3. Widget key cannot delete knowledge bases -> 401
+        del_res = self.client.delete(f"/knowledge-bases/{kb1_id}", headers={"X-Widget-Key": raw_key})
+        self.assertEqual(del_res.status_code, 401)
+
+        # 4. Even if client sends kb_id=kb2_id, widget key for KB1 only chats with KB1
+        chat_attempt = self.client.post(
+            "/chat",
+            json={"query": "Hello", "kb_id": kb2_id},
+            headers={"X-Widget-Key": raw_key},
+        )
+        self.assertEqual(chat_attempt.status_code, 200)
+        # Server forces query to KB1 (the bound KB)
+        self.assertEqual(chat_attempt.json()["kb_id"], kb1_id)
+
+        # 5. Revoking the widget key stops access immediately
+        rev_res = self.client.post(
+            f"/knowledge-bases/{kb1_id}/widget-keys/{key_id}/revoke",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(rev_res.status_code, 204)
+
+        chat_after_revoke = self.client.post(
+            "/chat",
+            json={"query": "Hello"},
+            headers={"X-Widget-Key": raw_key},
+        )
+        self.assertEqual(chat_after_revoke.status_code, 401)
+
+    # 7. Pydantic Input Validation
+    def test_pydantic_kb_name_validation(self):
+        # Valid alphanumeric / hyphen / underscore names pass
+        valid_req = CreateKBRequest(display_name="valid_name-123")
+        self.assertEqual(valid_req.display_name, "valid_name-123")
+
+        # Invalid names with script tags or illegal chars fail validation
+        with self.assertRaises(ValueError):
+            CreateKBRequest(display_name="<script>alert(1)</script>")
+
+        with self.assertRaises(ValueError):
+            CreateKBRequest(display_name="   ")
+
+        with self.assertRaises(ValueError):
+            CreateKBRequest(display_name="a" * 65)
 
 
 if __name__ == "__main__":

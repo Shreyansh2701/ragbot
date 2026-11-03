@@ -53,13 +53,13 @@ class CreateKBRequest(BaseModel):
     @field_validator("display_name")
     @classmethod
     def validate_name(cls, v: str) -> str:
-        cleaned = re.sub(r"[^a-zA-Z0-9_\-]", "_", v.strip()).strip("_")
-        if not cleaned or not _KB_NAME_RE.match(cleaned):
+        val = v.strip()
+        if not val or not _KB_NAME_RE.match(val):
             raise ValueError(
                 "Knowledge base name must start with a letter or digit and contain "
-                "only letters, digits, underscores, or hyphens (max 64 chars)."
+                "only letters, digits, underscores, or hyphens (max 63 chars)."
             )
-        return cleaned
+        return val
 
 
 class KBResponse(BaseModel):

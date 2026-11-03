@@ -164,3 +164,4 @@ export const chatApi = {
       kb_id?: string;
     }>('/chat', { query, kb_id: kbId, source_filter }),
 };
+

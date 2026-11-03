@@ -36,5 +36,5 @@ python-multipart>=0.0.9
 
 # Static files & utilities
 aiofiles>=24.1.0
-jinja2>=3.1.0
+jinja2>=3.1.6
 requests>=2.31.0

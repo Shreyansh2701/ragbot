@@ -1,108 +1,104 @@
-# 🌐 GlobalChatbot — Production-Ready Global RAG Chatbot
+# 🌐 GlobalChatbot — Enterprise Multi-Tenant RAG Platform
 
-GlobalChatbot is an enterprise-grade, globally deployable **Retrieval-Augmented Generation (RAG)** chatbot service. It combines **Qdrant** for high-dimensional vector similarity search, **SentenceTransformers** for high-throughput local semantic embeddings, and **Groq** for low-latency LLM answer generation.
+GlobalChatbot is an enterprise-grade, globally deployable **Retrieval-Augmented Generation (RAG)** chatbot and knowledge base service. It pairs **Qdrant** for high-dimensional vector similarity search, **SentenceTransformers** for high-throughput semantic embeddings, and **Groq** for low-latency LLM answer generation.
 
-It features a high-performance **FastAPI REST API**, a plug-and-play **single-line embeddable JavaScript widget**, a **hosted iframe-friendly chat page**, multi-format document ingestion (CSV, PDF, DOCX, TXT), API-key authentication, CORS controls, and turnkey integrations for WordPress, Shopify, Slack, and Microsoft Teams.
+The platform provides a modern **React 18** administrative and user dashboard, a **FastAPI** backend with per-user authentication (Argon2id + JWT + HttpOnly refresh cookies), **multi-tenant data isolation** (Postgres-ready via SQLAlchemy & Alembic), scoped **widget keys**, an embeddable **framework-free Shadow DOM chat widget**, and enterprise supply chain security.
 
 ---
 
 ## 📑 Table of Contents
 
 - [Architectural Overview](#-architectural-overview)
-- [Reference Review & Evolution](#-reference-review--evolution)
+- [Key Security & Privacy Features](#-key-security--privacy-features)
 - [Project Structure](#-project-structure)
 - [Prerequisites & Quickstart](#-prerequisites--quickstart)
 - [Configuration (.env)](#-configuration-env)
-- [Knowledge Base Ingestion](#-knowledge-base-ingestion)
-  - [Ingestion via CLI](#1-ingestion-via-cli)
-  - [Ingestion via REST API](#2-ingestion-via-rest-api)
-- [Vector Storage (Qdrant)](#-vector-storage-qdrant)
-- [Grounding & Answer Generation (Groq)](#-grounding--answer-generation-groq)
-- [Integration Layer](#-integration-layer)
-  - [1. Single-Script Embeddable Widget](#1-single-script-embeddable-widget)
-  - [2. Shareable Hosted Chat & Iframe](#2-shareable-hosted-chat--iframe)
-  - [3. WordPress Integration](#3-wordpress-integration)
-  - [4. Shopify Integration](#4-shopify-integration)
-  - [5. Slack Bot Integration](#5-slack-bot-integration)
-  - [6. Microsoft Teams Integration](#6-microsoft-teams-integration)
+- [Key Rotation Guidance](#-key-rotation-guidance)
+- [Authentication & Multi-Tenant Model](#-authentication--multi-tenant-model)
+- [Knowledge Base Management & Ingestion](#-knowledge-base-management--ingestion)
+- [Widget Key Management & Embeddable Widget](#-widget-key-management--embeddable-widget)
 - [REST API Reference](#-rest-api-reference)
-- [Global Cloud Deployment](#-global-cloud-deployment)
-  - [Docker & Docker Compose](#option-a-docker-compose-self-hosted)
-  - [AWS ECS / App Runner](#option-b-aws-app-runner--ecs)
-  - [GCP Cloud Run](#option-c-google-cloud-run)
-  - [Railway / Render](#option-d-railway--render)
+- [Frontend (React + Vite)](#-frontend-react--vite)
+- [Global Cloud Deployment & Docker](#-global-cloud-deployment--docker)
 - [Testing & Validation](#-testing--validation)
+- [Supply Chain & CI](#-supply-chain--ci)
 
 ---
 
 ## 🏛 Architectural Overview
 
 ```
-                      ┌───────────────────────────────────────┐
-                      │            Client Interfaces          │
-                      │  • Single-tag JS Widget (<script>)    │
-                      │  • Hosted Iframe Chat Page            │
-                      │  • Third-party platforms (WP, Shopify)│
-                      │  • Enterprise Bots (Slack, Teams)     │
-                      └──────────────────┬────────────────────┘
-                                         │  HTTPS / JSON
-                                         │  (X-API-Key Header)
-                                         ▼
-                      ┌───────────────────────────────────────┐
-                      │          FastAPI Integration          │
-                      │  • CORS & Origin Validation           │
-                      │  • API Key Authentication Layer       │
-                      │  • REST Endpoints (/chat, /upload)    │
-                      │  • Static Asset CDN (/widget.js)      │
-                      └──────────┬─────────────────┬──────────┘
-                                 │                 │
-                 Document Stream │                 │ Query Stream
-                                 ▼                 ▼
-        ┌─────────────────────────────┐   ┌─────────────────────────────┐
-        │     Ingestion Pipeline      │   │        RAG Pipeline         │
-        │  • CSV / PDF / DOCX Parsers │   │  • SentenceTransformers     │
-        │  • Context Chunking         │   │    (all-MiniLM-L6-v2)       │
-        │  • Rich Source Metadata     │   │  • Semantic Query Vector    │
-        └──────────────┬──────────────┘   └──────────────┬──────────────┘
-                       │                                 │
-                       │ Point Upserts     Top-K Search  │
-                       ▼                                 ▼
-        ┌───────────────────────────────────────────────────────────────┐
-        │                Qdrant Cloud / Vector Database                 │
-        │       Collection: company_docs (384-dim, Cosine Metric)       │
-        │       Stores: dense vectors + payload + source references     │
-        └──────────────────────────────┬────────────────────────────────┘
-                                       │
-                                       │ Top-K Chunks + Scores
-                                       ▼
-        ┌───────────────────────────────────────────────────────────────┐
-        │                      Groq LLM Engine                          │
-        │  • Strict Grounding Prompt ("Answer ONLY from context")       │
-        │  • Source Attribution ([Source: filename, page/row])          │
-        │  • Explicit Fallback when facts are missing                   │
-        └──────────────────────────────┬────────────────────────────────┘
-                                       │
-                                       ▼
-                             Answer + Citations
+                      ┌───────────────────────────────────────────────────┐
+                      │                 Client Layer                      │
+                      │  • React 18 SPA Dashboard (/app)                  │
+                      │  • Shadow DOM JS Widget (<script src="widget.js">)│
+                      │  • Third-party platforms (WP, Shopify, Slack)     │
+                      └───────────────┬───────────────────┬───────────────┘
+                                      │                   │
+                        Bearer JWT /  │                   │ X-API-Key: wk_...
+                        Cookie Auth   │                   │ (Chat-Only Widget Key)
+                                      ▼                   ▼
+                      ┌───────────────────────────────────────────────────┐
+                      │                FastAPI Application                │
+                      │  • Security Headers (CSP, HSTS, X-Content-Type)   │
+                      │  • Rate Limiting (SlowAPI per-user/IP)            │
+                      │  • Input Validation & Sanitization Allowlists     │
+                      │  • Multi-Tenant RBAC: get_owned_kb_or_404()      │
+                      │  • Audit Logging (Action, User, KB, Timestamp)    │
+                      └───────────────┬───────────────────┬───────────────┘
+                                      │                   │
+                     Relational State │                   │ Vector Operations
+                                      ▼                   ▼
+                      ┌──────────────────────┐    ┌───────────────────────┐
+                      │  SQLAlchemy DB Engine│    │      Qdrant Cloud     │
+                      │  (SQLite / Postgres) │    │  Internal Collections │
+                      │  • users             │    │  kb_<uuid> (isolated) │
+                      │  • knowledge_bases   │    │  384-dim Cosine Metric│
+                      │  • widget_keys       │    └───────────┬───────────┘
+                      └──────────────────────┘                │
+                                                              │ Top-K Chunks + Scores
+                                                              ▼
+                                                  ┌───────────────────────┐
+                                                  │    Groq LLM Engine    │
+                                                  │  Strict Grounding     │
+                                                  │  Source Attributions  │
+                                                  └───────────────────────┘
 ```
 
 ---
 
-## 🔍 Reference Review & Evolution
+## 🔒 Key Security & Privacy Features
 
-Starting from the reference prototype in `week3/day4/` (`qdrant.py` and `knowledge_base.txt`), we evaluated what to reuse and what needed production re-architecting:
+1. **Elimination of Cross-Site Scripting (XSS):**
+   - All legacy vanilla HTML/JS `innerHTML` uses were purged.
+   - Frontend rebuilt in **React 18** with strict text node rendering.
+   - Widget rendered entirely inside an isolated **Shadow DOM** (`attachShadow({ mode: "open" })`) using `textContent`.
+   - Security test suite asserts that names like `<img src=x onerror=alert(1)>` render strictly as inert text.
 
-| Component | Day 4 Reference (`week3/day4`) | GlobalChatbot Production Architecture |
-|---|---|---|
-| **Code Structure** | Monolithic linear script (`qdrant.py`) executing at root | Modular package architecture (`app/` modules, CLI, API, config) |
-| **Document Ingestion** | Hardcoded text file (`knowledge_base.txt`) split by lines | Multi-format parser engine: **CSV**, **PDF**, **DOCX**, and **TXT** with chunk indexing and coordinate metadata |
-| **Ingestion Triggers** | Script re-run that wipes the collection | Reusable CLI tool (`ingest_cli.py`) + REST API endpoint (`POST /upload`) |
-| **Vector Storage** | Deleted & recreated collection on every run | Configurable collection manager (`setup_collection.py`) with upsert batching, idempotency checks, and metadata filtering |
-| **Qdrant API Compatibility** | Targeted legacy `search()` / `query_points()` | Dual-mode support for both modern `query_points()` and standard `search()` with payload mapping |
-| **Answer Grounding** | Minimal system prompt with simple printout | Strict prompt engineering, automatic source extraction, JSON citations with relevance scores |
-| **Client Access** | Terminal `print()` output | REST API (`POST /chat`), **Embeddable JS widget**, **Hosted iframe page**, and integrations for **WordPress**, **Shopify**, **Slack**, and **Teams** |
-| **Security & Auth** | None (open script) | Header/query API Key authentication (`X-API-Key`), fine-grained CORS origins |
-| **Deployment** | Local Python script only | Production multi-stage `Dockerfile`, `docker-compose.yml`, health checks, cloud deployment documentation |
+2. **Per-User Authentication & Authorization:**
+   - Password hashing with **Argon2id** (`passlib[argon2]`).
+   - Short-lived signed **JWT Access Tokens** (15 mins) transmitted in the `Authorization: Bearer <token>` header.
+   - `HttpOnly; Secure; SameSite=Strict` **Refresh Token Cookies** (7 days) for seamless token renewal.
+   - User identity resolved strictly via dependency injection; user IDs from query params or request bodies are never trusted.
+
+3. **Multi-Tenant Data Isolation (Privacy Requirement):**
+   - Each knowledge base is tied to an internal Qdrant collection named `kb_<uuid>`. Internal collection names are never revealed to or accepted from clients.
+   - Centralized authorization dependency `get_owned_kb_or_404()` validates ownership on every operation (`/chat`, `/upload`, `GET/POST/DELETE /knowledge-bases`).
+   - Querying, uploading, or deleting another tenant's KB returns **404 Not Found**, completely masking the existence of foreign resources.
+   - `GET /knowledge-bases` strictly filters by `owner_id`. Cross-tenant search queries are blocked at both relational and vector levels.
+
+4. **Chat-Only Scoped Widget Keys:**
+   - Public embeds use high-entropy widget keys (`wk_<32_hex_chars>`).
+   - Widget keys are hashed with SHA-256 before storage (`hashed_key`).
+   - Bound to exactly one knowledge base ID and optionally restricted by `allowed_origins`.
+   - Widget keys only permit `POST /chat`. Any attempt to list, upload, or delete with a widget key is rejected with `403 Forbidden`.
+   - Revocable and rotatable at any time.
+
+5. **Defense-in-Depth HTTP Protections:**
+   - Security headers applied on all responses: `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options`, `Referrer-Policy`, and `Permissions-Policy`.
+   - Strict CORS configuration (no wildcard `*` with credentials).
+   - Rate limiting via `slowapi` on auth and chat endpoints.
+   - Strict Pydantic allowlist regex validators preventing directory traversal and script injection in KB names and file uploads.
 
 ---
 
@@ -110,43 +106,49 @@ Starting from the reference prototype in `week3/day4/` (`qdrant.py` and `knowled
 
 ```
 globalchatbot/
-├── .env                         # Active environment variables (Groq key, Qdrant URL, etc.)
-├── .env.example                 # Configuration template with full documentation
-├── Dockerfile                   # Multi-stage production container build
-├── docker-compose.yml           # Self-hosted stack (Chatbot API + Qdrant container)
-├── requirements.txt             # Locked production dependencies
-├── pyproject.toml               # Project metadata & tooling config
-├── config.py                    # Centralized settings and environment loader
-├── main.py                      # Uvicorn server entry point
-├── setup_collection.py          # Qdrant collection initialization & migration CLI
-├── ingest_cli.py                # Standalone CLI ingestion tool
-├── test_suite.py                # Automated unit and integration test suite
+├── .env.example                 # Configuration template with key rotation docs
+├── Dockerfile                   # Multi-stage production non-root container
+├── docker-compose.yml           # Self-hosted stack (API + local Qdrant)
+├── requirements.txt             # Pinned production dependencies
+├── pyproject.toml               # Project metadata & Python configuration
+├── config.py                    # Centralized settings & environment loader
+├── main.py                      # Production FastAPI server entrypoint
+├── test_suite.py                # 16 automated backend unit, privacy, & auth tests
+├── alembic.ini                  # Alembic database migration config
+├── alembic/                     # Database migrations
+│   └── versions/                # Migration scripts (users, kbs, widget_keys)
 │
-├── app/                         # Core application package
-│   ├── __init__.py
-│   ├── api.py                   # FastAPI REST application, endpoints, & security
-│   ├── embeddings.py            # Local SentenceTransformer embedding provider
-│   ├── vector_store.py          # Qdrant client, collection creation, search, & upsert
-│   ├── parsers.py               # Document parsers for CSV, PDF, DOCX, & TXT
-│   ├── ingestion.py             # High-level batch ingestion orchestration
-│   └── rag.py                   # RAG answer generation & source attribution engine
+├── app/                         # Core Python Application
+│   ├── api.py                   # FastAPI application, middleware, & routes
+│   ├── auth.py                  # JWT, Argon2id, credentials verification & audit logs
+│   ├── db.py                    # SQLAlchemy session and engine management
+│   ├── models.py                # User, KnowledgeBase, WidgetKey ORM models
+│   ├── schemas.py               # Pydantic input models with regex allowlists
+│   ├── embeddings.py            # SentenceTransformers embedding provider
+│   ├── vector_store.py          # Qdrant vector database client
+│   ├── parsers.py               # Document parsers (CSV, PDF, DOCX, TXT)
+│   ├── ingestion.py             # Batch chunking & embedding orchestration
+│   └── rag.py                   # Groq LLM grounded answering engine
 │
-├── knowledge/                   # Sample knowledge base documents
-│   ├── employees.csv            # Structured tabular employee dataset
-│   ├── engineering_guidelines.docx # Rich text document with policies & stipends
-│   └── company_policies.txt     # Raw textual policy statements
+├── frontend/                    # Modern React 18 SPA
+│   ├── package.json             # Pinned React dependencies
+│   ├── vite.config.ts           # Vite bundler & Vitest test runner configuration
+│   ├── src/
+│   │   ├── api/client.ts        # Axios client with automatic 401 JWT refresh
+│   │   ├── context/AuthContext.tsx # React Auth state & in-memory token management
+│   │   ├── pages/               # Login, Register, KB Management, Chat, Keys
+│   │   └── test/Security.test.tsx # Vitest XSS & inert text rendering tests
+│   └── dist/                    # Production built bundle (served by FastAPI at /app)
 │
-├── static/                      # Frontend assets served by FastAPI
-│   ├── widget.js                # Self-contained, responsive embeddable chat widget
-│   └── chat.html                # Standalone hosted chat interface (iframe compatible)
+├── static/                      # Static assets
+│   ├── widget.js                # Framework-free Shadow DOM embeddable widget
+│   └── chat.html                # Legacy reference page
 │
-└── examples/                    # Ready-to-deploy client integration examples
-    ├── html_integration.html    # Minimal HTML snippet using <script> tag
-    ├── iframe_embed.html        # Responsive iframe container example
-    ├── wordpress_snippet.php    # PHP code for WordPress themes or plugins
-    ├── shopify_snippet.liquid   # Liquid template snippet for Shopify theme.liquid
-    ├── slack_integration.py     # Production Slack Socket Mode bot
-    └── teams_integration.py     # Microsoft Teams Bot Framework webhook service
+└── examples/                    # Integration examples
+    ├── html_integration.html    # Shadow DOM script tag integration
+    ├── iframe_embed.html        # Embedded iframe playground
+    ├── wordpress_snippet.php    # WordPress widget enqueue snippet
+    └── shopify_snippet.liquid   # Shopify theme snippet
 ```
 
 ---
@@ -155,427 +157,258 @@ globalchatbot/
 
 ### 1. Requirements
 - Python 3.9+ (Python 3.10 or 3.11 recommended)
-- A [Groq API Key](https://console.groq.com/keys)
-- A [Qdrant Cloud cluster](https://cloud.qdrant.io) (or local Docker instance)
+- Node.js 18+ (for building the React frontend)
+- Groq API Key ([console.groq.com](https://console.groq.com/keys))
+- Qdrant Cloud or local Qdrant container
 
-### 2. Installation
-
-Clone or navigate to the directory:
+### 2. Backend Setup
 ```bash
-cd /Users/shreyansh/Developer/ai_engineer/globalchatbot
-```
-
-Create and activate a virtual environment:
-```bash
+# Create virtual environment
 python3 -m venv .venv
 source .venv/bin/activate
+
+# Install locked dependencies
+pip install -r requirements.txt
+
+# Copy and configure environment variables
+cp .env.example .env
+
+# Run database migrations
+alembic upgrade head
 ```
 
-Install dependencies:
+### 3. Frontend Setup
 ```bash
-pip install -r requirements.txt
+cd frontend
+npm ci
+npm run build
+cd ..
 ```
+
+### 4. Run the Application
+```bash
+python main.py
+```
+Visit the interactive dashboard at: `http://localhost:8000/app`
 
 ---
 
 ## ⚙️ Configuration (.env)
 
-Create a `.env` file from `.env.example`:
-```bash
-cp .env.example .env
-```
-
-Configure your secrets:
-```ini
-# Groq LLM API Key
-GROQ_API_KEY=gsk_your_groq_api_key_here
-GROQ_MODEL=openai/gpt-oss-120b
-
-# Qdrant Cloud or Local
-QDRANT_URL=https://your-cluster-id.region.aws.cloud.qdrant.io
-QDRANT_API_KEY=your_qdrant_api_key_here
-QDRANT_COLLECTION=company_docs
-
-# Embedding Model (runs locally, 384-dimensional)
-EMBEDDING_MODEL=all-MiniLM-L6-v2
-EMBEDDING_DIMENSION=384
-
-# Authentication Key for /chat and /upload
-API_KEY=globalchatbot-default-key-change-me
-
-# CORS Allowed Origins (* or comma-separated domains)
-ALLOWED_ORIGINS=*
-
-# Server Port
-PORT=8000
-```
+| Variable | Description | Default / Example |
+|---|---|---|
+| `GROQ_API_KEY` | Groq Cloud API key for LLM queries | Required (`gsk_...`) |
+| `GROQ_MODEL` | Model name for grounded answering | `llama-3.3-70b-versatile` |
+| `QDRANT_URL` | Qdrant vector database URL | `http://localhost:6333` |
+| `QDRANT_API_KEY` | Qdrant vector database API key | Optional for local instance |
+| `DATABASE_URL` | SQLAlchemy connection URL | `sqlite:///./globalchatbot.db` |
+| `JWT_SECRET_KEY` | 32+ character random hex key for JWT signing | Required |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | Lifetime of access tokens | `15` |
+| `REFRESH_TOKEN_EXPIRE_DAYS` | Lifetime of refresh cookies | `7` |
+| `COOKIE_SECURE` | Set `true` in production with HTTPS | `false` |
+| `ADMIN_EMAIL` | Default bootstrap admin email | `admin@example.com` |
+| `ADMIN_PASSWORD` | Default bootstrap admin password | `change-me-secure-password-123!` |
+| `QUOTA_MAX_KBS` | Maximum KBs allowed per user | `10` |
+| `QUOTA_MAX_UPLOAD_MB` | Maximum single-file upload size (MB) | `50` |
+| `RATE_LIMIT_AUTH` | Rate limit for auth endpoints | `10/minute` |
+| `RATE_LIMIT_API` | Rate limit for standard API endpoints | `60/minute` |
+| `ALLOWED_ORIGINS` | Comma-separated allowed CORS origins | `http://localhost:5173,http://localhost:8000` |
 
 ---
 
-## 📥 Knowledge Base Ingestion
+## 🔄 Key Rotation Guidance
 
-GlobalChatbot accepts **CSV**, **PDF**, **DOCX**, and **TXT** files. Each parser extracts raw text, structures it into semantically cohesive chunks, and generates rich metadata:
-- **CSV**: Rows are formatted as key-value pairs with row index ranges (`rows: 1-5`).
-- **PDF**: Pages are extracted sequentially with page numbers (`page: 2`).
-- **DOCX**: Document paragraphs are grouped into windowed word chunks.
-- **TXT**: Text blocks are chunked with paragraph indices.
+### 1. Rotating the JWT Secret Key (`JWT_SECRET_KEY`)
+1. Generate a new secure 256-bit random string:
+   ```bash
+   python3 -c "import secrets; print(secrets.token_hex(32))"
+   ```
+2. Update `JWT_SECRET_KEY` in `.env` (or environment secrets in Kubernetes/AWS).
+3. Restart the FastAPI service.
+4. **Impact:** Existing access tokens immediately become invalid. Users seamlessly receive a new access token via their valid `HttpOnly` refresh cookie, or are prompted to log in if their refresh session has expired.
 
-### 1. Ingestion via CLI
+### 2. Rotating Widget Keys
+1. In the React Dashboard (`/app/widget-keys`) or via `POST /widget-keys`, create a new widget key for the target knowledge base.
+2. Update the `data-api-key="wk_..."` attribute on your external websites, Shopify, or WordPress embeds.
+3. Once traffic has shifted to the new key, revoke the old widget key via `DELETE /widget-keys/{key_id}`.
+4. **Impact:** The revoked widget key is immediately marked with `revoked_at` and blocked from further queries with `403 Forbidden`.
 
-Ingest individual files or entire folders at once into any custom or default knowledge base:
-
-```bash
-# Initialize the Qdrant collection first (optional, done automatically on ingestion)
-python setup_collection.py
-
-# Ingest all files into default collection:
-python ingest_cli.py knowledge/
-
-# Ingest into a user-decided knowledge base:
-python ingest_cli.py knowledge/ --kb customer_support
-python ingest_cli.py knowledge/employees.csv --kb hr_docs
-python ingest_cli.py project_specs.pdf --collection engineering_specs
-
-# Output machine-readable JSON:
-python ingest_cli.py knowledge/ --kb hr_docs --json
-```
-
-Sample CLI output:
-```
-============================================================
-INGESTION RESULTS
-============================================================
-  ✅ employees.csv -> [hr_docs]: 2 chunks (success)
-  ✅ engineering_guidelines.docx -> [hr_docs]: 1 chunks (success)
-  ✅ company_policies.txt -> [hr_docs]: 1 chunks (success)
-
-Total: 3 files, 4 chunks ingested
-============================================================
-```
-
-### 2. Ingestion via REST API
-
-Upload files directly into a specific knowledge base chosen by the user:
-
-```bash
-curl -X POST "http://localhost:8000/upload" \
-  -H "X-API-Key: globalchatbot-default-key-change-me" \
-  -F "file=@knowledge/employees.csv" \
-  -F "knowledge_base=hr_docs"
-```
-
-Response:
-```json
-{
-  "file": "employees.csv",
-  "chunks": 2,
-  "status": "success",
-  "knowledge_base": "hr_docs"
-}
-```
+### 3. Rotating Groq or Qdrant Keys
+1. Update `GROQ_API_KEY` or `QDRANT_API_KEY` in `.env`.
+2. Perform a rolling restart of the application container. No downtime occurs.
 
 ---
 
-## 🗄 Vector Storage (Qdrant)
+## 👥 Authentication & Multi-Tenant Model
 
-The vector store layer in `app/vector_store.py` manages:
-- **Cosine Distance Metric**: Optimal for `all-MiniLM-L6-v2` normalized embeddings.
-- **Batch Upserts**: Points are upserted in batches of 100 with UUID point IDs.
-- **Metadata Filters**: Users can restrict searches to specific files via the `source_filter` parameter.
-
-To inspect or reset the collection:
-```bash
-# Check status or create
-python setup_collection.py
-
-# Delete existing points and recreate fresh collection
-python setup_collection.py --recreate
-```
+GlobalChatbot implements strict multi-tenant boundaries:
+- **Tenant Isolation:** Users can only view, query, upload to, or delete their own knowledge bases.
+- **Existence Masking:** Attempting to query or modify another user's KB (by ID guessing or name) returns **404 Not Found**, never 403 or 401, completely preventing tenant enumeration.
+- **Audit Logging:** Every critical administrative action (login, token refresh, KB creation, file upload, KB deletion, widget key creation) logs an audit event containing `user_id`, `action`, `resource_id`, `ip_address`, and `timestamp` without recording document contents or secrets.
 
 ---
 
-## 🤖 Grounding & Answer Generation (Groq)
+## 🔌 Widget Key Management & Embeddable Widget
 
-The RAG module (`app/rag.py`) guarantees factual reliability:
-1. **Strict System Prompt**: The LLM is explicitly forbidden from using external knowledge or hallucinating answers.
-2. **Standard Fallback**: If the context does not contain the answer, the LLM responds:
-   > *"I don't have enough information in my knowledge base to answer this question."*
-3. **Source Attribution**: Responses cite sources in-line and return a structured `sources` array with file name, page/row location, and cosine relevance scores.
+The single-script chat widget (`static/widget.js`) uses modern Web Components techniques:
+- **Shadow DOM Isolation:** Encapsulates styles and DOM tree from host pages so styles do not conflict.
+- **Zero Framework Footprint:** Pure vanilla ES6+ with zero third-party dependencies.
+- **Strict `textContent` Rendering:** Prevents XSS attacks even if untrusted text is returned from LLM queries.
+- **Chat-Only Authorization:** Authenticates strictly via `wk_...` widget keys.
 
----
-
-## 🔌 Integration Layer
-
-### 1. Single-Script Embeddable Widget
-
-Add the chatbot to any website by pasting a single `<script>` tag before the closing `</body>` tag:
-
+### Embed Snippet Example:
 ```html
 <script
-  src="https://YOUR_DOMAIN/widget.js"
-  data-api-key="YOUR_API_KEY"
-  data-api-url="https://YOUR_DOMAIN"
-  data-knowledge-base="customer_support"
-  data-title="Company Assistant"
+  src="https://your-domain.com/widget.js"
+  data-api-key="wk_your_widget_key_here"
+  data-kb-id="3fa85f64-5717-4562-b3fc-2c963f66afa6"
+  data-api-url="https://your-domain.com"
+  data-title="AI Support Assistant"
   data-theme-color="#FF6A00"
   data-position="bottom-right"
 ></script>
-```
-
-#### Supported Data Attributes:
-| Attribute | Description | Default |
-|---|---|---|
-| `data-api-key` | Your `X-API-Key` secret | `""` |
-| `data-api-url` | Base URL of your GlobalChatbot API | Auto-detected from script tag |
-| `data-knowledge-base` | Specific knowledge base collection to query | Default collection in `.env` |
-| `data-title` | Title displayed in the chat header | `"Chat with us"` |
-| `data-theme-color` | Hex primary color for button & header | `"#FF6A00"` |
-| `data-position` | Widget placement (`bottom-right` or `bottom-left`) | `"bottom-right"` |
-
-### 2. Shareable Hosted Chat & Iframe
-
-For platforms like Notion, Confluence, internal intranets, or CMS builders that prohibit custom JavaScript:
-
-```html
-<iframe
-  src="https://YOUR_DOMAIN/chat-page?api_key=YOUR_API_KEY"
-  width="100%"
-  height="600"
-  style="border: none; border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.1);"
-></iframe>
-```
-
-Users can also visit `https://YOUR_DOMAIN/chat-page` directly as a full-page chat interface.
-
-### 3. WordPress Integration
-
-See `examples/wordpress_snippet.php`.
-
-Add to your child theme's `functions.php`:
-```php
-function enqueue_globalchatbot_widget() {
-    wp_enqueue_script(
-        'globalchatbot-widget',
-        'https://YOUR_DOMAIN/widget.js',
-        array(),
-        '1.0',
-        true
-    );
-    wp_add_inline_script(
-        'globalchatbot-widget',
-        'document.querySelector("script[src*=\"widget.js\"]").setAttribute("data-api-key", "YOUR_API_KEY");' .
-        'document.querySelector("script[src*=\"widget.js\"]").setAttribute("data-api-url", "https://YOUR_DOMAIN");',
-        'before'
-    );
-}
-add_action('wp_enqueue_scripts', 'enqueue_globalchatbot_widget');
-```
-*Alternatively, paste the `<script>` tag into a **Custom HTML** block.*
-
-### 4. Shopify Integration
-
-See `examples/shopify_snippet.liquid`.
-
-1. Go to **Shopify Admin** → **Online Store** → **Themes**.
-2. Click **Actions** → **Edit code**.
-3. Open `Layout/theme.liquid`.
-4. Paste before `</body>`:
-```liquid
-<!-- GlobalChatbot Widget -->
-<script
-  src="https://YOUR_DOMAIN/widget.js"
-  data-api-key="YOUR_API_KEY"
-  data-api-url="https://YOUR_DOMAIN"
-  data-title="Need help? Chat with AI"
-  data-theme-color="#008060"
-></script>
-```
-
-### 5. Slack Bot Integration
-
-See `examples/slack_integration.py`.
-
-Runs in **Slack Socket Mode** (no public inbound IP required):
-```bash
-pip install slack-bolt requests
-export SLACK_BOT_TOKEN="xoxb-your-bot-token"
-export SLACK_APP_TOKEN="xapp-your-app-token"
-export CHATBOT_API_URL="http://localhost:8000"
-export CHATBOT_API_KEY="globalchatbot-default-key-change-me"
-
-python examples/slack_integration.py
-```
-*The bot responds to `@mentions` in public/private channels and direct messages.*
-
-### 6. Microsoft Teams Integration
-
-See `examples/teams_integration.py`.
-
-Connects via Azure Bot Framework:
-```bash
-pip install botbuilder-core botbuilder-schema aiohttp requests
-export TEAMS_APP_ID="your-app-id"
-export TEAMS_APP_PASSWORD="your-app-password"
-export CHATBOT_API_URL="http://localhost:8000"
-
-python examples/teams_integration.py
 ```
 
 ---
 
 ## 📡 REST API Reference
 
-### `POST /chat`
-Execute a semantic query and receive a grounded response.
+### Auth Endpoints
 
-**Headers:**
-- `X-API-Key: <API_KEY>` (or pass `?api_key=<API_KEY>`)
-- `Content-Type: application/json`
-
-**Request Body:**
+#### `POST /auth/register`
+Register a new user account. Rate-limited to 10 requests/minute.
 ```json
 {
-  "query": "How many days of paid leave do employees get?",
-  "knowledge_base": "hr_docs",
-  "top_k": 3,
-  "source_filter": "company_policies.txt"
+  "email": "user@example.com",
+  "password": "StrongPassword123!"
 }
 ```
 
-**Response Body (200 OK):**
+#### `POST /auth/login`
+Authenticate with email and password. Returns a short-lived JWT in the body and sets a secure `HttpOnly` refresh cookie.
 ```json
+// Response (200 OK)
 {
-  "answer": "Employees receive 24 paid leaves in a year.",
-  "sources": [
-    {
-      "file": "company_policies.txt",
-      "type": "text",
-      "location": {
-        "chunk_index": 0
-      },
-      "relevance_score": 0.8421
-    }
-  ],
-  "query": "How many days of paid leave do employees get?",
-  "knowledge_base": "hr_docs"
+  "access_token": "eyJhbGciOiJIUzI1Ni...",
+  "token_type": "bearer",
+  "expires_in": 900
 }
 ```
 
-### `POST /upload`
-Upload and ingest a document directly into a target knowledge base.
+#### `POST /auth/refresh`
+Exchange the `HttpOnly` refresh cookie for a new access token.
 
-**Headers:**
-- `X-API-Key: <API_KEY>`
-
-**Form Data:**
-- `file`: Multipart binary (`.csv`, `.pdf`, `.docx`, `.txt`, `.md`)
-- `knowledge_base`: (Optional) Target knowledge base name (defaults to default collection)
-
-### `GET /knowledge-bases` (or `GET /collections`)
-List all available knowledge bases in the vector store with their point counts.
-
-**Headers:**
-- `X-API-Key: <API_KEY>`
-
-```json
-[
-  { "name": "company_docs", "points_count": 4 },
-  { "name": "hr_docs", "points_count": 12 },
-  { "name": "sales_faq", "points_count": 28 }
-]
-```
-
-### `POST /knowledge-bases`
-Create a new knowledge base collection.
-
-### `DELETE /knowledge-bases/{name}`
-Delete an existing knowledge base collection.
-
-### `GET /health`
-Returns system status and Qdrant collection statistics.
-
-```json
-{
-  "status": "healthy",
-  "version": "1.0.0",
-  "collection": {
-    "name": "company_docs",
-    "points_count": 4,
-    "status": "green"
-  }
-}
-```
+#### `POST /auth/logout`
+Clears the refresh cookie and terminates the user session.
 
 ---
 
-## 🌍 Global Cloud Deployment
+### Knowledge Base Endpoints
+*All requests require `Authorization: Bearer <access_token>`.*
 
-### Option A: Docker Compose (Self-Hosted)
-Runs both the API and a local Qdrant vector database container:
+#### `GET /knowledge-bases`
+Lists only the knowledge bases owned by the authenticated user, complete with document counts.
 
-```bash
-docker compose up -d --build
-```
-Access the service at `http://localhost:8000`.
-
-### Option B: AWS App Runner / ECS
-1. Push image to Amazon ECR:
-   ```bash
-   aws ecr get-login-password | docker login --username AWS --password-stdin <ACCOUNT>.dkr.ecr.<REGION>.amazonaws.com
-   docker build -t globalchatbot .
-   docker tag globalchatbot:latest <ACCOUNT>.dkr.ecr.<REGION>.amazonaws.com/globalchatbot:latest
-   docker push <ACCOUNT>.dkr.ecr.<REGION>.amazonaws.com/globalchatbot:latest
-   ```
-2. In AWS App Runner, create a service from the container image.
-3. Configure environment variables (`GROQ_API_KEY`, `QDRANT_URL`, `QDRANT_API_KEY`, `API_KEY`).
-4. Set port to `8000`.
-
-### Option C: Google Cloud Run
-```bash
-gcloud builds submit --tag gcr.io/PROJECT_ID/globalchatbot
-gcloud run deploy globalchatbot \
-  --image gcr.io/PROJECT_ID/globalchatbot \
-  --platform managed \
-  --port 8000 \
-  --allow-unauthenticated \
-  --set-env-vars GROQ_API_KEY=...,QDRANT_URL=...,QDRANT_API_KEY=...
+#### `POST /knowledge-bases`
+Create a new knowledge base. Name must match `^[a-zA-Z0-9_\- ]{1,64}$`.
+```json
+{
+  "name": "Customer Support Docs"
+}
 ```
 
-### Option D: Railway / Render
-1. Connect your GitHub repository.
-2. Select **Dockerfile** as build type.
-3. Add Environment Variables in the service settings dashboard.
-4. Deploy!
+#### `DELETE /knowledge-bases/{kb_id}`
+Deletes the knowledge base row and drops the isolated internal Qdrant collection in a single operation. Returns 404 if not owned by the caller.
+
+---
+
+### Ingestion & Query Endpoints
+
+#### `POST /upload`
+Upload a document (`.csv`, `.pdf`, `.docx`, `.txt`) to a specific knowledge base.
+- **Header:** `Authorization: Bearer <access_token>`
+- **Form Data:**
+  - `file`: `<binary file>`
+  - `kb_id`: `<uuid>`
+
+#### `POST /chat`
+Execute a semantic RAG query.
+- **Header:** `Authorization: Bearer <access_token>` OR `X-API-Key: wk_...`
+- **Request Body:**
+```json
+{
+  "query": "What are the remote work policies?",
+  "kb_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+  "top_k": 3
+}
+```
+- **Response Body:**
+```json
+{
+  "answer": "Employees may work remotely up to 2 days per week [Source: company_policies.txt, chunk 1].",
+  "sources": [
+    {
+      "file": "company_policies.txt",
+      "chunk_id": 1,
+      "relevance_score": 0.89
+    }
+  ]
+}
+```
+
+#### `GET /health`
+Public health status (does not expose collection names or counts).
+```json
+{
+  "status": "ok",
+  "version": "2.0.0"
+}
+```
 
 ---
 
 ## 🧪 Testing & Validation
 
-Run the automated test suite:
+### Backend Privacy & Security Tests
+Run the comprehensive 16-test suite:
 ```bash
-python test_suite.py
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python test_suite.py
 ```
+Coverage includes:
+- Document parser accuracy (CSV, DOCX, TXT)
+- Embedding generation
+- Multi-tenant 404 existence masking (User A cannot see, query, or delete User B's KBs)
+- Blocked collection alias injection attacks
+- Cross-tenant display name collision handling
+- Cross-tenant retrieval isolation (User A queries never return User B chunks)
+- Widget key scope boundaries (chat-only, rejection of upload/delete/list)
+- Revoked widget key immediate invalidation
+- Pydantic regex allowlist validation for names and filenames
 
-### Example Test Queries & Behaviors
+### Frontend Security & Unit Tests
+Run the React Vitest suite:
+```bash
+cd frontend
+npm test
+```
+Verifies:
+- Malicious KB name `<img src=x onerror=alert(1)>` renders as inert text without executing scripts.
+- Embed snippets use scoped widget keys and never leak user JWT access tokens.
 
-#### Query 1: Grounded Factual Question
-- **Query**: `"What is the annual gym reimbursement policy?"`
-- **Retrieved Chunk**: `"Employee receives Rs 5000 per month for gym reimbursement."`
-- **Expected Answer**: `"Employees receive Rs 5000 per month for gym reimbursement [Source: company_policies.txt, chunk 0]."`
-- **Sources returned**: `[{"file": "company_policies.txt", "relevance_score": 0.83}]`
+---
 
-#### Query 2: Tabular Metadata Query
-- **Query**: `"Who is the AI Research Scientist and where are they located?"`
-- **Retrieved Chunk**: `"id: 7 | name: Grace Hopper | department: Engineering | role: AI Research Scientist | location: New York ..."`
-- **Expected Answer**: `"Grace Hopper is the AI Research Scientist, and she is based in New York [Source: employees.csv, rows 6-10]."`
+## 📦 Supply Chain & CI
 
-#### Query 3: Out-of-Domain Question (Absence Handling)
-- **Query**: `"What is the company stock ticker symbol?"`
-- **Expected Answer**: `"I don't have enough information in my knowledge base to answer this question."`
-- **Behavior**: The model does NOT guess or invent financial data.
+- **Multi-Stage Dockerfile:** Node 20 builds the React frontend, Python 3.9 wheels are built in a separate builder stage, and a minimal non-root `appuser` (UID 10001) serves the application.
+- **Automated CI Workflow:** GitHub Actions workflow (`.github/workflows/ci.yml`) runs on every push:
+  - `npm ci` with committed `package-lock.json`
+  - React Vitest unit & security tests
+  - `npm audit --omit=dev`
+  - `pip-audit` to detect known vulnerabilities in Python packages
+  - Full Python test suite execution
+- **Dependabot:** Automated weekly security vulnerability scans (`.github/dependabot.yml`) for both `npm` and `pip` ecosystems.
 
 ---
 
 ## 📄 License
 MIT License. Free for commercial and private use.
-

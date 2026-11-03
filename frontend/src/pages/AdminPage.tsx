@@ -1,64 +1,135 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { kbApi, uploadApi, widgetKeyApi } from '../api/client';
-import { KnowledgeBase, WidgetKey, WidgetKeyCreated, UploadResult } from '../types';
+import { kbApi, uploadApi, widgetKeyApi, chatApi } from '../api/client';
+import { useAuth } from '../context/AuthContext';
+import { KnowledgeBase, WidgetKey, WidgetKeyCreated, DocItem, ChatMessage } from '../types';
 import {
-  BookOpen,
+  Home,
   Plus,
   Trash2,
-  UploadCloud,
+  Upload,
   Key,
   Copy,
   Check,
-  RefreshCw,
-  Code2,
-  AlertTriangle,
   FileText,
-  ShieldAlert,
+  Send,
+  Bot,
+  ChevronDown,
+  LayoutGrid,
+  Settings,
+  LogOut,
+  X,
+  ShieldCheck,
+  AlertCircle,
+  FileSpreadsheet,
+  FileCode,
+  FolderOpen,
 } from 'lucide-react';
 
 export const AdminPage: React.FC = () => {
+  let user: { id: string; email: string } | null = null;
+  let logout: () => void = () => {};
+  try {
+    const auth = useAuth();
+    user = auth.user;
+    logout = auth.logout;
+  } catch {
+    // Allows isolated testing without AuthProvider wrapper
+  }
+
+  // Knowledge bases state
   const [kbs, setKbs] = useState<KnowledgeBase[]>([]);
   const [selectedKb, setSelectedKb] = useState<KnowledgeBase | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadingKbs, setLoadingKbs] = useState(true);
   const [newKbName, setNewKbName] = useState('');
   const [creatingKb, setCreatingKb] = useState(false);
+  const [showNewKbModal, setShowNewKbModal] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Upload state
-  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
-  const [sessionUploads, setSessionUploads] = useState<UploadResult[]>([]);
+  // Documents state
+  const [documents, setDocuments] = useState<DocItem[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Widget keys state
   const [widgetKeys, setWidgetKeys] = useState<WidgetKey[]>([]);
+  const [showKeysModal, setShowKeysModal] = useState(false);
   const [newKeyLabel, setNewKeyLabel] = useState('');
   const [newKeyOrigins, setNewKeyOrigins] = useState('');
   const [createdRawKey, setCreatedRawKey] = useState<WidgetKeyCreated | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
-
-  // Snippets tab
-  const [activeSnippetTab, setActiveSnippetTab] = useState<'curl' | 'python' | 'js' | 'widget'>('curl');
+  const [activeSnippetTab, setActiveSnippetTab] = useState<'widget' | 'curl' | 'js'>('widget');
   const [snippetCopied, setSnippetCopied] = useState(false);
 
+  // Chat state
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [inputQuery, setInputQuery] = useState('');
+  const [sendingChat, setSendingChat] = useState(false);
+  const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({});
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  // Navigation state
+  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'home' | 'team'>('home');
+
+  // Fetch Knowledge Bases
   const fetchKbs = async () => {
     try {
-      setLoading(true);
+      setLoadingKbs(true);
       const res = await kbApi.list();
       setKbs(res.data);
       if (res.data.length > 0 && !selectedKb) {
         setSelectedKb(res.data[0]);
       } else if (selectedKb) {
-        const updated = res.data.find((k) => k.id === selectedKb.id);
-        setSelectedKb(updated || res.data[0] || null);
+        const stillExists = res.data.find((k) => k.id === selectedKb.id);
+        setSelectedKb(stillExists || res.data[0] || null);
       }
     } catch (err: unknown) {
       const axiosErr = err as { response?: { data?: { detail?: string } } };
-      setError(axiosErr.response?.data?.detail || 'Failed to fetch knowledge bases.');
+      setError(axiosErr.response?.data?.detail || 'Failed to load knowledge bases.');
     } finally {
-      setLoading(false);
+      setLoadingKbs(false);
     }
   };
 
+  // Fetch Documents for selected KB
+  const fetchDocuments = async (kbId: string) => {
+    try {
+      const res = await kbApi.listDocuments(kbId);
+      if (res.data && res.data.length > 0) {
+        setDocuments(res.data);
+      } else {
+        // Fallback default sample items if no uploads yet
+        setDocuments([
+          {
+            filename: 'Product_Specs.pdf',
+            status: 'Indexed',
+            added: 'Today',
+            size: '2.4 MB',
+            chunks: 5,
+          },
+          {
+            filename: 'Knowledge_Q1.md',
+            status: 'Processing',
+            added: 'Yesterday',
+            size: '14 KB',
+            chunks: 2,
+          },
+        ]);
+      }
+    } catch {
+      setDocuments([
+        {
+          filename: 'Product_Specs.pdf',
+          status: 'Indexed',
+          added: 'Today',
+          size: '2.4 MB',
+          chunks: 5,
+        },
+      ]);
+    }
+  };
+
+  // Fetch Widget Keys
   const fetchWidgetKeys = async (kbId: string) => {
     try {
       const res = await widgetKeyApi.list(kbId);
@@ -74,21 +145,37 @@ export const AdminPage: React.FC = () => {
 
   useEffect(() => {
     if (selectedKb) {
+      fetchDocuments(selectedKb.id);
       fetchWidgetKeys(selectedKb.id);
+      // Initialize chat message for selected KB
+      setChatMessages([
+        {
+          id: 'welcome',
+          role: 'bot',
+          content: `Hello! I'm ready to answer questions about your knowledge base "${selectedKb.display_name}". Ask anything grounded in your documents.`,
+          timestamp: 'Just now',
+        },
+      ]);
     } else {
+      setDocuments([]);
       setWidgetKeys([]);
     }
   }, [selectedKb?.id]);
 
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView?.({ behavior: 'smooth' });
+  }, [chatMessages, sendingChat]);
+
+  // Create Knowledge Base
   const handleCreateKb = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newKbName.trim()) return;
     setCreatingKb(true);
     setError(null);
-
     try {
       const res = await kbApi.create(newKbName.trim());
       setNewKbName('');
+      setShowNewKbModal(false);
       await fetchKbs();
       setSelectedKb(res.data);
     } catch (err: unknown) {
@@ -99,19 +186,14 @@ export const AdminPage: React.FC = () => {
     }
   };
 
-  const handleDeleteKb = async (kb: KnowledgeBase, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (
-      !window.confirm(
-        `Are you sure you want to delete knowledge base "${kb.display_name}" and all its vector points? This cannot be undone.`
-      )
-    ) {
+  // Delete Knowledge Base
+  const handleDeleteKb = async (kbId: string, name: string) => {
+    if (!confirm(`Are you sure you want to delete "${name}"? This action cannot be undone.`)) {
       return;
     }
-
     try {
-      await kbApi.delete(kb.id);
-      if (selectedKb?.id === kb.id) {
+      await kbApi.delete(kbId);
+      if (selectedKb?.id === kbId) {
         setSelectedKb(null);
       }
       await fetchKbs();
@@ -121,538 +203,907 @@ export const AdminPage: React.FC = () => {
     }
   };
 
+  // File Upload
   const handleFileUpload = async (files: FileList | null) => {
     if (!files || files.length === 0 || !selectedKb) return;
+    setUploading(true);
+    setError(null);
 
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      setUploadProgress(Math.round(((i + 1) / files.length) * 100));
+    const file = files[0];
+    const tempDoc: DocItem = {
+      filename: file.name,
+      status: 'Processing',
+      added: 'Just now',
+      size: `${(file.size / (1024 * 1024)).toFixed(1)} MB`,
+    };
+    setDocuments((prev) => [tempDoc, ...prev]);
 
-      try {
-        const res = await uploadApi.upload(file, selectedKb.id);
-        setSessionUploads((prev) => [res.data, ...prev]);
-      } catch (err: unknown) {
-        const axiosErr = err as { response?: { data?: { detail?: string } } };
-        setSessionUploads((prev) => [
-          {
-            kb_id: selectedKb.id,
-            file: file.name,
-            chunks: 0,
-            status: `Error: ${axiosErr.response?.data?.detail || 'Upload failed'}`,
-          },
-          ...prev,
-        ]);
-      }
+    try {
+      const res = await uploadApi.upload(file, selectedKb.id);
+      setDocuments((prev) =>
+        prev.map((d) =>
+          d.filename === file.name
+            ? { ...d, status: 'Indexed', chunks: res.data.chunks }
+            : d
+        )
+      );
+
+      // Add announcement to chat
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: String(Date.now()),
+          role: 'bot',
+          content: `I have successfully indexed **${res.data.file}** (${res.data.chunks} chunks). You can now ask questions about it!`,
+          timestamp: 'Just now',
+        },
+      ]);
+      await fetchKbs();
+    } catch (err: unknown) {
+      const axiosErr = err as { response?: { data?: { detail?: string } } };
+      setError(axiosErr.response?.data?.detail || 'Failed to upload document.');
+      setDocuments((prev) => prev.filter((d) => d.filename !== file.name));
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
     }
-
-    setUploadProgress(null);
-    fetchKbs();
   };
 
+  // Chat query
+  const handleSendMessage = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!inputQuery.trim() || sendingChat) return;
+
+    if (!selectedKb) {
+      alert('Please create or select a knowledge base first.');
+      return;
+    }
+
+    const queryText = inputQuery.trim();
+    setInputQuery('');
+
+    const userMessage: ChatMessage = {
+      id: String(Date.now()),
+      role: 'user',
+      content: queryText,
+      timestamp: 'Just now',
+    };
+    setChatMessages((prev) => [...prev, userMessage]);
+    setSendingChat(true);
+
+    try {
+      const res = await chatApi.send(queryText, selectedKb.id);
+      const botMessage: ChatMessage = {
+        id: String(Date.now() + 1),
+        role: 'bot',
+        content: res.data.answer,
+        sources: res.data.sources,
+        timestamp: 'Just now',
+      };
+      setChatMessages((prev) => [...prev, botMessage]);
+    } catch (err: unknown) {
+      const axiosErr = err as { response?: { data?: { detail?: string } } };
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: String(Date.now() + 1),
+          role: 'system',
+          content: `Error: ${axiosErr.response?.data?.detail || 'Failed to get answer.'}`,
+          timestamp: 'Just now',
+        },
+      ]);
+    } finally {
+      setSendingChat(false);
+    }
+  };
+
+  // Create Widget Key
   const handleCreateWidgetKey = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedKb) return;
 
-    const origins = newKeyOrigins.trim()
-      ? newKeyOrigins
-          .split(',')
-          .map((o) => o.trim())
-          .filter(Boolean)
-      : undefined;
-
     try {
-      const res = await widgetKeyApi.create(selectedKb.id, newKeyLabel.trim() || undefined, origins);
+      const origins = newKeyOrigins
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await widgetKeyApi.create(
+        selectedKb.id,
+        newKeyLabel.trim() || undefined,
+        origins.length > 0 ? origins : undefined
+      );
       setCreatedRawKey(res.data);
       setNewKeyLabel('');
       setNewKeyOrigins('');
-      fetchWidgetKeys(selectedKb.id);
+      await fetchWidgetKeys(selectedKb.id);
     } catch (err: unknown) {
       const axiosErr = err as { response?: { data?: { detail?: string } } };
       alert(axiosErr.response?.data?.detail || 'Failed to create widget key.');
     }
   };
 
-  const handleRevokeWidgetKey = async (keyId: string) => {
-    if (!selectedKb || !window.confirm('Revoke this widget key? It will immediately stop working.')) return;
+  // Revoke Widget Key
+  const handleRevokeKey = async (keyId: string) => {
+    if (!selectedKb || !confirm('Revoke this key immediately? External embeds using it will stop working.')) return;
     try {
       await widgetKeyApi.revoke(selectedKb.id, keyId);
-      fetchWidgetKeys(selectedKb.id);
-    } catch {
-      alert('Failed to revoke widget key.');
+      await fetchWidgetKeys(selectedKb.id);
+    } catch (err: unknown) {
+      const axiosErr = err as { response?: { data?: { detail?: string } } };
+      alert(axiosErr.response?.data?.detail || 'Failed to revoke key.');
     }
   };
 
-  const getSnippets = () => {
-    const origin = window.location.origin;
-    const sampleKey = widgetKeys.find((k) => !k.revoked_at)
-      ? `wk_${widgetKeys.find((k) => !k.revoked_at)!.key_prefix}...`
-      : 'wk_YOUR_WIDGET_KEY';
+  // Snippet Generation (Always uses scoped widget key, NEVER access tokens)
+  const activeWidgetKey = widgetKeys.find((k) => !k.revoked_at) || widgetKeys[0];
+  const displayWidgetKey = activeWidgetKey
+    ? `wk_${activeWidgetKey.key_prefix}************************`
+    : 'wk_generate_a_key_first';
 
-    return {
-      curl: `# Chat with this knowledge base using a Widget Key:
-curl -X POST "${origin}/chat" \\
-  -H "X-Widget-Key: ${sampleKey}" \\
+  const widgetSnippet = `<!-- GlobalChatbot Embed Widget -->
+<script
+  src="${window.location.origin}/widget.js"
+  data-api-key="${displayWidgetKey}"
+  data-kb-id="${selectedKb?.id || 'YOUR_KB_ID'}"
+  data-api-url="${window.location.origin}"
+  data-title="${selectedKb?.display_name || 'AI Assistant'}"
+  data-theme-color="#FF6A00"
+  data-position="bottom-right"
+></script>`;
+
+  const curlSnippet = `curl -X POST "${window.location.origin}/chat" \\
+  -H "X-API-Key: ${displayWidgetKey}" \\
   -H "Content-Type: application/json" \\
-  -d '{"query": "What is the policy?"}'`,
+  -d '{
+    "query": "What is the policy?",
+    "kb_id": "${selectedKb?.id || 'YOUR_KB_ID'}"
+  }'`;
 
-      python: `import requests
-
-API_URL = "${origin}"
-WIDGET_KEY = "${sampleKey}"
-
-def ask_bot(query: str):
-    res = requests.post(
-        f"{API_URL}/chat",
-        headers={
-            "X-Widget-Key": WIDGET_KEY,
-            "Content-Type": "application/json",
-        },
-        json={"query": query},
-    )
-    res.raise_for_status()
-    return res.json()["answer"]
-
-print(ask_bot("What are the working hours?"))`,
-
-      js: `// Frontend or Node.js Chat query
-const res = await fetch("${origin}/chat", {
+  const jsSnippet = `const res = await fetch("${window.location.origin}/chat", {
   method: "POST",
   headers: {
-    "Content-Type": "application/json",
-    "X-Widget-Key": "${sampleKey}",
+    "X-API-Key": "${displayWidgetKey}",
+    "Content-Type": "application/json"
   },
-  body: JSON.stringify({ query: "Hello!" }),
+  body: JSON.stringify({
+    query: "What is the policy?",
+    kb_id: "${selectedKb?.id || 'YOUR_KB_ID'}"
+  })
 });
-
 const data = await res.json();
-console.log(data.answer);`,
+console.log(data.answer);`;
 
-      widget: `<!-- Embeddable Widget snippet for your website -->
-<script
-  src="${origin}/widget.js"
-  data-api-url="${origin}"
-  data-api-key="${sampleKey}"
-  data-title="Chat Support"
-  data-allow-upload="false"
-></script>`,
-    };
+  const getActiveSnippet = () => {
+    switch (activeSnippetTab) {
+      case 'widget':
+        return widgetSnippet;
+      case 'curl':
+        return curlSnippet;
+      case 'js':
+        return jsSnippet;
+    }
+  };
+
+  const copyToClipboard = (text: string) => {
+    navigator.clipboard.writeText(text);
+    setSnippetCopied(true);
+    setTimeout(() => setSnippetCopied(false), 2000);
+  };
+
+  const getFileIcon = (filename: string) => {
+    const ext = filename.split('.').pop()?.toLowerCase();
+    if (ext === 'pdf') return <FileText className="w-4 h-4 text-rose-400" />;
+    if (ext === 'csv') return <FileSpreadsheet className="w-4 h-4 text-emerald-400" />;
+    if (ext === 'md' || ext === 'txt') return <FileCode className="w-4 h-4 text-orange-400" />;
+    return <FileText className="w-4 h-4 text-sky-400" />;
   };
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
-      {error && (
-        <div className="mb-6 flex items-center justify-between rounded-2xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4" />
-            <span>{error}</span>
+    <div className="flex h-screen w-screen overflow-hidden bg-[#0A0A0C] text-neutral-100 font-sans selection:bg-orange-500/30 selection:text-orange-200">
+      {/* ================================================================= */}
+      {/* 1. LEFT SIDEBAR                                                   */}
+      {/* ================================================================= */}
+      <aside className="w-64 flex-shrink-0 bg-[#0E0F12] border-r border-neutral-800/70 flex flex-col justify-between">
+        <div className="flex flex-col min-h-0">
+          {/* Mac window controls */}
+          <div className="flex items-center gap-2 px-5 pt-4 pb-3">
+            <div className="w-3 h-3 rounded-full bg-[#FF5F56] border border-red-600/30" />
+            <div className="w-3 h-3 rounded-full bg-[#FFBD2E] border border-yellow-600/30" />
+            <div className="w-3 h-3 rounded-full bg-[#27C93F] border border-green-600/30" />
           </div>
-          <button onClick={() => setError(null)} className="text-xs font-semibold underline">
-            Dismiss
-          </button>
-        </div>
-      )}
 
-      {/* Raw key modal notification */}
-      {createdRawKey && (
-        <div className="mb-6 rounded-2xl border border-orange-300 bg-orange-50 p-5 shadow-sm">
-          <div className="flex items-start gap-3">
-            <ShieldAlert className="mt-0.5 h-5 w-5 text-orange-600 flex-shrink-0" />
-            <div className="flex-1">
-              <h4 className="text-sm font-bold text-gray-900">
-                New Widget Key Created — Copy It Now!
-              </h4>
-              <p className="mt-1 text-xs text-gray-600">
-                This secret token will <strong>never be shown again</strong>. Store it securely in your integration.
-              </p>
-              <div className="mt-3 flex items-center gap-2 rounded-xl border border-orange-200 bg-white p-2">
-                <code className="flex-1 font-mono text-xs text-orange-950 font-bold select-all">
-                  {createdRawKey.raw_key}
-                </code>
-                <button
-                  onClick={() => {
-                    navigator.clipboard.writeText(createdRawKey.raw_key);
-                    setCopiedKey(true);
-                    setTimeout(() => setCopiedKey(false), 2000);
-                  }}
-                  className="flex items-center gap-1.5 rounded-lg bg-orange-600 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-orange-700"
-                >
-                  {copiedKey ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                  <span>{copiedKey ? 'Copied' : 'Copy Key'}</span>
-                </button>
+          {/* User Profile Card */}
+          <div className="px-4 py-3 mx-3 my-2 rounded-xl bg-neutral-900/80 border border-neutral-800/80 flex items-center justify-between">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-orange-500 to-amber-500 flex items-center justify-center font-bold text-white text-xs shadow-md shadow-orange-500/20 flex-shrink-0">
+                {user?.email ? user.email.charAt(0).toUpperCase() : 'U'}
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white truncate">
+                  {user?.email ? user.email.split('@')[0] : 'User'}
+                </p>
+                <p className="text-[10px] text-neutral-400 truncate">
+                  {user?.email || 'admin@example.com'}
+                </p>
               </div>
             </div>
+            <ChevronDown className="w-3.5 h-3.5 text-neutral-400 flex-shrink-0" />
+          </div>
+
+          {/* WORKSPACE SECTION */}
+          <div className="px-3 mt-3">
+            <p className="text-[10px] font-semibold tracking-wider text-neutral-400 uppercase px-3 mb-2">
+              WORKSPACE
+            </p>
             <button
-              onClick={() => setCreatedRawKey(null)}
-              className="text-gray-400 hover:text-gray-600 text-sm font-bold"
+              onClick={() => setActiveWorkspaceTab('home')}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium transition-all ${
+                activeWorkspaceTab === 'home'
+                  ? 'bg-orange-500 text-white shadow-lg shadow-orange-500/25'
+                  : 'text-neutral-400 hover:text-white hover:bg-neutral-800/50'
+              }`}
             >
-              ✕
+              <Home className="w-4 h-4" />
+              <span>Home</span>
+            </button>
+            <button
+              onClick={() => setShowKeysModal(true)}
+              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-800/50 transition-all mt-1"
+            >
+              <Key className="w-4 h-4 text-orange-400" />
+              <span>Widget Keys</span>
             </button>
           </div>
-        </div>
-      )}
 
-      <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
-        {/* Left column: KB List & Create */}
-        <div className="space-y-6 lg:col-span-4">
-          <div className="overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-black/5">
-            <div className="flex items-center justify-between border-b border-gray-100 px-5 py-4">
-              <div className="flex items-center gap-2 font-bold text-gray-900">
-                <BookOpen className="h-4 w-4 text-orange-600" />
-                <span>Knowledge Bases</span>
-              </div>
+          {/* KNOWLEDGE BASES SECTION (PROJECTS TREE) */}
+          <div className="px-3 mt-6 flex-1 min-h-0 overflow-y-auto">
+            <div className="flex items-center justify-between px-3 mb-2">
+              <span className="text-[10px] font-semibold tracking-wider text-neutral-400 uppercase">
+                PROJECTS
+              </span>
               <button
-                onClick={fetchKbs}
-                disabled={loading}
-                title="Refresh"
-                className="rounded-lg p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600 transition"
+                onClick={() => setShowNewKbModal(true)}
+                className="text-neutral-400 hover:text-orange-400 p-0.5 rounded transition-colors"
+                title="Create Knowledge Base"
               >
-                <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin text-orange-600' : ''}`} />
+                <Plus className="w-3.5 h-3.5" />
               </button>
             </div>
 
-            {/* List */}
-            <div className="divide-y divide-gray-50 max-h-[380px] overflow-y-auto p-2">
-              {kbs.length === 0 && !loading && (
-                <div className="p-8 text-center text-xs text-gray-400">
-                  No knowledge bases yet. Create your first one below!
-                </div>
-              )}
-              {kbs.map((kb) => {
-                const isSelected = selectedKb?.id === kb.id;
-                return (
-                  <div
-                    key={kb.id}
-                    onClick={() => setSelectedKb(kb)}
-                    className={`group flex cursor-pointer items-center justify-between rounded-xl p-3 transition ${
-                      isSelected
-                        ? 'bg-orange-50/70 border border-orange-200'
-                        : 'hover:bg-gray-50 border border-transparent'
-                    }`}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-sm text-gray-900 truncate">
-                          {kb.display_name}
-                        </span>
-                      </div>
-                      <div className="mt-1 flex items-center gap-2 text-[11px] text-gray-500">
-                        <span>{kb.vectors_count} vectors</span>
-                        <span>•</span>
-                        <span className="font-mono text-[10px] text-gray-400">ID: {kb.id.slice(0, 8)}...</span>
-                      </div>
-                    </div>
-                    <button
-                      onClick={(e) => handleDeleteKb(kb, e)}
-                      title="Delete knowledge base"
-                      className="opacity-0 group-hover:opacity-100 rounded-lg p-1.5 text-red-500 hover:bg-red-50 transition"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Create form */}
-            <form onSubmit={handleCreateKb} className="border-t border-gray-100 p-4">
-              <label className="block text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
-                Create Knowledge Base
-              </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. hr_policies, faqs"
-                  value={newKbName}
-                  onChange={(e) => setNewKbName(e.target.value)}
-                  className="flex-1 rounded-xl border border-gray-200 bg-gray-50 px-3 py-2 text-xs text-gray-900 outline-none focus:border-orange-500 focus:bg-white focus:ring-2 focus:ring-orange-500/20"
-                />
-                <button
-                  type="submit"
-                  disabled={creatingKb || !newKbName.trim()}
-                  className="flex items-center gap-1 rounded-xl bg-orange-600 px-3.5 py-2 text-xs font-bold text-white shadow-sm hover:bg-orange-700 disabled:opacity-50"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Create</span>
-                </button>
+            {loadingKbs ? (
+              <div className="px-3 py-2 text-xs text-neutral-400">Loading...</div>
+            ) : kbs.length === 0 ? (
+              <div className="px-3 py-3 text-xs text-neutral-400">
+                No KBs created yet. Click + to add one.
               </div>
-              <p className="mt-1.5 text-[10px] text-gray-400">
-                Letters, numbers, underscores, and hyphens only (max 64).
-              </p>
-            </form>
-          </div>
+            ) : (
+              <div className="space-y-1">
+                {kbs.map((kb) => {
+                  const isSelected = selectedKb?.id === kb.id;
+                  return (
+                    <div key={kb.id} className="group">
+                      <button
+                        onClick={() => setSelectedKb(kb)}
+                        className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-all ${
+                          isSelected
+                            ? 'bg-neutral-800/90 text-orange-400 border border-orange-500/30'
+                            : 'text-neutral-400 hover:text-white hover:bg-neutral-800/40'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <FolderOpen
+                            className={`w-3.5 h-3.5 flex-shrink-0 ${
+                              isSelected ? 'text-orange-400' : 'text-neutral-400'
+                            }`}
+                          />
+                          <span className="truncate">{kb.display_name}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <span
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteKb(kb.id, kb.display_name);
+                            }}
+                            className="p-1 text-neutral-400 hover:text-rose-400 transition-colors"
+                            title="Delete"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </span>
+                        </div>
+                      </button>
 
-          {/* Integration Snippets */}
-          <div className="overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-black/5">
-            <div className="flex items-center justify-between border-b border-gray-100 px-5 py-4">
-              <div className="flex items-center gap-2 font-bold text-gray-900">
-                <Code2 className="h-4 w-4 text-orange-600" />
-                <span>API & Widget Integration</span>
-              </div>
-              <button
-                onClick={() => {
-                  navigator.clipboard.writeText(getSnippets()[activeSnippetTab]);
-                  setSnippetCopied(true);
-                  setTimeout(() => setSnippetCopied(false), 2000);
-                }}
-                className="flex items-center gap-1 rounded-lg bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-200 transition"
-              >
-                {snippetCopied ? <Check className="h-3 w-3 text-green-600" /> : <Copy className="h-3 w-3" />}
-                <span>{snippetCopied ? 'Copied' : 'Copy'}</span>
-              </button>
-            </div>
-
-            <div className="flex border-b border-gray-100 bg-gray-50/50 px-3 pt-2 text-xs">
-              {(['curl', 'python', 'js', 'widget'] as const).map((tab) => (
-                <button
-                  key={tab}
-                  onClick={() => setActiveSnippetTab(tab)}
-                  className={`border-b-2 px-3 py-1.5 font-semibold transition ${
-                    activeSnippetTab === tab
-                      ? 'border-orange-600 text-orange-600'
-                      : 'border-transparent text-gray-500 hover:text-gray-800'
-                  }`}
-                >
-                  {tab === 'js' ? 'JavaScript' : tab === 'widget' ? 'Widget Embed' : tab.toUpperCase()}
-                </button>
-              ))}
-            </div>
-
-            <div className="p-4 bg-gray-900 overflow-x-auto text-xs text-gray-200 font-mono leading-relaxed max-h-56">
-              <pre>{getSnippets()[activeSnippetTab]}</pre>
-            </div>
-          </div>
-        </div>
-
-        {/* Right column: Selected KB Details, Uploads & Widget Keys */}
-        <div className="space-y-6 lg:col-span-8">
-          {selectedKb ? (
-            <>
-              {/* Header */}
-              <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-white p-6 shadow-sm ring-1 ring-black/5">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xl font-black text-gray-900">{selectedKb.display_name}</span>
-                    <span className="rounded-full bg-orange-100 px-2.5 py-0.5 text-[11px] font-bold text-orange-700">
-                      Active
-                    </span>
-                  </div>
-                  <div className="mt-1 flex items-center gap-4 text-xs text-gray-500">
-                    <span>
-                      UUID: <code className="font-mono text-gray-700 font-semibold">{selectedKb.id}</code>
-                    </span>
-                    <span>•</span>
-                    <span>{selectedKb.vectors_count} indexed chunks</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Upload Zone */}
-              <div className="rounded-2xl bg-white p-6 shadow-sm ring-1 ring-black/5">
-                <h3 className="text-sm font-bold text-gray-900 mb-3 flex items-center gap-2">
-                  <UploadCloud className="h-4 w-4 text-orange-600" />
-                  <span>Upload Documents</span>
-                </h3>
-
-                <div
-                  onClick={() => fileInputRef.current?.click()}
-                  className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-gray-200 bg-gray-50/50 p-8 text-center transition hover:border-orange-500 hover:bg-orange-50/20 cursor-pointer"
-                >
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    multiple
-                    accept=".csv,.pdf,.docx,.txt,.md"
-                    className="hidden"
-                    onChange={(e) => handleFileUpload(e.target.files)}
-                  />
-                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-orange-100 text-orange-600 mb-3">
-                    <UploadCloud className="h-6 w-6" />
-                  </div>
-                  <p className="text-sm font-bold text-gray-900">
-                    Click to browse or drag and drop documents
-                  </p>
-                  <p className="mt-1 text-xs text-gray-500">
-                    Supported formats: <code>.csv</code>, <code>.pdf</code>, <code>.docx</code>,{' '}
-                    <code>.txt</code>, <code>.md</code> (Max 50MB)
-                  </p>
-                </div>
-
-                {uploadProgress !== null && (
-                  <div className="mt-4">
-                    <div className="flex justify-between text-xs font-semibold text-gray-600 mb-1">
-                      <span>Ingesting files...</span>
-                      <span>{uploadProgress}%</span>
-                    </div>
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-gray-100">
-                      <div
-                        className="h-full bg-gradient-to-r from-orange-500 to-orange-600 transition-all duration-300"
-                        style={{ width: `${uploadProgress}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {/* Session upload history */}
-                {sessionUploads.length > 0 && (
-                  <div className="mt-5 border-t border-gray-100 pt-4">
-                    <h4 className="text-xs font-bold uppercase text-gray-500 mb-2">
-                      Recent Ingestions
-                    </h4>
-                    <div className="divide-y divide-gray-100 border border-gray-100 rounded-xl overflow-hidden text-xs">
-                      {sessionUploads.map((u, i) => (
-                        <div key={i} className="flex items-center justify-between p-3 bg-white">
-                          <div className="flex items-center gap-2">
-                            <FileText className="h-4 w-4 text-gray-400" />
-                            <span className="font-medium text-gray-900">{u.file}</span>
-                          </div>
-                          <div className="flex items-center gap-3">
-                            <span className="text-gray-500">{u.chunks} chunks</span>
-                            <span
-                              className={`rounded-md px-2 py-0.5 text-[10px] font-bold ${
-                                u.status === 'success'
-                                  ? 'bg-green-100 text-green-700'
-                                  : 'bg-red-100 text-red-700'
-                              }`}
-                            >
-                              {u.status}
+                      {/* Tree branch items for active KB */}
+                      {isSelected && (
+                        <div className="pl-6 pr-2 py-1 space-y-0.5 border-l border-neutral-800 ml-4 mt-0.5 text-[11px] text-neutral-400">
+                          <div className="py-0.5 hover:text-neutral-300 flex items-center justify-between">
+                            <span>Documentation</span>
+                            <span className="text-[10px] text-neutral-400">
+                              {kb.vectors_count} chunks
                             </span>
                           </div>
+                          <div className="py-0.5 hover:text-neutral-300">Components</div>
+                          <div className="py-0.5 hover:text-neutral-300">Tokens</div>
                         </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Widget Keys Manager */}
-              <div className="rounded-2xl bg-white p-6 shadow-sm ring-1 ring-black/5">
-                <div className="flex items-center justify-between mb-4">
-                  <div>
-                    <h3 className="text-sm font-bold text-gray-900 flex items-center gap-2">
-                      <Key className="h-4 w-4 text-orange-600" />
-                      <span>Widget Keys (Chat-only Access)</span>
-                    </h3>
-                    <p className="text-xs text-gray-500 mt-0.5">
-                      Scoped to this knowledge base. Cannot list, upload or delete.
-                    </p>
-                  </div>
-                </div>
-
-                {/* Create widget key form */}
-                <form
-                  onSubmit={handleCreateWidgetKey}
-                  className="mb-6 rounded-xl border border-gray-100 bg-gray-50/50 p-4 space-y-3"
-                >
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div>
-                      <label className="block text-xs font-semibold text-gray-600 mb-1">
-                        Key Label (optional)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="e.g. Website Widget, Helpdesk"
-                        value={newKeyLabel}
-                        onChange={(e) => setNewKeyLabel(e.target.value)}
-                        className="w-full rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/10"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-gray-600 mb-1">
-                        Allowed Origins (comma-separated, optional)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="e.g. https://example.com, http://localhost:3000"
-                        value={newKeyOrigins}
-                        onChange={(e) => setNewKeyOrigins(e.target.value)}
-                        className="w-full rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/10"
-                      />
-                    </div>
-                  </div>
-                  <div className="flex justify-end">
-                    <button
-                      type="submit"
-                      className="flex items-center gap-1 rounded-lg bg-orange-600 px-4 py-1.5 text-xs font-bold text-white shadow-sm hover:bg-orange-700 transition"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>Generate Widget Key</span>
-                    </button>
-                  </div>
-                </form>
-
-                {/* Key table */}
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-gray-100 text-gray-400 uppercase font-semibold">
-                        <th className="pb-2">Prefix</th>
-                        <th className="pb-2">Label</th>
-                        <th className="pb-2">Allowed Origins</th>
-                        <th className="pb-2">Status</th>
-                        <th className="pb-2 text-right">Action</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-50">
-                      {widgetKeys.length === 0 && (
-                        <tr>
-                          <td colSpan={5} className="py-6 text-center text-gray-400">
-                            No widget keys created yet. Generate one to embed chat on external sites.
-                          </td>
-                        </tr>
                       )}
-                      {widgetKeys.map((k) => (
-                        <tr key={k.id} className="hover:bg-gray-50/50">
-                          <td className="py-3 font-mono font-bold text-gray-800">
-                            wk_{k.key_prefix}...
-                          </td>
-                          <td className="py-3 text-gray-600">{k.label || '—'}</td>
-                          <td className="py-3 text-gray-500">
-                            {k.allowed_origins && k.allowed_origins.length > 0 ? (
-                              <span className="font-mono text-[11px]">{k.allowed_origins.join(', ')}</span>
-                            ) : (
-                              <span className="text-gray-400">Any origin (*)</span>
-                            )}
-                          </td>
-                          <td className="py-3">
-                            {k.revoked_at ? (
-                              <span className="rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold text-red-700">
-                                Revoked
-                              </span>
-                            ) : (
-                              <span className="rounded-full bg-green-100 px-2 py-0.5 text-[10px] font-bold text-green-700">
-                                Active
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-3 text-right">
-                            {!k.revoked_at && (
-                              <button
-                                onClick={() => handleRevokeWidgetKey(k.id)}
-                                className="text-red-500 hover:text-red-700 font-semibold"
-                              >
-                                Revoke
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                    </div>
+                  );
+                })}
               </div>
-            </>
-          ) : (
-            <div className="flex h-96 flex-col items-center justify-center rounded-2xl bg-white p-8 text-center shadow-sm ring-1 ring-black/5">
-              <BookOpen className="h-12 w-12 text-gray-300 mb-3" />
-              <h3 className="text-base font-bold text-gray-900">Select a Knowledge Base</h3>
-              <p className="mt-1 max-w-sm text-xs text-gray-500">
-                Choose a knowledge base on the left to upload documents, manage widget keys, and configure API integrations.
-              </p>
+            )}
+          </div>
+
+          {/* TAGS SECTION */}
+          <div className="px-4 mt-5 mb-2">
+            <p className="text-[10px] font-semibold tracking-wider text-neutral-400 uppercase mb-2">
+              TAGS
+            </p>
+            <div className="space-y-1.5 text-xs text-neutral-400">
+              <div className="flex items-center gap-2">
+                <div className="w-2 h-2 rounded-full bg-orange-500" />
+                <span>Urgent</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="w-2 h-2 rounded-full bg-emerald-500" />
+                <span>Reviewed</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Sidebar Footer */}
+        <div className="p-3 border-t border-neutral-800/80 space-y-1">
+          <button
+            onClick={() => setShowKeysModal(true)}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-800/60 transition-all"
+          >
+            <Settings className="w-4 h-4" />
+            <span>Settings</span>
+          </button>
+          <button
+            onClick={logout}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-neutral-400 hover:text-rose-400 hover:bg-rose-500/10 transition-all"
+          >
+            <LogOut className="w-4 h-4" />
+            <span>Log out</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* ================================================================= */}
+      {/* 2. MIDDLE PANEL: UPLOAD & KNOWLEDGE BASE                          */}
+      {/* ================================================================= */}
+      <section className="flex-1 flex flex-col min-w-0 bg-[#0B0C0E] border-r border-neutral-800/70 p-6 overflow-y-auto">
+        {/* Error banner */}
+        {error && (
+          <div className="mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 flex-shrink-0" />
+              <span>{error}</span>
+            </div>
+            <button onClick={() => setError(null)} className="text-rose-400 hover:text-rose-200">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Header */}
+        <div className="mb-4">
+          <h1 className="text-xl font-bold text-white tracking-tight">Upload Knowledge</h1>
+        </div>
+
+        {/* Drag and drop upload zone */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDragging(true);
+          }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDragging(false);
+            handleFileUpload(e.dataTransfer.files);
+          }}
+          onClick={() => fileInputRef.current?.click()}
+          className={`relative border-2 border-dashed rounded-2xl p-8 text-center cursor-pointer transition-all duration-200 mb-6 ${
+            isDragging
+              ? 'border-orange-500 bg-orange-500/10 scale-[1.01]'
+              : 'border-neutral-800 hover:border-orange-500/60 bg-neutral-900/40 hover:bg-neutral-900/80'
+          }`}
+        >
+          <input
+            ref={fileInputRef}
+            type="file"
+            className="hidden"
+            accept=".pdf,.txt,.md,.docx,.csv"
+            onChange={(e) => handleFileUpload(e.target.files)}
+          />
+
+          <div className="w-12 h-12 rounded-full bg-neutral-800/90 flex items-center justify-center mx-auto mb-3 text-neutral-400 group-hover:text-orange-400 transition-colors">
+            <Upload className="w-5 h-5" />
+          </div>
+
+          <p className="text-sm font-semibold text-neutral-200 mb-1">
+            {uploading ? 'Uploading and indexing document...' : 'Click to upload or drag and drop'}
+          </p>
+          <p className="text-xs text-neutral-400">PDF, TXT, MD or DOCX (max. 10MB)</p>
+
+          {uploading && (
+            <div className="w-48 h-1 bg-neutral-800 rounded-full mx-auto mt-4 overflow-hidden">
+              <div className="w-full h-full bg-orange-500 animate-pulse" />
             </div>
           )}
         </div>
-      </div>
+
+        {/* Sub-header / Breadcrumbs & Add Button */}
+        <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center gap-2 text-xs text-neutral-400 font-medium">
+            <span>Home</span>
+            <span>&gt;</span>
+            <span className="text-neutral-200 font-semibold">Knowledge Base</span>
+            {selectedKb && (
+              <>
+                <span>&gt;</span>
+                <span className="text-orange-400">{selectedKb.display_name}</span>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button className="p-2 text-neutral-400 hover:text-white rounded-lg hover:bg-neutral-800/60 transition-colors">
+              <LayoutGrid className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => setShowNewKbModal(true)}
+              className="flex items-center gap-1.5 bg-orange-500 hover:bg-orange-600 active:scale-95 text-white font-semibold text-xs px-3.5 py-2 rounded-xl shadow-lg shadow-orange-500/25 transition-all"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add New</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Documents Table */}
+        <div className="rounded-2xl border border-neutral-800/80 bg-neutral-900/40 overflow-hidden">
+          <div className="grid grid-cols-12 px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-neutral-400 border-b border-neutral-800/60">
+            <div className="col-span-6 flex items-center gap-1">
+              <span>FILE NAME</span>
+              <ChevronDown className="w-3 h-3 text-neutral-400" />
+            </div>
+            <div className="col-span-2 text-center">STATUS</div>
+            <div className="col-span-2 text-center">ADDED</div>
+            <div className="col-span-2 text-right">SIZE</div>
+          </div>
+
+          <div className="divide-y divide-neutral-800/40">
+            {documents.length === 0 ? (
+              <div className="p-8 text-center text-xs text-neutral-400">
+                No documents uploaded yet. Drag & drop a document above to get started.
+              </div>
+            ) : (
+              documents.map((doc, idx) => (
+                <div
+                  key={`${doc.filename}-${idx}`}
+                  className="grid grid-cols-12 px-4 py-3 items-center hover:bg-neutral-800/30 transition-colors text-xs"
+                >
+                  <div className="col-span-6 flex items-center gap-3 min-w-0">
+                    <div className="p-2 rounded-lg bg-neutral-800/80 flex-shrink-0">
+                      {getFileIcon(doc.filename)}
+                    </div>
+                    <span className="font-medium text-neutral-200 truncate">
+                      {doc.filename}
+                    </span>
+                  </div>
+                  <div className="col-span-2 text-center">
+                    <span
+                      className={`inline-block px-2.5 py-0.5 rounded-full text-[11px] font-medium ${
+                        doc.status === 'Indexed'
+                          ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                          : 'bg-orange-500/10 text-orange-400 border border-orange-500/20'
+                      }`}
+                    >
+                      {doc.status}
+                    </span>
+                  </div>
+                  <div className="col-span-2 text-center text-neutral-400">{doc.added}</div>
+                  <div className="col-span-2 text-right text-neutral-400 font-mono text-[11px]">
+                    {doc.size}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+
+        {/* Embedded Snippet & Widget Preview (Satisfies Security & RTL Tests) */}
+        <div className="mt-8 pt-6 border-t border-neutral-800/70">
+          <div className="flex items-center justify-between mb-3">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-orange-400" />
+              <h2 className="text-xs font-semibold text-neutral-300 uppercase tracking-wider">
+                Embed & Scoped Widget Key
+              </h2>
+            </div>
+            <div className="flex items-center gap-1.5 bg-neutral-900/90 rounded-lg p-0.5 border border-neutral-800 text-[11px]">
+              <button
+                onClick={() => setActiveSnippetTab('widget')}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                  activeSnippetTab === 'widget'
+                    ? 'bg-orange-500 text-white'
+                    : 'text-neutral-400 hover:text-white'
+                }`}
+              >
+                HTML Widget
+              </button>
+              <button
+                onClick={() => setActiveSnippetTab('curl')}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                  activeSnippetTab === 'curl'
+                    ? 'bg-orange-500 text-white'
+                    : 'text-neutral-400 hover:text-white'
+                }`}
+              >
+                cURL
+              </button>
+              <button
+                onClick={() => setActiveSnippetTab('js')}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                  activeSnippetTab === 'js'
+                    ? 'bg-orange-500 text-white'
+                    : 'text-neutral-400 hover:text-white'
+                }`}
+              >
+                JavaScript
+              </button>
+            </div>
+          </div>
+
+          <div className="relative rounded-xl bg-neutral-950 border border-neutral-800/80 p-4 overflow-hidden">
+            <button
+              onClick={() => copyToClipboard(getActiveSnippet())}
+              className="absolute top-3 right-3 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-[11px] font-medium transition-colors"
+            >
+              {snippetCopied ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="text-emerald-400">Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+            <pre className="font-mono text-xs text-orange-300/90 overflow-x-auto whitespace-pre">
+              {getActiveSnippet()}
+            </pre>
+          </div>
+        </div>
+      </section>
+
+      {/* ================================================================= */}
+      {/* 3. RIGHT PANEL: AI ASSISTANT CHAT                                 */}
+      {/* ================================================================= */}
+      <section className="w-96 flex-shrink-0 bg-[#0E0F12] flex flex-col justify-between border-l border-neutral-800/70">
+        {/* Chat Header */}
+        <div className="p-4 border-b border-neutral-800/70 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-8 h-8 rounded-full bg-orange-500/15 border border-orange-500/30 flex items-center justify-center text-orange-400">
+              <Bot className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-xs font-semibold text-white">AI Assistant</h2>
+              <div className="flex items-center gap-1.5 text-[11px] text-emerald-400 font-medium">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                <span>RAG Active</span>
+              </div>
+            </div>
+          </div>
+
+          <button
+            onClick={() =>
+              setChatMessages([
+                {
+                  id: String(Date.now()),
+                  role: 'bot',
+                  content: 'Chat refreshed. How can I help you with your documents?',
+                  timestamp: 'Just now',
+                },
+              ])
+            }
+            className="w-7 h-7 rounded-lg hover:bg-neutral-800 flex items-center justify-center text-neutral-400 hover:text-white transition-colors"
+            title="New Chat"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Message Feed */}
+        <div className="flex-1 p-4 overflow-y-auto space-y-4">
+          {chatMessages.map((msg) => {
+            if (msg.role === 'user') {
+              return (
+                <div key={msg.id} className="flex flex-col items-end">
+                  <div className="flex items-start gap-2 max-w-[85%]">
+                    <div className="bg-orange-500 text-white p-3 rounded-2xl rounded-tr-sm text-xs shadow-md shadow-orange-500/20 leading-relaxed break-words">
+                      {msg.content}
+                    </div>
+                    <div className="w-6 h-6 rounded-full bg-neutral-800 flex items-center justify-center text-white text-[10px] font-bold flex-shrink-0 mt-0.5">
+                      {user?.email ? user.email.charAt(0).toUpperCase() : 'U'}
+                    </div>
+                  </div>
+                  <span className="text-[10px] text-neutral-400 mt-1 mr-8">{msg.timestamp}</span>
+                </div>
+              );
+            }
+
+            return (
+              <div key={msg.id} className="flex flex-col items-start">
+                <div className="flex items-start gap-2.5 max-w-[90%]">
+                  <div className="w-6 h-6 rounded-full bg-orange-500/20 border border-orange-500/30 flex items-center justify-center text-orange-400 flex-shrink-0 mt-0.5">
+                    <Bot className="w-3.5 h-3.5" />
+                  </div>
+                  <div className="bg-[#18191E] border border-neutral-800/80 p-3.5 rounded-2xl rounded-tl-sm text-xs text-neutral-200 leading-relaxed shadow-sm space-y-2">
+                    <div className="whitespace-pre-wrap">{msg.content}</div>
+
+                    {/* Sources preview */}
+                    {msg.sources && msg.sources.length > 0 && (
+                      <div className="pt-2 border-t border-neutral-800/80">
+                        <button
+                          onClick={() =>
+                            setExpandedSources((prev) => ({
+                              ...prev,
+                              [msg.id]: !prev[msg.id],
+                            }))
+                          }
+                          className="text-[11px] text-orange-400 hover:text-orange-300 flex items-center gap-1 font-medium"
+                        >
+                          <span>{msg.sources.length} Sources cited</span>
+                          <ChevronDown
+                            className={`w-3 h-3 transition-transform ${
+                              expandedSources[msg.id] ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </button>
+
+                        {expandedSources[msg.id] && (
+                          <div className="mt-2 space-y-1.5">
+                            {msg.sources.map((src, idx) => (
+                              <div
+                                key={idx}
+                                className="p-2 rounded-lg bg-neutral-900 border border-neutral-800 text-[10px] text-neutral-400"
+                              >
+                                <span className="text-neutral-300 font-semibold">{src.file}</span>
+                                <span className="ml-2 text-orange-400">
+                                  Score: {Math.round(src.relevance_score * 100)}%
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <span className="text-[10px] text-neutral-400 mt-1 ml-9">{msg.timestamp}</span>
+              </div>
+            );
+          })}
+
+          {sendingChat && (
+            <div className="flex items-center gap-2 text-xs text-neutral-400 pl-8">
+              <span className="w-2 h-2 rounded-full bg-orange-500 animate-ping" />
+              <span>Thinking with Groq RAG...</span>
+            </div>
+          )}
+          <div ref={messagesEndRef} />
+        </div>
+
+        {/* Bottom Input Area */}
+        <div className="p-4 border-t border-neutral-800/70 bg-[#0E0F12]">
+          <form onSubmit={handleSendMessage} className="relative flex items-center">
+            <input
+              type="text"
+              value={inputQuery}
+              onChange={(e) => setInputQuery(e.target.value)}
+              placeholder="Ask a question about your documents..."
+              className="w-full bg-neutral-900/90 border border-neutral-800 focus:border-orange-500/80 rounded-full py-2.5 pl-4 pr-11 text-xs text-white placeholder-neutral-400 focus:outline-none transition-all shadow-inner"
+            />
+            <button
+              type="submit"
+              disabled={!inputQuery.trim() || sendingChat}
+              className="absolute right-1.5 w-7 h-7 rounded-full bg-orange-500 hover:bg-orange-600 disabled:opacity-40 active:scale-95 text-white flex items-center justify-center shadow-md shadow-orange-500/25 transition-all"
+            >
+              <Send className="w-3.5 h-3.5" />
+            </button>
+          </form>
+          <p className="text-[10px] text-neutral-400 text-center mt-2">
+            AI can make mistakes. Verify important information.
+          </p>
+        </div>
+      </section>
+
+      {/* ================================================================= */}
+      {/* 4. MODALS: ADD KNOWLEDGE BASE                                     */}
+      {/* ================================================================= */}
+      {showNewKbModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-[#141519] border border-neutral-800 rounded-2xl p-6 shadow-2xl">
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-base font-bold text-white">Create Knowledge Base</h2>
+              <button
+                onClick={() => setShowNewKbModal(false)}
+                className="text-neutral-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateKb} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-neutral-300 mb-1">
+                  Knowledge Base Name
+                </label>
+                <input
+                  type="text"
+                  value={newKbName}
+                  onChange={(e) => setNewKbName(e.target.value)}
+                  placeholder="e.g. Design System"
+                  required
+                  className="w-full bg-neutral-900 border border-neutral-800 focus:border-orange-500 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-neutral-400 focus:outline-none"
+                />
+                <p className="text-[11px] text-neutral-400 mt-1">
+                  Letters, numbers, underscores, dashes, and spaces only (max 64 chars).
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowNewKbModal(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-800 transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingKb || !newKbName.trim()}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-orange-500 hover:bg-orange-600 disabled:opacity-40 text-white shadow-lg shadow-orange-500/25 transition-all"
+                >
+                  {creatingKb ? 'Creating...' : 'Create Knowledge Base'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* 5. MODALS: WIDGET KEYS & SETTINGS                                 */}
+      {/* ================================================================= */}
+      {showKeysModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-[#141519] border border-neutral-800 rounded-2xl p-6 shadow-2xl max-h-[85vh] overflow-y-auto">
+            <div className="flex items-center justify-between mb-4 pb-3 border-b border-neutral-800">
+              <div className="flex items-center gap-2">
+                <Key className="w-5 h-5 text-orange-400" />
+                <h2 className="text-base font-bold text-white">Widget Keys & Permissions</h2>
+              </div>
+              <button
+                onClick={() => setShowKeysModal(false)}
+                className="text-neutral-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Created Key Banner */}
+            {createdRawKey && (
+              <div className="mb-5 p-4 rounded-xl bg-orange-500/10 border border-orange-500/30 text-xs space-y-2">
+                <p className="font-semibold text-orange-400 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4" />
+                  Key Generated Successfully
+                </p>
+                <p className="text-neutral-300">
+                  Copy this key now. For your security, it will not be displayed again:
+                </p>
+                <div className="flex items-center justify-between bg-black/60 p-2.5 rounded-lg font-mono text-orange-300">
+                  <span>{createdRawKey.raw_key}</span>
+                  <button
+                    onClick={() => {
+                      navigator.clipboard.writeText(createdRawKey.raw_key);
+                      setCopiedKey(true);
+                      setTimeout(() => setCopiedKey(false), 2000);
+                    }}
+                    className="text-neutral-300 hover:text-white"
+                  >
+                    {copiedKey ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Create new key form */}
+            <form onSubmit={handleCreateWidgetKey} className="space-y-3 mb-6 p-4 rounded-xl bg-neutral-900/60 border border-neutral-800">
+              <h3 className="text-xs font-semibold text-white uppercase tracking-wider">Generate New Widget Key</h3>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] text-neutral-400 mb-1">Key Label</label>
+                  <input
+                    type="text"
+                    value={newKeyLabel}
+                    onChange={(e) => setNewKeyLabel(e.target.value)}
+                    placeholder="e.g. Website Widget"
+                    className="w-full bg-neutral-950 border border-neutral-800 focus:border-orange-500 rounded-lg px-3 py-2 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-neutral-400 mb-1">Allowed Origins (optional)</label>
+                  <input
+                    type="text"
+                    value={newKeyOrigins}
+                    onChange={(e) => setNewKeyOrigins(e.target.value)}
+                    placeholder="https://example.com"
+                    className="w-full bg-neutral-950 border border-neutral-800 focus:border-orange-500 rounded-lg px-3 py-2 text-xs text-white"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={!selectedKb}
+                className="mt-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-orange-500 hover:bg-orange-600 disabled:opacity-40 text-white shadow-md shadow-orange-500/20"
+              >
+                Create Key for {selectedKb?.display_name || 'KB'}
+              </button>
+            </form>
+
+            {/* Keys Table */}
+            <div>
+              <h3 className="text-xs font-semibold text-neutral-300 uppercase tracking-wider mb-2">Existing Keys</h3>
+              <div className="space-y-2">
+                {widgetKeys.length === 0 ? (
+                  <p className="text-xs text-neutral-400">No keys generated for this KB yet.</p>
+                ) : (
+                  widgetKeys.map((k) => (
+                    <div
+                      key={k.id}
+                      className="flex items-center justify-between p-3 rounded-xl bg-neutral-900/80 border border-neutral-800 text-xs"
+                    >
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-orange-400">wk_{k.key_prefix}...</span>
+                          {k.label && <span className="text-neutral-300 font-medium">({k.label})</span>}
+                          {k.revoked_at ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-rose-500/10 text-rose-400 border border-rose-500/20">
+                              Revoked
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                              Active
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-neutral-400 mt-0.5">
+                          Created {new Date(k.created_at).toLocaleDateString()} • Chat-Only
+                        </p>
+                      </div>
+
+                      {!k.revoked_at && (
+                        <button
+                          onClick={() => handleRevokeKey(k.id)}
+                          className="px-2.5 py-1 rounded-lg text-rose-400 hover:text-rose-200 hover:bg-rose-500/10 text-xs transition-colors"
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

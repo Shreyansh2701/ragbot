@@ -47,3 +47,11 @@ export interface UploadResult {
   status: string;
 }
 
+export interface DocItem {
+  filename: string;
+  status: 'Indexed' | 'Processing';
+  added: string;
+  size: string;
+  chunks?: number;
+}
+

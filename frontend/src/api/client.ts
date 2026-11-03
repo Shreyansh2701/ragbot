@@ -5,6 +5,7 @@ import {
   WidgetKeyCreated,
   UploadResult,
   User,
+  DocItem,
 } from '../types';
 
 let accessToken: string | null = localStorage.getItem('gcb_access_token');
@@ -125,6 +126,8 @@ export const kbApi = {
   create: (display_name: string) =>
     api.post<KnowledgeBase>('/knowledge-bases', { display_name }),
   delete: (id: string) => api.delete(`/knowledge-bases/${id}`),
+  listDocuments: (kbId: string) =>
+    api.get<DocItem[]>(`/knowledge-bases/${kbId}/documents`),
 };
 
 export const widgetKeyApi = {

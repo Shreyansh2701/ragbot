@@ -1,6 +1,7 @@
 """
 RAG (Retrieval-Augmented Generation) pipeline module.
 Orchestrates embedding, retrieval, and LLM answer generation.
+Supports user-specified knowledge base / collection querying.
 """
 
 from __future__ import annotations
@@ -76,35 +77,39 @@ def chat(
     query: str,
     top_k: Optional[int] = None,
     source_filter: Optional[str] = None,
+    collection_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Process a user query through the full RAG pipeline.
+    Process a user query through the full RAG pipeline against a target knowledge base.
     
     Steps:
         1. Embed the query
-        2. Retrieve top-k relevant chunks from Qdrant
+        2. Retrieve top-k relevant chunks from the target Qdrant collection
         3. Build a grounded prompt with context
         4. Generate an answer via Groq LLM
-        5. Return the answer with source citations
+        5. Return the answer with source citations and active knowledge base
     
     Args:
         query: The user's question.
         top_k: Number of chunks to retrieve (defaults to settings.TOP_K).
         source_filter: Optional filter by source file name.
+        collection_name: Optional target knowledge base / collection name.
         
     Returns:
-        Dict with keys: answer, sources, query.
+        Dict with keys: answer, sources, query, knowledge_base.
     """
-    logger.info(f"Processing query: {query[:80]}...")
+    active_kb = collection_name or settings.QDRANT_COLLECTION
+    logger.info(f"Processing query on knowledge base '{active_kb}': {query[:80]}...")
     
     # Step 1: Embed the query
     query_embedding = embed_text(query)
     
-    # Step 2: Retrieve relevant chunks
+    # Step 2: Retrieve relevant chunks from the requested knowledge base
     results = search(
         query_embedding=query_embedding,
         top_k=top_k,
         source_filter=source_filter,
+        collection_name=collection_name,
     )
     
     if not results:
@@ -112,6 +117,7 @@ def chat(
             "answer": "I don't have enough information in my knowledge base to answer this question.",
             "sources": [],
             "query": query,
+            "knowledge_base": active_kb,
         }
     
     # Step 3: Build context-augmented prompt
@@ -148,9 +154,9 @@ def chat(
             "relevance_score": round(result.get("score", 0), 4),
         })
     
-    logger.info("Answer generated successfully.")
     return {
         "answer": answer,
         "sources": sources,
         "query": query,
+        "knowledge_base": active_kb,
     }

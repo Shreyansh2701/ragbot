@@ -3,9 +3,13 @@ Application configuration module.
 Loads all settings from environment variables and .env file with sensible defaults.
 """
 
+from __future__ import annotations
+
 import os
+import secrets
 import sys
 from pathlib import Path
+
 from dotenv import load_dotenv
 
 # Find and load .env file from project root or parent
@@ -39,29 +43,72 @@ class Settings:
     # --- Retrieval Configuration ---
     TOP_K: int = int(os.getenv("TOP_K", "5"))
 
-    # --- API Configuration ---
-    API_KEY: str = os.getenv("API_KEY", _DEFAULT_SENTINEL)
+    # --- CORS ---
     ALLOWED_ORIGINS: str = os.getenv("ALLOWED_ORIGINS", "*")
+
+    # --- Server ---
     HOST: str = os.getenv("HOST", "0.0.0.0")
     PORT: int = int(os.getenv("PORT", "8000"))
 
     # --- App Metadata ---
     APP_TITLE: str = os.getenv("APP_TITLE", "GlobalChatbot")
-    APP_VERSION: str = os.getenv("APP_VERSION", "1.0.0")
+    APP_VERSION: str = os.getenv("APP_VERSION", "2.0.0")
+
+    # --- JWT ---
+    JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "")
+    JWT_ALGORITHM: str = os.getenv("JWT_ALGORITHM", "HS256")
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
+    REFRESH_TOKEN_EXPIRE_DAYS: int = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
+
+    # --- Cookies ---
+    # Set to False in development (HTTP), True in production (HTTPS)
+    COOKIE_SECURE: bool = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+
+    # --- Database ---
+    DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./globalchatbot.db")
+
+    # --- Seed Admin (created on first run if no users exist) ---
+    ADMIN_EMAIL: str = os.getenv("ADMIN_EMAIL", "")
+    ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "")
+
+    # --- Per-user Quotas ---
+    QUOTA_MAX_KBS: int = int(os.getenv("QUOTA_MAX_KBS", "10"))
+    QUOTA_MAX_UPLOAD_MB: int = int(os.getenv("QUOTA_MAX_UPLOAD_MB", "50"))
+
+    # --- Rate Limiting (slowapi / limits format) ---
+    RATE_LIMIT_AUTH: str = os.getenv("RATE_LIMIT_AUTH", "10/minute")
+    RATE_LIMIT_API: str = os.getenv("RATE_LIMIT_API", "60/minute")
+
+    # --- Legacy API key (deprecated, accepted only for widget widget-key chat calls) ---
+    # Remove after deprecation window expires.
+    API_KEY: str = os.getenv("API_KEY", _DEFAULT_SENTINEL)
 
 
 # Singleton settings instance
 settings = Settings()
 
-# Fail fast if the API key is unset or still holds the insecure default value.
-# This prevents the server from starting with an open or well-known secret.
-_api_key_value = settings.API_KEY.strip()
-if not _api_key_value or _api_key_value == _DEFAULT_SENTINEL:
+# ---------------------------------------------------------------------------
+# Startup validation
+# ---------------------------------------------------------------------------
+
+_errors: list[str] = []
+
+# JWT secret must be explicitly set and sufficiently strong
+_jwt = settings.JWT_SECRET_KEY.strip()
+if not _jwt:
+    # Auto-generate a random key so the server can start in dev mode,
+    # but warn loudly — restarts will invalidate all tokens.
+    settings.JWT_SECRET_KEY = secrets.token_hex(32)
     print(
-        "FATAL: API_KEY is not configured or is still set to the insecure default.\n"
-        "Set a strong, unique secret in your .env file or environment:\n\n"
-        "  API_KEY=<your-secret-here>\n\n"
-        "Refusing to start.",
+        "WARNING: JWT_SECRET_KEY is not set. A random key was generated for this "
+        "process only — all tokens will be invalidated on restart. "
+        "Set JWT_SECRET_KEY in your .env file for production.",
         file=sys.stderr,
     )
+elif len(_jwt) < 32:
+    _errors.append("JWT_SECRET_KEY is too short (minimum 32 characters).")
+
+if _errors:
+    for err in _errors:
+        print(f"FATAL: {err}", file=sys.stderr)
     sys.exit(1)

@@ -3,14 +3,15 @@
 CLI tool for ingesting knowledge base files into the vector store.
 
 Usage:
-    # Ingest a single file
+    # Ingest a single file into default collection
     python ingest_cli.py path/to/file.csv
     
-    # Ingest all supported files in a directory
-    python ingest_cli.py path/to/knowledge/
+    # Ingest into a user-specified knowledge base / collection
+    python ingest_cli.py path/to/file.pdf --collection marketing_docs
+    python ingest_cli.py path/to/knowledge/ --kb customer_support
     
     # Ingest multiple files
-    python ingest_cli.py file1.csv file2.pdf file3.docx
+    python ingest_cli.py file1.csv file2.pdf file3.docx --kb my_team_kb
 """
 
 import argparse
@@ -35,14 +36,20 @@ def main():
         epilog="""
 Examples:
     python ingest_cli.py knowledge/employees.csv
-    python ingest_cli.py knowledge/
-    python ingest_cli.py doc1.pdf doc2.docx data.csv
+    python ingest_cli.py knowledge/ --kb hr_docs
+    python ingest_cli.py doc1.pdf doc2.docx data.csv --collection sales_faq
         """,
     )
     parser.add_argument(
         "paths",
         nargs="+",
-        help="File(s) or directory to ingest. Supported formats: .csv, .pdf, .docx",
+        help="File(s) or directory to ingest. Supported formats: .csv, .pdf, .docx, .txt, .md",
+    )
+    parser.add_argument(
+        "--collection", "--kb",
+        dest="collection",
+        default=None,
+        help="Target knowledge base / collection name (default from .env)",
     )
     parser.add_argument(
         "--json",
@@ -57,11 +64,11 @@ Examples:
         path = Path(path_str)
         
         if path.is_dir():
-            results = ingest_directory(str(path))
+            results = ingest_directory(str(path), collection_name=args.collection)
             all_results.extend(results)
         elif path.is_file():
             try:
-                result = ingest_file(str(path))
+                result = ingest_file(str(path), collection_name=args.collection)
                 all_results.append(result)
             except ValueError as e:
                 print(f"Error: {e}", file=sys.stderr)
@@ -69,6 +76,7 @@ Examples:
                     "file": path.name,
                     "chunks": 0,
                     "status": f"error: {str(e)}",
+                    "collection": args.collection or "default",
                 })
         else:
             print(f"Warning: '{path_str}' not found, skipping.", file=sys.stderr)
@@ -83,7 +91,8 @@ Examples:
         total_chunks = 0
         for r in all_results:
             status_icon = "✅" if r["status"] == "success" else "❌"
-            print(f"  {status_icon} {r['file']}: {r['chunks']} chunks ({r['status']})")
+            target_kb = r.get("collection", args.collection or "default")
+            print(f"  {status_icon} {r['file']} -> [{target_kb}]: {r['chunks']} chunks ({r['status']})")
             if r["status"] == "success":
                 total_chunks += r["chunks"]
         print(f"\nTotal: {len(all_results)} files, {total_chunks} chunks ingested")

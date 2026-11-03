@@ -1,323 +1,708 @@
 """
-FastAPI REST API module.
-Exposes the chatbot as a REST API with authentication, CORS, file upload,
-dynamic knowledge base selection, and serves the embeddable widget and hosted chat page.
+FastAPI REST API — Phase 2 rewrite.
+
+Auth model:
+  - POST /auth/*          – registration, login, token refresh, logout
+  - Authorization: Bearer  – all user-facing protected endpoints
+  - X-Widget-Key           – POST /chat only (widget embeds)
+  - X-API-Key              – legacy, accepted only for POST /chat during deprecation window
+
+Multi-tenant isolation:
+  - Every KB operation resolves ownership via get_owned_kb_or_404()
+  - Qdrant collection names are never accepted from or returned to clients
+  - GET /knowledge-bases filters by owner_id — never calls Qdrant global list
 """
 
 import logging
+import re
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import List, Optional, Tuple
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Security, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
-from fastapi.security import APIKeyHeader
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
+from sqlalchemy.orm import Session
 
+import app.crud as crud
+from app.auth import (
+    REFRESH_COOKIE_NAME,
+    clear_refresh_cookie,
+    create_access_token,
+    create_refresh_jwt,
+    decode_token,
+    generate_widget_key,
+    get_current_user,
+    get_current_user_or_widget,
+    set_refresh_cookie,
+    verify_password,
+)
+from app.database import engine, get_db
+from app.models import Base, KnowledgeBase, User, WidgetKey
+from app.quota import check_kb_quota, check_upload_size
+from app.rag import chat as rag_chat
 from app.ingestion import ingest_file
-from app.rag import chat
-from app.vector_store import (
-    delete_collection,
-    ensure_collection,
-    get_collection_info,
-    list_collections,
+from app.vector_store import delete_collection, ensure_collection, get_collection_info
+from app.schemas import (
+    ChatRequest,
+    ChatResponse,
+    CreateKBRequest,
+    CreateWidgetKeyRequest,
+    HealthResponse,
+    KBListItem,
+    KBResponse,
+    LoginRequest,
+    RegisterRequest,
+    SourceInfo,
+    TokenResponse,
+    UploadResponse,
+    UserResponse,
+    WidgetKeyCreatedResponse,
+    WidgetKeyResponse,
 )
 from config import settings
 
 logger = logging.getLogger(__name__)
 
-# --- FastAPI App ---
+# ---------------------------------------------------------------------------
+# Create all tables (Alembic manages this in prod; this handles dev cold-starts)
+# ---------------------------------------------------------------------------
+Base.metadata.create_all(bind=engine)
+
+# ---------------------------------------------------------------------------
+# Rate limiter
+# ---------------------------------------------------------------------------
+limiter = Limiter(key_func=get_remote_address)
+
+# ---------------------------------------------------------------------------
+# FastAPI app
+# ---------------------------------------------------------------------------
 app = FastAPI(
     title=settings.APP_TITLE,
     version=settings.APP_VERSION,
-    description="Production-ready RAG Chatbot with REST API, dynamic user-chosen knowledge bases, and embeddable widget.",
+    description="Production-ready multi-tenant RAG Chatbot.",
+    docs_url="/api/docs",
+    redoc_url="/api/redoc",
+    openapi_url="/api/openapi.json",
 )
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# --- CORS Configuration ---
-origins = [
-    origin.strip()
-    for origin in settings.ALLOWED_ORIGINS.split(",")
-    if origin.strip()
-]
-
-# If "*" is present, allow all origins.
-# NOTE: allow_credentials=True is incompatible with allow_origins=["*"] per the
-# CORS spec (browsers reject such responses). When all origins are permitted we
-# drop credentials support so the header combination is valid.
+# ---------------------------------------------------------------------------
+# CORS
+# ---------------------------------------------------------------------------
+origins = [o.strip() for o in settings.ALLOWED_ORIGINS.split(",") if o.strip()]
 allow_all = "*" in origins
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"] if allow_all else origins,
-    allow_credentials=not allow_all,  # credentials require an explicit origin list
+    allow_credentials=not allow_all,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# --- API Key Authentication ---
-api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
-
-async def verify_api_key(
-    header_key: Optional[str] = Security(api_key_header),
-) -> str:
+# ---------------------------------------------------------------------------
+# Security Headers Middleware
+# ---------------------------------------------------------------------------
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
     """
-    Validate the API key from the X-API-Key request header.
-
-    The query-parameter fallback (?api_key=) has been intentionally removed:
-    query parameters are recorded in server access logs, browser history, and
-    HTTP Referer headers, all of which would leak the secret.
-
-    Raises:
-        HTTPException: If the key is missing or invalid.
+    Enforce security headers:
+      - X-Content-Type-Options: nosniff
+      - Referrer-Policy: strict-origin-when-cross-origin
+      - Content-Security-Policy with frame-ancestors:
+          * Admin routes: frame-ancestors 'none' (prevents clickjacking)
+          * Chat/Widget routes: frame-ancestors * (permits embedding where intended)
     """
-    if not header_key or header_key != settings.API_KEY:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or missing API key. Provide the key in the 'X-API-Key' header.",
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+
+    path = request.url.path
+    if path.startswith("/admin") or path.startswith("/app/admin"):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; "
+            "connect-src 'self'; "
+            "frame-ancestors 'none';"
         )
-    return header_key
+    else:
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; "
+            "connect-src 'self'; "
+            "frame-ancestors *;"
+        )
+    return response
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for")
+    return xff.split(",")[0].strip() if xff else (request.client.host if request.client else "unknown")
 
 
-# --- Request/Response Models ---
-class ChatRequest(BaseModel):
-    """Request body for the /chat endpoint."""
-    query: str = Field(..., min_length=1, max_length=2000, description="User question")
-    top_k: Optional[int] = Field(None, ge=1, le=20, description="Number of results to retrieve")
-    source_filter: Optional[str] = Field(None, description="Filter by source file name")
-    knowledge_base: Optional[str] = Field(None, description="Target knowledge base / collection name")
-    collection: Optional[str] = Field(None, description="Alias for knowledge_base")
-
-    @property
-    def target_knowledge_base(self) -> Optional[str]:
-        return self.knowledge_base or self.collection
+def _get_owned_kb_or_404(kb_id: str, user: User, db: Session) -> KnowledgeBase:
+    """
+    Return the KB only if it belongs to *user*.
+    Always raises 404 (never 403) to prevent ownership inference.
+    """
+    kb = crud.get_owned_kb(db, kb_id, user.id)
+    if not kb:
+        raise HTTPException(status_code=404, detail="Knowledge base not found.")
+    return kb
 
 
-class SourceInfo(BaseModel):
-    """Source citation information."""
-    file: str
-    type: str
-    location: Dict[str, Any]
-    relevance_score: float
-
-
-class ChatResponse(BaseModel):
-    """Response body for the /chat endpoint."""
-    answer: str
-    sources: List[SourceInfo]
-    query: str
-    knowledge_base: Optional[str] = None
-
-
-class IngestionResponse(BaseModel):
-    """Response body for file upload/ingestion."""
-    file: str
-    chunks: int
-    status: str
-    knowledge_base: Optional[str] = None
-
-
-class KnowledgeBaseInfo(BaseModel):
-    """Information about a knowledge base collection."""
-    name: str
-    points_count: int = 0
-
-
-class CreateKnowledgeBaseRequest(BaseModel):
-    """Request body to create a new knowledge base collection."""
-    name: str = Field(..., min_length=1, max_length=64, description="Knowledge base name")
-
-
-class HealthResponse(BaseModel):
-    """Response body for health check."""
-    status: str
-    version: str
-    collection: Dict[str, Any]
-
-
-# --- Startup Event ---
-@app.on_event("startup")
-async def startup_event():
-    """Initialize the default vector store collection on application startup."""
-    logger.info("Starting GlobalChatbot API...")
+def _kb_vectors_count(kb: KnowledgeBase) -> int:
     try:
-        ensure_collection()
-        logger.info("Default vector store collection initialized.")
-    except Exception as e:
-        logger.warning(f"Could not connect to vector store at startup (will retry on requests): {e}")
+        info = get_collection_info(kb.qdrant_col)
+        return int(info.get("points_count") or info.get("vectors_count") or 0)
+    except Exception:
+        return 0
 
 
-# --- API Endpoints ---
-@app.get("/health", response_model=HealthResponse, tags=["System"])
-async def health_check():
-    """Health check endpoint — returns app status and collection info."""
-    collection = get_collection_info()
-    return HealthResponse(
-        status="healthy",
-        version=settings.APP_VERSION,
-        collection=collection,
+# ---------------------------------------------------------------------------
+# Startup: seed admin account
+# ---------------------------------------------------------------------------
+@app.on_event("startup")
+async def on_startup():
+    logger.info("GlobalChatbot API starting…")
+    db = next(get_db())
+    try:
+        user_count = db.query(User).count()
+        if user_count == 0 and settings.ADMIN_EMAIL and settings.ADMIN_PASSWORD:
+            try:
+                admin = crud.create_user(db, settings.ADMIN_EMAIL, settings.ADMIN_PASSWORD)
+                logger.info("Seed admin account created: %s", admin.email)
+                crud.write_audit(db, "REGISTER", user_id=admin.id, extra={"note": "seed admin"})
+            except ValueError:
+                pass  # already exists
+    finally:
+        db.close()
+    logger.info("Startup complete.")
+
+
+# ===========================================================================
+# AUTH ENDPOINTS
+# ===========================================================================
+
+@app.post("/auth/register", response_model=TokenResponse, tags=["Auth"])
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+async def register(
+    request: Request,
+    response: Response,
+    body: RegisterRequest,
+    db: Session = Depends(get_db),
+):
+    """Register a new account. Returns an access token; sets refresh cookie."""
+    try:
+        user = crud.create_user(db, body.email, body.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    jti = str(uuid.uuid4())
+    crud.create_refresh_token_row(db, jti, user.id)
+    access = create_access_token(user.id)
+    refresh_jwt = create_refresh_jwt(user.id, jti)
+    set_refresh_cookie(response, refresh_jwt)
+
+    crud.write_audit(db, "REGISTER", user_id=user.id, ip_addr=_client_ip(request))
+    return TokenResponse(access_token=access)
+
+
+@app.post("/auth/login", response_model=TokenResponse, tags=["Auth"])
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+async def login(
+    request: Request,
+    response: Response,
+    body: LoginRequest,
+    db: Session = Depends(get_db),
+):
+    """Authenticate and return an access token; sets refresh cookie."""
+    user = crud.get_user_by_email(db, body.email)
+    if not user or not user.is_active or not verify_password(body.password, user.hashed_pw):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    jti = str(uuid.uuid4())
+    crud.create_refresh_token_row(db, jti, user.id)
+    access = create_access_token(user.id)
+    refresh_jwt = create_refresh_jwt(user.id, jti)
+    set_refresh_cookie(response, refresh_jwt)
+
+    crud.write_audit(db, "LOGIN", user_id=user.id, ip_addr=_client_ip(request))
+    return TokenResponse(access_token=access)
+
+
+@app.post("/auth/refresh", response_model=TokenResponse, tags=["Auth"])
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+async def refresh_token(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    """
+    Issue a new access token using the HttpOnly refresh cookie.
+    Rotates the refresh token (old JTI is revoked, new one issued).
+    """
+    gcb_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
+    if not gcb_refresh:
+        raise HTTPException(status_code=401, detail="No refresh token cookie found.")
+
+    payload = decode_token(gcb_refresh, expected_type="refresh")
+    jti = payload.get("jti")
+    if not jti:
+        raise HTTPException(status_code=401, detail="Malformed refresh token.")
+
+    rt = crud.get_valid_refresh_token(db, jti)
+    if not rt:
+        raise HTTPException(status_code=401, detail="Refresh token is invalid or expired.")
+
+    user = crud.get_user_by_id(db, rt.user_id)
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found.")
+
+    # Rotate: revoke old, issue new
+    crud.revoke_refresh_token(db, jti)
+    new_jti = str(uuid.uuid4())
+    crud.create_refresh_token_row(db, new_jti, user.id)
+    access = create_access_token(user.id)
+    new_refresh = create_refresh_jwt(user.id, new_jti)
+    set_refresh_cookie(response, new_refresh)
+
+    return TokenResponse(access_token=access)
+
+
+@app.post("/auth/logout", status_code=204, tags=["Auth"])
+async def logout(
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Revoke all refresh tokens and clear the cookie."""
+    crud.revoke_all_user_refresh_tokens(db, current_user.id)
+    clear_refresh_cookie(response)
+    crud.write_audit(db, "LOGOUT", user_id=current_user.id, ip_addr=_client_ip(request))
+
+
+@app.get("/auth/me", response_model=UserResponse, tags=["Auth"])
+async def get_me(current_user: User = Depends(get_current_user)):
+    """Return the current user's profile."""
+    return current_user
+
+
+# ===========================================================================
+# KNOWLEDGE BASE ENDPOINTS
+# ===========================================================================
+
+@app.get("/knowledge-bases", response_model=List[KBListItem], tags=["Knowledge Base"])
+async def list_knowledge_bases(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    List knowledge bases owned by the current user.
+    Queries the ownership table — never calls Qdrant's global collection list.
+    """
+    kbs = crud.list_kbs_for_user(db, current_user.id)
+    result = []
+    for kb in kbs:
+        result.append(KBListItem(
+            id=kb.id,
+            display_name=kb.display_name,
+            vectors_count=_kb_vectors_count(kb),
+            created_at=kb.created_at,
+        ))
+    return result
+
+
+@app.post("/knowledge-bases", response_model=KBResponse, status_code=201, tags=["Knowledge Base"])
+@limiter.limit(settings.RATE_LIMIT_API)
+async def create_knowledge_base(
+    request: Request,
+    body: CreateKBRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Create a new knowledge base. Enforces the per-user KB quota."""
+    check_kb_quota(db, current_user.id)
+
+    try:
+        kb = crud.create_kb(db, current_user.id, body.display_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    # Provision the Qdrant collection
+    try:
+        ensure_collection(kb.qdrant_col)
+    except Exception as exc:
+        logger.error("Failed to create Qdrant collection for KB %s: %s", kb.id, exc)
+        crud.delete_kb(db, kb)
+        raise HTTPException(status_code=500, detail="Could not provision vector store collection.")
+
+    crud.write_audit(
+        db, "KB_CREATE",
+        user_id=current_user.id,
+        kb_id=kb.id,
+        ip_addr=_client_ip(request),
+        extra={"display_name": kb.display_name},
+    )
+    return KBResponse(id=kb.id, display_name=kb.display_name, vectors_count=0, created_at=kb.created_at)
+
+
+@app.delete("/knowledge-bases/{kb_id}", status_code=204, tags=["Knowledge Base"])
+async def delete_knowledge_base(
+    kb_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete a knowledge base and its Qdrant collection. Returns 404 if not owned."""
+    kb = _get_owned_kb_or_404(kb_id, current_user, db)
+
+    qdrant_col = kb.qdrant_col
+    display_name = kb.display_name
+
+    # Delete DB row first — if Qdrant fails the row is gone and we log the orphan
+    crud.delete_kb(db, kb)
+
+    try:
+        delete_collection(qdrant_col)
+    except Exception as exc:
+        logger.error(
+            "KB %s DB row deleted but Qdrant collection '%s' deletion failed: %s",
+            kb_id, qdrant_col, exc,
+        )
+        # The collection is now orphaned in Qdrant — log for manual cleanup
+        crud.write_audit(
+            db, "KB_DELETE_QDRANT_FAIL",
+            user_id=current_user.id,
+            kb_id=kb_id,
+            ip_addr=_client_ip(request),
+            extra={"qdrant_col": qdrant_col, "error": str(exc)},
+        )
+        # Still return 204 — the ownership row is gone; data may persist in Qdrant
+        return
+
+    crud.write_audit(
+        db, "KB_DELETE",
+        user_id=current_user.id,
+        kb_id=kb_id,
+        ip_addr=_client_ip(request),
+        extra={"display_name": display_name},
     )
 
 
-@app.post("/chat", response_model=ChatResponse, tags=["Chat"])
-async def chat_endpoint(
-    request: ChatRequest,
-    _api_key: str = Depends(verify_api_key),
-):
-    """
-    Main chat endpoint — send a query and get a grounded answer from the user-selected knowledge base.
-    
-    Requires API key authentication via the X-API-Key header or query parameter.
-    """
-    try:
-        result = chat(
-            query=request.query,
-            top_k=request.top_k,
-            source_filter=request.source_filter,
-            collection_name=request.target_knowledge_base,
-        )
-        return ChatResponse(**result)
-    except Exception as e:
-        logger.error(f"Chat error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Chat processing error: {str(e)}")
+# ===========================================================================
+# UPLOAD ENDPOINT
+# ===========================================================================
 
-
-@app.post("/upload", response_model=IngestionResponse, tags=["Ingestion"])
+@app.post("/upload", response_model=UploadResponse, tags=["Ingestion"])
+@limiter.limit(settings.RATE_LIMIT_API)
 async def upload_file(
+    request: Request,
     file: UploadFile = File(...),
-    knowledge_base: Optional[str] = Form(None),
-    collection: Optional[str] = Form(None),
-    _api_key: str = Depends(verify_api_key),
+    kb_id: str = Form(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     """
-    Upload and ingest a knowledge base file into the target knowledge base decided by the user.
-    
+    Upload and ingest a document into an owned knowledge base.
     Supported formats: .csv, .pdf, .docx, .txt, .md
-    Requires API key authentication.
     """
-    suffix = Path(file.filename).suffix.lower()
-    allowed_extensions = {".csv", ".pdf", ".docx", ".txt", ".md"}
-    if suffix not in allowed_extensions:
+    kb = _get_owned_kb_or_404(kb_id, current_user, db)
+
+    # Validate extension and sanitize filename to prevent path traversal or special chars
+    raw_name = Path(file.filename or "document").name
+    safe_filename = re.sub(r"[^a-zA-Z0-9_.\- ]", "_", raw_name).strip()
+    suffix = Path(safe_filename).suffix.lower()
+    allowed = {".csv", ".pdf", ".docx", ".txt", ".md"}
+    if suffix not in allowed:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported file format: '{suffix}'. Allowed: {', '.join(allowed_extensions)}",
+            detail=f"Unsupported file type '{suffix}'. Allowed: {', '.join(sorted(allowed))}",
         )
-    
-    target_kb = knowledge_base or collection
+    if not safe_filename:
+        safe_filename = f"document{suffix}"
+
+    # Read into a temp file, checking size quota as we go
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            shutil.copyfileobj(file.file, tmp)
+            total = 0
+            max_bytes = settings.QUOTA_MAX_UPLOAD_MB * 1024 * 1024
+            chunk = await file.read(65_536)
+            while chunk:
+                total += len(chunk)
+                if total > max_bytes:
+                    tmp.close()
+                    Path(tmp.name).unlink(missing_ok=True)
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds the {settings.QUOTA_MAX_UPLOAD_MB} MB upload limit.",
+                    )
+                tmp.write(chunk)
+                chunk = await file.read(65_536)
             tmp_path = tmp.name
-        
-        result = ingest_file(tmp_path, collection_name=target_kb)
-        result["file"] = file.filename
-        result["knowledge_base"] = result.get("collection", target_kb or settings.QDRANT_COLLECTION)
-        return IngestionResponse(**result)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        logger.error(f"Upload error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Ingestion error: {str(e)}")
+
+        result = ingest_file(tmp_path, collection_name=kb.qdrant_col)
     finally:
         if tmp_path and Path(tmp_path).exists():
             Path(tmp_path).unlink(missing_ok=True)
 
+    crud.write_audit(
+        db, "UPLOAD",
+        user_id=current_user.id,
+        kb_id=kb.id,
+        ip_addr=_client_ip(request),
+        extra={"filename": safe_filename, "chunks": result.get("chunks", 0)},
+    )
 
-@app.get("/knowledge-bases", response_model=List[KnowledgeBaseInfo], tags=["Knowledge Base"])
-@app.get("/collections", response_model=List[KnowledgeBaseInfo], tags=["Knowledge Base"])
-async def list_available_knowledge_bases(_api_key: str = Depends(verify_api_key)):
-    """List all available knowledge bases / collections in the vector store."""
-    try:
-        return list_collections()
-    except Exception as e:
-        logger.error(f"Error listing knowledge bases: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Error listing knowledge bases: {str(e)}")
+    return UploadResponse(
+        kb_id=kb.id,
+        file=safe_filename,
+        chunks=result.get("chunks", 0),
+        status=result.get("status", "success"),
+    )
 
 
-@app.post("/knowledge-bases", tags=["Knowledge Base"])
-@app.post("/collections", tags=["Knowledge Base"])
-async def create_knowledge_base_endpoint(
-    request: CreateKnowledgeBaseRequest,
-    _api_key: str = Depends(verify_api_key),
+# ===========================================================================
+# CHAT ENDPOINT
+# ===========================================================================
+
+@app.post("/chat", response_model=ChatResponse, tags=["Chat"])
+@limiter.limit(settings.RATE_LIMIT_API)
+async def chat_endpoint(
+    request: Request,
+    body: ChatRequest,
+    auth: Tuple = Depends(get_current_user_or_widget),
+    db: Session = Depends(get_db),
 ):
-    """Create a new knowledge base collection."""
+    """
+    Chat endpoint. Accepts:
+      - User Bearer token  → kb_id resolved from request body (must be owned)
+      - Widget key         → kb_id is fixed to the key's bound KB (body kb_id ignored)
+    """
+    user, widget_key = auth
+
+    # --- Resolve which KB to query ---
+    if widget_key:
+        # Widget key: the KB is pinned server-side; ignore any client-supplied kb_id
+        kb = crud.get_kb_by_id(db, widget_key.kb_id)
+        if not kb:
+            raise HTTPException(status_code=404, detail="Knowledge base not found.")
+    else:
+        # Authenticated user: kb_id is required and must be owned
+        if not body.kb_id:
+            raise HTTPException(status_code=400, detail="kb_id is required.")
+        kb = _get_owned_kb_or_404(body.kb_id, user, db)
+
     try:
-        kb_name = ensure_collection(request.name)
-        return {"status": "created", "knowledge_base": kb_name}
-    except Exception as e:
-        logger.error(f"Error creating knowledge base: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Error creating knowledge base: {str(e)}")
+        result = rag_chat(
+            query=body.query,
+            top_k=body.top_k,
+            # source_filter is applied only within the resolved owned collection
+            source_filter=body.source_filter if user else None,
+            collection_name=kb.qdrant_col,   # internal name — never from client
+        )
+    except Exception as exc:
+        logger.error("Chat error for KB %s: %s", kb.id, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail="Chat processing error.")
+
+    crud.write_audit(
+        db, "CHAT",
+        user_id=user.id if user else None,
+        widget_key_id=widget_key.id if widget_key else None,
+        kb_id=kb.id,
+        ip_addr=_client_ip(request),
+    )
+
+    return ChatResponse(
+        answer=result["answer"],
+        sources=[SourceInfo(**s) for s in result.get("sources", [])],
+        query=body.query,
+        kb_id=kb.id,
+    )
 
 
-@app.delete("/knowledge-bases/{name}", tags=["Knowledge Base"])
-@app.delete("/collections/{name}", tags=["Knowledge Base"])
-async def delete_knowledge_base_endpoint(
-    name: str,
-    _api_key: str = Depends(verify_api_key),
+# ===========================================================================
+# WIDGET KEY ENDPOINTS
+# ===========================================================================
+
+@app.post(
+    "/knowledge-bases/{kb_id}/widget-keys",
+    response_model=WidgetKeyCreatedResponse,
+    status_code=201,
+    tags=["Widget Keys"],
+)
+async def create_widget_key_endpoint(
+    kb_id: str,
+    request: Request,
+    body: CreateWidgetKeyRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    """Delete a knowledge base collection."""
-    try:
-        success = delete_collection(name)
-        if not success:
-            raise HTTPException(status_code=400, detail=f"Could not delete knowledge base '{name}'")
-        return {"status": "deleted", "knowledge_base": name}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error deleting knowledge base: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Error deleting knowledge base: {str(e)}")
-
-
-# --- Static Files & Widget ---
-static_dir = Path(__file__).parent.parent / "static"
-if static_dir.exists():
-    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
-
-
-@app.get("/widget.js", tags=["Widget"])
-async def serve_widget():
-    """Serve the embeddable chat widget JavaScript."""
-    widget_path = static_dir / "widget.js"
-    if not widget_path.exists():
-        raise HTTPException(status_code=404, detail="Widget not found")
-    return FileResponse(str(widget_path), media_type="application/javascript")
-
-
-@app.get("/chat-page", response_class=HTMLResponse, tags=["Widget"])
-async def chat_page():
-    """Serve the hosted, shareable chat page (iframe-friendly) with KB selector and file upload."""
-    chat_html = static_dir / "chat.html"
-    if not chat_html.exists():
-        raise HTTPException(status_code=404, detail="Chat page not found")
-    return HTMLResponse(content=chat_html.read_text(encoding="utf-8"))
-
-
-@app.get("/demo", response_class=HTMLResponse, tags=["Widget"])
-async def demo_page():
-    """Serve the interactive HTML demo website with widget embedded."""
-    demo_html = Path(__file__).parent.parent / "examples" / "html_integration.html"
-    if not demo_html.exists():
-        raise HTTPException(status_code=404, detail="Demo page not found")
-    return HTMLResponse(content=demo_html.read_text(encoding="utf-8"))
-
-
-@app.get("/admin", response_class=HTMLResponse, tags=["Admin"])
-async def admin_page():
     """
-    Serve the Admin Panel for managing knowledge bases.
-
-    Provides a full UI for:
-      - Listing all knowledge bases
-      - Creating / deleting collections
-      - Uploading documents into any knowledge base
-      - Viewing ingestion logs and file counts
-      - Copying ready-made API integration snippets (cURL, Python, JS, Widget)
+    Create a new widget key for a KB.
+    The raw key is returned ONCE — store it immediately; it cannot be recovered.
     """
-    admin_html = static_dir / "admin.html"
-    if not admin_html.exists():
-        raise HTTPException(status_code=404, detail="Admin panel not found")
-    return HTMLResponse(content=admin_html.read_text(encoding="utf-8"))
+    kb = _get_owned_kb_or_404(kb_id, current_user, db)
+
+    raw_key, key_prefix, hashed_key = generate_widget_key()
+    wk = crud.create_widget_key(
+        db,
+        kb_id=kb.id,
+        key_prefix=key_prefix,
+        hashed_key=hashed_key,
+        label=body.label,
+        allowed_origins=body.allowed_origins,
+    )
+
+    crud.write_audit(
+        db, "KEY_CREATE",
+        user_id=current_user.id,
+        kb_id=kb.id,
+        ip_addr=_client_ip(request),
+        extra={"key_id": wk.id, "label": body.label},
+    )
+
+    return WidgetKeyCreatedResponse(
+        id=wk.id,
+        key_prefix=wk.key_prefix,
+        raw_key=raw_key,
+        label=wk.label,
+        allowed_origins=wk.get_allowed_origins(),
+        created_at=wk.created_at,
+    )
+
+
+@app.get(
+    "/knowledge-bases/{kb_id}/widget-keys",
+    response_model=List[WidgetKeyResponse],
+    tags=["Widget Keys"],
+)
+async def list_widget_keys_endpoint(
+    kb_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """List all widget keys for an owned KB. Raw keys are never returned."""
+    kb = _get_owned_kb_or_404(kb_id, current_user, db)
+    keys = crud.list_widget_keys_for_kb(db, kb.id)
+    return [
+        WidgetKeyResponse(
+            id=wk.id,
+            kb_id=wk.kb_id,
+            key_prefix=wk.key_prefix,
+            label=wk.label,
+            allowed_origins=wk.get_allowed_origins(),
+            created_at=wk.created_at,
+            revoked_at=wk.revoked_at,
+        )
+        for wk in keys
+    ]
+
+
+@app.post(
+    "/knowledge-bases/{kb_id}/widget-keys/{key_id}/revoke",
+    status_code=204,
+    tags=["Widget Keys"],
+)
+async def revoke_widget_key_endpoint(
+    kb_id: str,
+    key_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Revoke a widget key. Immediately stops all chat requests using that key."""
+    kb = _get_owned_kb_or_404(kb_id, current_user, db)
+    wk = crud.revoke_widget_key(db, key_id, kb.id)
+    if not wk:
+        raise HTTPException(status_code=404, detail="Widget key not found.")
+    crud.write_audit(
+        db, "KEY_REVOKE",
+        user_id=current_user.id,
+        kb_id=kb.id,
+        ip_addr=_client_ip(request),
+        extra={"key_id": key_id},
+    )
+
+
+# ===========================================================================
+# HEALTH
+# ===========================================================================
+
+@app.get("/health", response_model=HealthResponse, tags=["System"])
+async def health():
+    """
+    Public health check. Returns only status and version.
+    Does NOT expose collection names or counts to unauthenticated callers.
+    """
+    return HealthResponse(status="healthy", version=settings.APP_VERSION)
+
+
+# ===========================================================================
+# STATIC FILES & SPA SHELL
+# ===========================================================================
+
+# Serve built React app at /app (all routes resolve to index.html for client-side routing)
+_frontend_dist = Path(__file__).parent.parent / "frontend" / "dist"
+if _frontend_dist.exists():
+    app.mount("/app/assets", StaticFiles(directory=str(_frontend_dist / "assets")), name="app_assets")
+    app.mount("/assets", StaticFiles(directory=str(_frontend_dist / "assets")), name="assets")
+
+    @app.get("/app/{full_path:path}", response_class=HTMLResponse, include_in_schema=False)
+    @app.get("/app", response_class=HTMLResponse, include_in_schema=False)
+    async def serve_spa(full_path: str = ""):
+        """Serve the React SPA shell for all /app/* routes."""
+        index = _frontend_dist / "index.html"
+        if not index.exists():
+            raise HTTPException(status_code=503, detail="Frontend not built.")
+        return HTMLResponse(content=index.read_text(encoding="utf-8"))
+
+    @app.get("/", include_in_schema=False)
+    async def root_redirect():
+        return RedirectResponse(url="/app/admin")
+
+    @app.get("/admin", include_in_schema=False)
+    async def admin_redirect():
+        return RedirectResponse(url="/app/admin")
+
+    @app.get("/chat-page", include_in_schema=False)
+    async def chat_page_redirect():
+        return RedirectResponse(url="/app/chat")
+
+# Serve static widget.js
+_static_dir = Path(__file__).parent.parent / "static"
+if _static_dir.exists():
+    @app.get("/widget.js", tags=["Widget"], include_in_schema=False)
+    async def serve_widget():
+        wp = _static_dir / "widget.js"
+        if not wp.exists():
+            raise HTTPException(status_code=404, detail="Widget not found.")
+        return FileResponse(str(wp), media_type="application/javascript")

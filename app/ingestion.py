@@ -1,36 +1,40 @@
 """
 Ingestion pipeline module.
 Provides a high-level interface for ingesting documents into the vector store.
-Can be used programmatically or via the CLI.
+Supports user-specified knowledge base / collection names.
+Can be used programmatically, via REST API, or via the CLI.
 """
 
 import logging
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from app.embeddings import embed_texts
 from app.parsers import parse_file
 from app.vector_store import ensure_collection, upsert_chunks
+from config import settings
 
 logger = logging.getLogger(__name__)
 
 
-def ingest_file(file_path: str) -> Dict[str, Any]:
+def ingest_file(
+    file_path: str,
+    collection_name: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Ingest a single file into the vector store.
     
-    Parses the file, generates embeddings, and upserts into Qdrant.
+    Parses the file, generates embeddings, and upserts into the target Qdrant collection.
     
     Args:
         file_path: Path to the file to ingest (.csv, .pdf, .docx, .txt, etc.).
+        collection_name: Optional target collection/knowledge base name.
         
     Returns:
-        Summary dict with ingestion results.
+        Summary dict with ingestion results including target collection.
     """
-    logger.info(f"Starting ingestion: {file_path}")
-    
-    # Ensure collection exists
-    ensure_collection()
+    target = ensure_collection(collection_name)
+    logger.info(f"Starting ingestion into collection '{target}': {file_path}")
     
     # Parse file into chunks
     chunks = parse_file(file_path)
@@ -38,33 +42,39 @@ def ingest_file(file_path: str) -> Dict[str, Any]:
     if not chunks:
         logger.warning(f"No chunks extracted from {file_path}")
         return {
-            "file": file_path,
+            "file": Path(file_path).name,
             "chunks": 0,
             "status": "empty",
+            "collection": target,
         }
     
     # Generate embeddings for all chunk texts
     texts = [chunk["text"] for chunk in chunks]
     embeddings = embed_texts(texts)
     
-    # Upsert into Qdrant
-    count = upsert_chunks(chunks, embeddings)
+    # Upsert into Qdrant target collection
+    count = upsert_chunks(chunks, embeddings, collection_name=target)
     
     result = {
         "file": Path(file_path).name,
         "chunks": count,
         "status": "success",
+        "collection": target,
     }
     logger.info(f"Ingestion complete: {result}")
     return result
 
 
-def ingest_directory(dir_path: str) -> List[Dict[str, Any]]:
+def ingest_directory(
+    dir_path: str,
+    collection_name: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """
-    Ingest all supported files from a directory.
+    Ingest all supported files from a directory into the target collection.
     
     Args:
         dir_path: Path to the directory containing files.
+        collection_name: Optional target collection/knowledge base name.
         
     Returns:
         List of ingestion result summaries.
@@ -85,11 +95,12 @@ def ingest_directory(dir_path: str) -> List[Dict[str, Any]]:
         logger.warning(f"No supported files found in {dir_path}")
         return results
     
-    logger.info(f"Found {len(files)} supported files in {dir_path}")
+    target = collection_name or settings.QDRANT_COLLECTION
+    logger.info(f"Found {len(files)} supported files in {dir_path} for collection '{target}'")
     
     for file_path in sorted(files):
         try:
-            result = ingest_file(str(file_path))
+            result = ingest_file(str(file_path), collection_name=collection_name)
             results.append(result)
         except Exception as e:
             logger.error(f"Failed to ingest {file_path}: {e}")
@@ -97,6 +108,7 @@ def ingest_directory(dir_path: str) -> List[Dict[str, Any]]:
                 "file": file_path.name,
                 "chunks": 0,
                 "status": f"error: {str(e)}",
+                "collection": target,
             })
     
     return results

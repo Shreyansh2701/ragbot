@@ -222,20 +222,22 @@ GlobalChatbot accepts **CSV**, **PDF**, **DOCX**, and **TXT** files. Each parser
 
 ### 1. Ingestion via CLI
 
-Ingest individual files or entire folders at once:
+Ingest individual files or entire folders at once into any custom or default knowledge base:
 
 ```bash
 # Initialize the Qdrant collection first (optional, done automatically on ingestion)
 python setup_collection.py
 
-# Ingest all files in the knowledge/ folder:
+# Ingest all files into default collection:
 python ingest_cli.py knowledge/
 
-# Ingest specific files:
-python ingest_cli.py knowledge/employees.csv knowledge/engineering_guidelines.docx
+# Ingest into a user-decided knowledge base:
+python ingest_cli.py knowledge/ --kb customer_support
+python ingest_cli.py knowledge/employees.csv --kb hr_docs
+python ingest_cli.py project_specs.pdf --collection engineering_specs
 
 # Output machine-readable JSON:
-python ingest_cli.py knowledge/ --json
+python ingest_cli.py knowledge/ --kb hr_docs --json
 ```
 
 Sample CLI output:
@@ -243,9 +245,9 @@ Sample CLI output:
 ============================================================
 INGESTION RESULTS
 ============================================================
-  ✅ employees.csv: 2 chunks (success)
-  ✅ engineering_guidelines.docx: 1 chunks (success)
-  ✅ company_policies.txt: 1 chunks (success)
+  ✅ employees.csv -> [hr_docs]: 2 chunks (success)
+  ✅ engineering_guidelines.docx -> [hr_docs]: 1 chunks (success)
+  ✅ company_policies.txt -> [hr_docs]: 1 chunks (success)
 
 Total: 3 files, 4 chunks ingested
 ============================================================
@@ -253,12 +255,13 @@ Total: 3 files, 4 chunks ingested
 
 ### 2. Ingestion via REST API
 
-Upload files directly to the running server:
+Upload files directly into a specific knowledge base chosen by the user:
 
 ```bash
 curl -X POST "http://localhost:8000/upload" \
   -H "X-API-Key: globalchatbot-default-key-change-me" \
-  -F "file=@knowledge/employees.csv"
+  -F "file=@knowledge/employees.csv" \
+  -F "knowledge_base=hr_docs"
 ```
 
 Response:
@@ -266,7 +269,8 @@ Response:
 {
   "file": "employees.csv",
   "chunks": 2,
-  "status": "success"
+  "status": "success",
+  "knowledge_base": "hr_docs"
 }
 ```
 
@@ -311,8 +315,9 @@ Add the chatbot to any website by pasting a single `<script>` tag before the clo
   src="https://YOUR_DOMAIN/widget.js"
   data-api-key="YOUR_API_KEY"
   data-api-url="https://YOUR_DOMAIN"
+  data-knowledge-base="customer_support"
   data-title="Company Assistant"
-  data-theme-color="#4F46E5"
+  data-theme-color="#FF6A00"
   data-position="bottom-right"
 ></script>
 ```
@@ -322,8 +327,9 @@ Add the chatbot to any website by pasting a single `<script>` tag before the clo
 |---|---|---|
 | `data-api-key` | Your `X-API-Key` secret | `""` |
 | `data-api-url` | Base URL of your GlobalChatbot API | Auto-detected from script tag |
+| `data-knowledge-base` | Specific knowledge base collection to query | Default collection in `.env` |
 | `data-title` | Title displayed in the chat header | `"Chat with us"` |
-| `data-theme-color` | Hex primary color for button & header | `"#4F46E5"` |
+| `data-theme-color` | Hex primary color for button & header | `"#FF6A00"` |
 | `data-position` | Widget placement (`bottom-right` or `bottom-left`) | `"bottom-right"` |
 
 ### 2. Shareable Hosted Chat & Iframe
@@ -430,6 +436,7 @@ Execute a semantic query and receive a grounded response.
 ```json
 {
   "query": "How many days of paid leave do employees get?",
+  "knowledge_base": "hr_docs",
   "top_k": 3,
   "source_filter": "company_policies.txt"
 }
@@ -438,7 +445,7 @@ Execute a semantic query and receive a grounded response.
 **Response Body (200 OK):**
 ```json
 {
-  "answer": "Employees receive 24 paid leaves in a year [Source: company_policies.txt, chunk 0].",
+  "answer": "Employees receive 24 paid leaves in a year.",
   "sources": [
     {
       "file": "company_policies.txt",
@@ -449,18 +456,40 @@ Execute a semantic query and receive a grounded response.
       "relevance_score": 0.8421
     }
   ],
-  "query": "How many days of paid leave do employees get?"
+  "query": "How many days of paid leave do employees get?",
+  "knowledge_base": "hr_docs"
 }
 ```
 
 ### `POST /upload`
-Upload and ingest a document.
+Upload and ingest a document directly into a target knowledge base.
 
 **Headers:**
 - `X-API-Key: <API_KEY>`
 
 **Form Data:**
-- `file`: Multipart binary (`.csv`, `.pdf`, `.docx`, `.txt`)
+- `file`: Multipart binary (`.csv`, `.pdf`, `.docx`, `.txt`, `.md`)
+- `knowledge_base`: (Optional) Target knowledge base name (defaults to default collection)
+
+### `GET /knowledge-bases` (or `GET /collections`)
+List all available knowledge bases in the vector store with their point counts.
+
+**Headers:**
+- `X-API-Key: <API_KEY>`
+
+```json
+[
+  { "name": "company_docs", "points_count": 4 },
+  { "name": "hr_docs", "points_count": 12 },
+  { "name": "sales_faq", "points_count": 28 }
+]
+```
+
+### `POST /knowledge-bases`
+Create a new knowledge base collection.
+
+### `DELETE /knowledge-bases/{name}`
+Delete an existing knowledge base collection.
 
 ### `GET /health`
 Returns system status and Qdrant collection statistics.

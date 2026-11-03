@@ -22,7 +22,7 @@ qdrant-client>=1.11.0
 
 # Embeddings (local SentenceTransformers)
 sentence-transformers>=3.0.0
-torch>=2.0.0
+torch>=2.14.1
 
 # Groq LLM
 groq>=0.11.0

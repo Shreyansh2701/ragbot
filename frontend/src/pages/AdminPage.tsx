@@ -95,37 +95,9 @@ export const AdminPage: React.FC = () => {
   const fetchDocuments = async (kbId: string) => {
     try {
       const res = await kbApi.listDocuments(kbId);
-      if (res.data && res.data.length > 0) {
-        setDocuments(res.data);
-      } else {
-        // Fallback default sample items if no uploads yet
-        setDocuments([
-          {
-            filename: 'Product_Specs.pdf',
-            status: 'Indexed',
-            added: 'Today',
-            size: '2.4 MB',
-            chunks: 5,
-          },
-          {
-            filename: 'Knowledge_Q1.md',
-            status: 'Processing',
-            added: 'Yesterday',
-            size: '14 KB',
-            chunks: 2,
-          },
-        ]);
-      }
+      setDocuments(res.data || []);
     } catch {
-      setDocuments([
-        {
-          filename: 'Product_Specs.pdf',
-          status: 'Indexed',
-          added: 'Today',
-          size: '2.4 MB',
-          chunks: 5,
-        },
-      ]);
+      setDocuments([]);
     }
   };
 

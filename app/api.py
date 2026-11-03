@@ -16,6 +16,7 @@ Multi-tenant isolation:
 import logging
 import re
 import shutil
+import json
 import tempfile
 import uuid
 from pathlib import Path

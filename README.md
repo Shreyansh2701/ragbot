@@ -2,7 +2,7 @@
 
 GlobalChatbot is an enterprise-grade, globally deployable **Retrieval-Augmented Generation (RAG)** chatbot and knowledge base service. It pairs **Qdrant** for high-dimensional vector similarity search, **SentenceTransformers** for high-throughput semantic embeddings, and **Groq** for low-latency LLM answer generation.
 
-The platform provides a modern **React 18** administrative and user dashboard, a **FastAPI** backend with per-user authentication (Argon2id + JWT + HttpOnly refresh cookies), **multi-tenant data isolation** (Postgres-ready via SQLAlchemy & Alembic), scoped **widget keys**, an embeddable **framework-free Shadow DOM chat widget**, and enterprise supply chain security.
+The platform provides a modern **React 18** administrative and user dashboard, a **FastAPI** backend with per-user authentication (Argon2id + JWT + HttpOnly refresh cookies), **multi-tenant data isolation** (supports PostgreSQL, MySQL, and SQLite via SQLAlchemy & Alembic), scoped **widget keys**, an embeddable **framework-free Shadow DOM chat widget**, and enterprise supply chain security.
 
 ---
 
@@ -51,7 +51,7 @@ The platform provides a modern **React 18** administrative and user dashboard, a
                                       ▼                   ▼
                       ┌──────────────────────┐    ┌───────────────────────┐
                       │  SQLAlchemy DB Engine│    │      Qdrant Cloud     │
-                      │  (SQLite / Postgres) │    │  Internal Collections │
+                      │(Postgres/MySQL/SQLite│    │  Internal Collections │
                       │  • users             │    │  kb_<uuid> (isolated) │
                       │  • knowledge_bases   │    │  384-dim Cosine Metric│
                       │  • widget_keys       │    └───────────┬───────────┘
@@ -201,7 +201,7 @@ Visit the interactive dashboard at: `http://localhost:8000/app`
 | `GROQ_MODEL` | Model name for grounded answering | `llama-3.3-70b-versatile` |
 | `QDRANT_URL` | Qdrant vector database URL | `http://localhost:6333` |
 | `QDRANT_API_KEY` | Qdrant vector database API key | Optional for local instance |
-| `DATABASE_URL` | SQLAlchemy connection URL | `sqlite:///./globalchatbot.db` |
+| `DATABASE_URL` | SQLAlchemy connection URL (MySQL, PostgreSQL, or SQLite) | `sqlite:///./globalchatbot.db`<br>`mysql+pymysql://user:pass@host:3306/dbname`<br>`postgresql://user:pass@host:5432/dbname` |
 | `JWT_SECRET_KEY` | 32+ character random hex key for JWT signing | Required |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | Lifetime of access tokens | `15` |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | Lifetime of refresh cookies | `7` |
@@ -213,6 +213,44 @@ Visit the interactive dashboard at: `http://localhost:8000/app`
 | `RATE_LIMIT_AUTH` | Rate limit for auth endpoints | `10/minute` |
 | `RATE_LIMIT_API` | Rate limit for standard API endpoints | `60/minute` |
 | `ALLOWED_ORIGINS` | Comma-separated allowed CORS origins | `http://localhost:5173,http://localhost:8000` |
+
+---
+
+## 🗄 Database Support (MySQL, PostgreSQL & SQLite)
+
+GlobalChatbot natively supports **MySQL**, **PostgreSQL**, and **SQLite**. Simply set `DATABASE_URL` in your `.env` file — the application automatically normalizes dialect drivers, configures production connection pooling (`pool_pre_ping=True`, `pool_recycle=3600`), and handles migrations with Alembic:
+
+### 1. MySQL (Recommended for production with MySQL/MariaDB)
+```bash
+# Using PyMySQL (pure Python driver, included):
+DATABASE_URL=mysql+pymysql://user:password@localhost:3306/globalchatbot
+
+# Or standard MySQL URL (auto-normalized to use PyMySQL):
+DATABASE_URL=mysql://user:password@localhost:3306/globalchatbot
+```
+*Note: PyMySQL with `charset=utf8mb4` is configured automatically to support international characters and emojis.*
+
+### 2. PostgreSQL (Recommended for production with Postgres)
+```bash
+# Using modern psycopg v3 or psycopg2 (auto-detected):
+DATABASE_URL=postgresql://user:password@localhost:5432/globalchatbot
+
+# Explicit driver if preferred:
+DATABASE_URL=postgresql+psycopg://user:password@localhost:5432/globalchatbot
+DATABASE_URL=postgresql+psycopg2://user:password@localhost:5432/globalchatbot
+```
+*Note: Legacy `postgres://` URLs (common on Heroku, Render, and cloud providers) are automatically normalized to `postgresql://`.*
+
+### 3. SQLite (Development & Local Testing)
+```bash
+DATABASE_URL=sqlite:///./globalchatbot.db
+```
+
+### Running Alembic Migrations
+Migrations work seamlessly across all three databases:
+```bash
+alembic upgrade head
+```
 
 ---
 

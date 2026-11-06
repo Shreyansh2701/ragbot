@@ -5,14 +5,15 @@ from sqlalchemy import pool
 
 from alembic import context
 from app.models import Base
+from app.database import normalize_database_url
 from config import settings
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
 
-# Overwrite sqlalchemy.url with the app setting
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+# Overwrite sqlalchemy.url with the app setting (normalized for driver compatibility)
+config.set_main_option("sqlalchemy.url", normalize_database_url(settings.DATABASE_URL))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.

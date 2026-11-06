@@ -142,44 +142,146 @@ def parse_pdf(file_path: str, chunk_size: int = 500) -> List[Dict[str, Any]]:
 def parse_docx(file_path: str, chunk_size: int = 500) -> List[Dict[str, Any]]:
     """
     Parse a DOCX file into text chunks.
-    
-    Paragraphs are extracted and split into chunks of approximately `chunk_size` words.
-    
+
+    Extracts both paragraph text and table content.  Tables are converted to
+    pipe-separated key-value rows so that structured data (e.g. financial
+    tables, comparison tables) is fully searchable.
+
+    Strategy
+    --------
+    1. Walk the document body in order (paragraphs AND tables) using the raw
+       XML child list so that table chunks appear in document-reading order.
+    2. Collect all paragraph text into a running word buffer; flush into
+       chunks of ~``chunk_size`` words.
+    3. For each table, use the first row as a header (column names) and emit
+       one chunk per row tagged with ``source_type: docx_table`` so retrieval
+       knows they came from a table.
+
     Args:
         file_path: Path to the DOCX file.
-        chunk_size: Approximate number of words per chunk.
-        
+        chunk_size: Approximate number of words per chunk for paragraph text.
+
     Returns:
         List of chunk dicts with 'text' and 'metadata'.
     """
     logger.info(f"Parsing DOCX: {file_path}")
     from docx import Document
+    from docx.oxml.ns import qn
 
     doc = Document(file_path)
     source_name = Path(file_path).name
-    
-    all_text = "\n".join(
-        para.text for para in doc.paragraphs if para.text.strip()
-    )
-    words = all_text.split()
-    chunks = []
+    chunks: List[Dict[str, Any]] = []
     chunk_index = 0
-    
-    for start in range(0, len(words), chunk_size):
-        chunk_words = words[start : start + chunk_size]
-        chunk_text = " ".join(chunk_words)
-        if chunk_text.strip():
-            chunks.append({
-                "text": chunk_text,
-                "metadata": {
-                    "source_file": source_name,
-                    "source_type": "docx",
-                    "chunk_index": chunk_index,
-                },
-            })
-            chunk_index += 1
-            
-    logger.info(f"DOCX parsed: {len(chunks)} chunks")
+
+    # ------------------------------------------------------------------ #
+    # Helpers
+    # ------------------------------------------------------------------ #
+    def _flush_paragraph_buffer(word_buffer: List[str]) -> None:
+        """Convert accumulated paragraph words into sized chunks."""
+        nonlocal chunk_index
+        for start in range(0, len(word_buffer), chunk_size):
+            chunk_words = word_buffer[start : start + chunk_size]
+            chunk_text = " ".join(chunk_words)
+            if chunk_text.strip():
+                chunks.append({
+                    "text": chunk_text,
+                    "metadata": {
+                        "source_file": source_name,
+                        "source_type": "docx",
+                        "chunk_index": chunk_index,
+                    },
+                })
+                chunk_index += 1
+
+    def _table_to_chunks(table) -> None:
+        """
+        Convert a python-docx Table object into one or more text chunks.
+
+        The first row is treated as a header row (column names).  Each
+        subsequent row becomes a pipe-separated ``Header: Value`` string.
+        Rows are emitted individually so that fine-grained retrieval works
+        (e.g. "Operations & Team Hiring ~$17,500" is its own chunk).
+        """
+        nonlocal chunk_index
+
+        rows = table.rows
+        if not rows:
+            return
+
+        # Extract headers from first row; fall back to "Col N" labels
+        headers = [cell.text.strip() or f"Col {i}" for i, cell in enumerate(rows[0].cells)]
+
+        # Detect if the first row really is a header (has at least one non-empty,
+        # non-purely-numeric cell)
+        has_header = any(
+            h and not h.replace(".", "").replace(",", "").replace("%", "").replace("~", "").replace("$", "").isdigit()
+            for h in headers
+        )
+
+        data_rows = rows[1:] if has_header else rows
+
+        # Emit the whole table header as context once per chunk
+        header_line = " | ".join(headers)
+
+        for row in data_rows:
+            cell_values = [cell.text.strip() for cell in row.cells]
+
+            if not any(cell_values):  # skip entirely blank rows
+                continue
+
+            if has_header:
+                row_text = " | ".join(
+                    f"{h}: {v}" for h, v in zip(headers, cell_values) if v
+                )
+            else:
+                row_text = " | ".join(v for v in cell_values if v)
+
+            if row_text.strip():
+                # Prepend the header context so each chunk is self-contained
+                full_text = f"[Table] {header_line}\n{row_text}"
+                chunks.append({
+                    "text": full_text,
+                    "metadata": {
+                        "source_file": source_name,
+                        "source_type": "docx_table",
+                        "chunk_index": chunk_index,
+                    },
+                })
+                chunk_index += 1
+
+    # ------------------------------------------------------------------ #
+    # Walk document body children in order: <w:p> (paragraphs) and
+    # <w:tbl> (tables).  This preserves reading order so context is natural.
+    # ------------------------------------------------------------------ #
+    para_word_buffer: List[str] = []
+
+    for child in doc.element.body:
+        tag = child.tag
+
+        if tag == qn("w:p"):
+            # Paragraph node -- accumulate text
+            from docx.text.paragraph import Paragraph
+            para = Paragraph(child, doc)
+            text = para.text.strip()
+            if text:
+                para_word_buffer.extend(text.split())
+
+        elif tag == qn("w:tbl"):
+            # Table node -- first flush any pending paragraph words, then
+            # process the table so chunks appear in document order.
+            if para_word_buffer:
+                _flush_paragraph_buffer(para_word_buffer)
+                para_word_buffer = []
+
+            from docx.table import Table
+            tbl = Table(child, doc)
+            _table_to_chunks(tbl)
+
+    # Flush any remaining paragraph text after the last table
+    if para_word_buffer:
+        _flush_paragraph_buffer(para_word_buffer)
+
+    logger.info(f"DOCX parsed: {len(chunks)} chunks (paragraphs + tables)")
     return chunks
 
 

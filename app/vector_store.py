@@ -15,8 +15,11 @@ from qdrant_client.models import (
     Distance,
     FieldCondition,
     Filter,
+    MatchText,
     MatchValue,
     PointStruct,
+    TextIndexParams,
+    TokenizerType,
     VectorParams,
 )
 
@@ -100,6 +103,22 @@ def ensure_collection(collection_name: Optional[str] = None) -> str:
         logger.info(f"Collection '{target}' created.")
     else:
         logger.info(f"Collection '{target}' already exists.")
+
+    # Ensure full-text payload index exists on 'text' for lexical and hybrid search
+    try:
+        client.create_payload_index(
+            collection_name=target,
+            field_name="text",
+            field_schema=TextIndexParams(
+                type="text",
+                tokenizer=TokenizerType.WORD,
+                lowercase=True,
+            ),
+        )
+    except Exception:
+        # Index already exists or collection is mock in tests
+        pass
+
     return target
 
 
@@ -153,20 +172,52 @@ def upsert_chunks(
     return len(points)
 
 
+def _extract_query_keywords(query: str) -> List[str]:
+    """Extract significant keywords and their morphological variants from user query."""
+    stop_words = {
+        "give", "list", "whose", "with", "from", "have", "that", "this",
+        "what", "when", "where", "which", "tell", "show", "find", "these",
+        "those", "they", "them", "their", "been", "being", "were", "will",
+        "would", "should", "could", "about", "into", "over", "after", "the",
+        "all", "ids", "are", "and", "for", "any", "can", "you", "please",
+    }
+    raw_words = [
+        w.lower()
+        for w in re.findall(r"\b[a-zA-Z]{3,}\b", query)
+        if w.lower() not in stop_words
+    ]
+    variants: List[str] = []
+    for w in raw_words:
+        variants.append(w)
+        if w.endswith("ed") and len(w) > 4:
+            variants.append(w[:-2])
+            variants.append(w[:-1])
+        elif w.endswith("ing") and len(w) > 5:
+            variants.append(w[:-3])
+        elif w.endswith("es") and len(w) > 4:
+            variants.append(w[:-2])
+        elif w.endswith("s") and len(w) > 3:
+            variants.append(w[:-1])
+    return list(dict.fromkeys(variants))
+
+
 def search(
     query_embedding: List[float],
     top_k: Optional[int] = None,
     source_filter: Optional[str] = None,
     collection_name: Optional[str] = None,
+    query_text: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Search the target Qdrant collection for chunks most similar to the query.
+    Search the target Qdrant collection using hybrid retrieval:
+    combining dense semantic vector similarity with lexical text matching.
     
     Args:
         query_embedding: The embedding vector of the user's query.
         top_k: Number of results to return (defaults to settings.TOP_K).
         source_filter: Optional source_file value to filter results.
         collection_name: Target collection / knowledge base to search.
+        query_text: Optional raw query string for hybrid keyword matching.
         
     Returns:
         List of result dicts with keys: text, score, metadata.
@@ -204,7 +255,7 @@ def search(
     
     parsed = []
     hits = []
-    # Use modern query_points if available, fallback to legacy search
+    # 1. Semantic vector search
     try:
         if hasattr(client, "query_points"):
             res = client.query_points(
@@ -232,9 +283,50 @@ def search(
             "text": payload.get("text", ""),
             "score": hit.score,
             "metadata": {
-                k: v for k, v in payload.items() if k != "text"
+                key: val for key, val in payload.items() if key != "text"
             },
         })
+
+    # 2. Hybrid Lexical Search: if query_text has distinct keywords, fetch exact text matches
+    if query_text:
+        keywords = _extract_query_keywords(query_text)
+        lexical_hits: List[Dict[str, Any]] = []
+        for kw in keywords:
+            try:
+                kw_filter_conditions = [FieldCondition(key="text", match=MatchText(text=kw))]
+                if source_filter:
+                    kw_filter_conditions.append(
+                        FieldCondition(key="source_file", match=MatchValue(value=source_filter))
+                    )
+                pts, _ = client.scroll(
+                    collection_name=target,
+                    scroll_filter=Filter(must=kw_filter_conditions),
+                    limit=max(k, 50),
+                    with_payload=True,
+                )
+                for pt in pts:
+                    p_payload = pt.payload or {}
+                    lexical_hits.append({
+                        "text": p_payload.get("text", ""),
+                        "score": 1.0,
+                        "metadata": {
+                            key: val for key, val in p_payload.items() if key != "text"
+                        },
+                    })
+            except Exception as exc:
+                logger.debug(f"Lexical scroll for '{kw}' on '{target}' failed: {exc}")
+                break
+
+        if lexical_hits:
+            # Merge and deduplicate, prioritizing chunks containing keyword matches
+            seen_texts = set()
+            merged = []
+            for item in lexical_hits + parsed:
+                t = item["text"].strip()
+                if t and t not in seen_texts:
+                    seen_texts.add(t)
+                    merged.append(item)
+            parsed = merged[: max(k, len(lexical_hits))]
     
     return parsed
 

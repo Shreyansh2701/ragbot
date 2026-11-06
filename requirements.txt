@@ -6,9 +6,12 @@ pydantic>=2.8.0
 email-validator>=2.0.0
 slowapi>=0.1.9
 
-# Database & Migrations
+# Database & Migrations (PostgreSQL, MySQL, SQLite)
 sqlalchemy>=2.0.0
 alembic>=1.13.0
+pymysql>=1.1.0
+cryptography>=41.0.0
+psycopg[binary]>=3.1.0
 psycopg2-binary>=2.9.9
 tomli>=2.0.0;python_version<"3.11"
 
@@ -30,6 +33,7 @@ groq>=0.11.0
 # Document Parsers
 pandas>=2.0.0
 pdfplumber>=0.11.0
+pypdf>=5.1.0
 PyPDF2>=3.0.0
 python-docx>=1.1.0
 python-multipart>=0.0.9

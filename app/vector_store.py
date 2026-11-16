@@ -172,33 +172,63 @@ def upsert_chunks(
     return len(points)
 
 
+COMMON_QUERY_STOP_WORDS = {
+    # Pronouns, determiners, question words
+    "a", "an", "the", "this", "that", "these", "those", "what", "which", "who", "whom", "whose",
+    "where", "when", "how", "why",
+    # Auxiliary verbs & forms of to be/do/have
+    "is", "am", "are", "was", "were", "be", "been", "being", "have", "has", "had",
+    "do", "does", "did", "doing", "can", "could", "would", "should", "shall", "will", "may", "might", "must",
+    # Common conversational / query action verbs
+    "give", "tell", "show", "find", "search", "list", "get", "explain", "describe", "know",
+    "check", "need", "want", "please", "help",
+    # Prepositions & conjunctions
+    "for", "from", "with", "about", "into", "through", "during", "before", "after", "above",
+    "below", "to", "at", "by", "of", "off", "over", "under", "in", "out", "on", "and", "or",
+    "not", "so", "as", "than", "too", "very", "any", "all", "each", "every", "both", "some",
+    # Domain-generic query filler & terms
+    "used", "using", "use", "uses", "contain", "contains", "containing", "ingredient",
+    "ingredients", "detail", "details", "information", "info", "data", "file", "document",
+    "item", "items", "record", "records", "row", "rows", "table", "content", "contents",
+}
+
+
 def _extract_query_keywords(query: str) -> List[str]:
-    """Extract significant keywords and their morphological variants from user query."""
-    stop_words = {
-        "give", "list", "whose", "with", "from", "have", "that", "this",
-        "what", "when", "where", "which", "tell", "show", "find", "these",
-        "those", "they", "them", "their", "been", "being", "were", "will",
-        "would", "should", "could", "about", "into", "over", "after", "the",
-        "all", "ids", "are", "and", "for", "any", "can", "you", "please",
-    }
+    """Extract significant, distinctive keywords and phrases from user query."""
+    # Find words with 3+ characters not in common stop words
     raw_words = [
         w.lower()
-        for w in re.findall(r"\b[a-zA-Z]{3,}\b", query)
-        if w.lower() not in stop_words
+        for w in re.findall(r"\b[a-zA-Z0-9_\-]{3,}\b", query)
+        if w.lower() not in COMMON_QUERY_STOP_WORDS
     ]
     variants: List[str] = []
     for w in raw_words:
         variants.append(w)
         if w.endswith("ed") and len(w) > 4:
-            variants.append(w[:-2])
-            variants.append(w[:-1])
+            stem = w[:-2]
+            if stem not in COMMON_QUERY_STOP_WORDS:
+                variants.append(stem)
         elif w.endswith("ing") and len(w) > 5:
-            variants.append(w[:-3])
+            stem = w[:-3]
+            if stem not in COMMON_QUERY_STOP_WORDS:
+                variants.append(stem)
         elif w.endswith("es") and len(w) > 4:
-            variants.append(w[:-2])
+            stem = w[:-2]
+            if stem not in COMMON_QUERY_STOP_WORDS:
+                variants.append(stem)
         elif w.endswith("s") and len(w) > 3:
-            variants.append(w[:-1])
-    return list(dict.fromkeys(variants))
+            stem = w[:-1]
+            if stem not in COMMON_QUERY_STOP_WORDS:
+                variants.append(stem)
+
+    # Also detect multi-word capitalized phrases (e.g., "Anovate Cream", "Dolo 650")
+    phrases = re.findall(r"\b[A-Z][a-zA-Z0-9]*(?:\s+[A-Za-z0-9]+){1,3}\b", query)
+    cleaned_phrases = [
+        p.strip() for p in phrases
+        if not all(pw.lower() in COMMON_QUERY_STOP_WORDS for pw in p.split())
+    ]
+    
+    return list(dict.fromkeys(cleaned_phrases + variants))
 
 
 def search(
@@ -291,7 +321,9 @@ def search(
     if query_text:
         keywords = _extract_query_keywords(query_text)
         lexical_hits: List[Dict[str, Any]] = []
-        for kw in keywords:
+        # Scroll up to min(k, 15) matches per distinct keyword (focus on precision, not flooding)
+        scroll_limit_per_kw = min(max(k, 5), 15)
+        for kw in keywords[:5]:  # limit to top 5 distinctive keywords/phrases
             try:
                 kw_filter_conditions = [FieldCondition(key="text", match=MatchText(text=kw))]
                 if source_filter:
@@ -301,7 +333,7 @@ def search(
                 pts, _ = client.scroll(
                     collection_name=target,
                     scroll_filter=Filter(must=kw_filter_conditions),
-                    limit=max(k, 50),
+                    limit=scroll_limit_per_kw,
                     with_payload=True,
                 )
                 for pt in pts:
@@ -318,15 +350,44 @@ def search(
                 break
 
         if lexical_hits:
-            # Merge and deduplicate, prioritizing chunks containing keyword matches
-            seen_texts = set()
-            merged = []
-            for item in lexical_hits + parsed:
+            # Reciprocal Rank Fusion (RRF) between Dense Semantic and Lexical hits
+            # This ensures vector relevance is preserved while rewarding exact entity matches
+            rrf_scores: Dict[str, float] = {}
+            docs_by_text: Dict[str, Dict[str, Any]] = {}
+
+            # Score dense semantic results
+            for rank, item in enumerate(parsed, 1):
                 t = item["text"].strip()
-                if t and t not in seen_texts:
-                    seen_texts.add(t)
-                    merged.append(item)
-            parsed = merged[: max(k, len(lexical_hits))]
+                if not t:
+                    continue
+                docs_by_text[t] = item
+                rrf_scores[t] = rrf_scores.get(t, 0.0) + (1.0 / (60.0 + rank))
+
+            # Score lexical keyword hits
+            for rank, item in enumerate(lexical_hits, 1):
+                t = item["text"].strip()
+                if not t:
+                    continue
+                if t not in docs_by_text:
+                    docs_by_text[t] = item
+                rrf_scores[t] = rrf_scores.get(t, 0.0) + (1.2 / (60.0 + rank))
+
+            # Bonus for containing specific multi-word phrases or multiple keywords
+            for t, doc in docs_by_text.items():
+                t_lower = t.lower()
+                kw_matches = sum(1 for kw in keywords if kw.lower() in t_lower)
+                if kw_matches > 0:
+                    rrf_scores[t] += 0.05 * kw_matches
+
+            # Sort strictly by fused RRF score descending
+            sorted_texts = sorted(rrf_scores.keys(), key=lambda txt: rrf_scores[txt], reverse=True)
+            fused = []
+            for t in sorted_texts[:k]:  # Strictly respect limit k!
+                doc = docs_by_text[t]
+                doc["score"] = round(rrf_scores[t], 4)
+                fused.append(doc)
+
+            parsed = fused
     
     return parsed
 

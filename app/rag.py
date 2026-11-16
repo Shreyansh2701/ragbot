@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from groq import Groq
 from config import settings
 from app.embeddings import embed_text
-from app.vector_store import search
+from app.vector_store import search, COMMON_QUERY_STOP_WORDS
 
 logger = logging.getLogger(__name__)
 
@@ -142,19 +142,14 @@ def chat(
     # Extracts only lines that contain query-relevant keywords.
     # -------------------------------------------------------------------------
     if len(context) > _MAX_CONTEXT_CHARS:
-        stop_words = {
-            "give", "list", "whose", "with", "from", "have", "that", "this",
-            "what", "when", "where", "which", "tell", "show", "find", "these",
-            "those", "they", "them", "their", "been", "being", "were", "will",
-            "would", "should", "could", "about", "into", "over", "after", "the",
-            "all", "ids", "are", "and", "for", "any", "can", "you", "please",
+        stop_words = COMMON_QUERY_STOP_WORDS | {
             "transaction", "transactions", "id", "record", "records", "row", "rows",
             "column", "columns", "data", "file", "item", "items", "me", "out",
             "approx", "amount", "approximate",
         }
         kw_candidates = [
             w.lower()
-            for w in re.findall(r"\b[a-zA-Z]{3,}\b", query)
+            for w in re.findall(r"\b[a-zA-Z0-9_\-]{3,}\b", query)
             if w.lower() not in stop_words
         ]
         # Include morphological stem variants

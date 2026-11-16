@@ -432,7 +432,7 @@ async def upload_file(
 ):
     """
     Upload and ingest a document into an owned knowledge base.
-    Supported formats: .csv, .pdf, .docx, .txt, .md
+    Supported formats: .csv, .pdf, .docx, .txt, .md, .json
     """
     kb = _get_owned_kb_or_404(kb_id, current_user, db)
 
@@ -440,7 +440,7 @@ async def upload_file(
     raw_name = Path(file.filename or "document").name
     safe_filename = re.sub(r"[^a-zA-Z0-9_.\- ]", "_", raw_name).strip()
     suffix = Path(safe_filename).suffix.lower()
-    allowed = {".csv", ".pdf", ".docx", ".txt", ".md"}
+    allowed = {".csv", ".pdf", ".docx", ".txt", ".md", ".json"}
     if suffix not in allowed:
         raise HTTPException(
             status_code=400,
@@ -451,9 +451,9 @@ async def upload_file(
 
     # Read into a temp file, checking size quota as we go
     tmp_path = None
+    total = 0
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            total = 0
             max_bytes = settings.QUOTA_MAX_UPLOAD_MB * 1024 * 1024
             chunk = await file.read(65_536)
             while chunk:
@@ -469,7 +469,16 @@ async def upload_file(
                 chunk = await file.read(65_536)
             tmp_path = tmp.name
 
-        result = ingest_file(tmp_path, collection_name=kb.qdrant_col)
+        try:
+            result = ingest_file(tmp_path, collection_name=kb.qdrant_col)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            logger.error("Ingestion error for KB %s file %s: %s", kb.id, safe_filename, exc, exc_info=True)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to process file: {type(exc).__name__}: {str(exc)[:200]}",
+            )
     finally:
         if tmp_path and Path(tmp_path).exists():
             Path(tmp_path).unlink(missing_ok=True)

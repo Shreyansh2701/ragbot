@@ -41,7 +41,7 @@ class Settings:
     EMBEDDING_DIMENSION: int = int(os.getenv("EMBEDDING_DIMENSION", "384"))
 
     # --- Retrieval Configuration ---
-    TOP_K: int = int(os.getenv("TOP_K", "5"))
+    TOP_K: int = int(os.getenv("TOP_K", "10"))
 
     # --- CORS ---
     ALLOWED_ORIGINS: str = os.getenv("ALLOWED_ORIGINS", "*")
@@ -73,7 +73,7 @@ class Settings:
 
     # --- Per-user Quotas ---
     QUOTA_MAX_KBS: int = int(os.getenv("QUOTA_MAX_KBS", "10"))
-    QUOTA_MAX_UPLOAD_MB: int = int(os.getenv("QUOTA_MAX_UPLOAD_MB", "50"))
+    QUOTA_MAX_UPLOAD_MB: int = int(os.getenv("QUOTA_MAX_UPLOAD_MB", "100"))
 
     # --- Rate Limiting (slowapi / limits format) ---
     RATE_LIMIT_AUTH: str = os.getenv("RATE_LIMIT_AUTH", "10/minute")

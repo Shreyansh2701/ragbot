@@ -79,7 +79,7 @@ def ingest_directory(
     Returns:
         List of ingestion result summaries.
     """
-    supported_extensions = {".csv", ".pdf", ".docx", ".txt", ".md"}
+    supported_extensions = {".csv", ".pdf", ".docx", ".txt", ".md", ".json"}
     directory = Path(dir_path)
     
     if not directory.is_dir():

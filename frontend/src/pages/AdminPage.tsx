@@ -178,10 +178,19 @@ export const AdminPage: React.FC = () => {
   // File Upload
   const handleFileUpload = async (files: FileList | null) => {
     if (!files || files.length === 0 || !selectedKb) return;
-    setUploading(true);
     setError(null);
 
     const file = files[0];
+
+    // Client-side size guard (100 MB)
+    const MAX_MB = 100;
+    if (file.size > MAX_MB * 1024 * 1024) {
+      setError(`File is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Maximum allowed size is ${MAX_MB} MB.`);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+
+    setUploading(true);
     const tempDoc: DocItem = {
       filename: file.name,
       status: 'Processing',
@@ -212,8 +221,28 @@ export const AdminPage: React.FC = () => {
       ]);
       await fetchKbs();
     } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { detail?: string } } };
-      setError(axiosErr.response?.data?.detail || 'Failed to upload document.');
+      const axiosErr = err as {
+        response?: { status?: number; data?: { detail?: string } };
+        message?: string;
+      };
+      const serverDetail = axiosErr.response?.data?.detail;
+      const status = axiosErr.response?.status;
+      let userMessage = 'Failed to upload document.';
+      if (serverDetail) {
+        userMessage = serverDetail;
+      } else if (status === 413) {
+        userMessage = 'File is too large. Maximum upload size is 100 MB.';
+      } else if (status === 400) {
+        userMessage = 'Unsupported file type or bad request.';
+      } else if (status === 401) {
+        userMessage = 'Session expired. Please log in again.';
+      } else if (status === 500) {
+        userMessage = 'Server error while processing the file. Check server logs.';
+      } else if (axiosErr.message) {
+        userMessage = axiosErr.message;
+      }
+      console.error('[Upload error]', { status, serverDetail, raw: err });
+      setError(userMessage);
       setDocuments((prev) => prev.filter((d) => d.filename !== file.name));
     } finally {
       setUploading(false);
@@ -366,6 +395,7 @@ console.log(data.answer);`;
     const ext = filename.split('.').pop()?.toLowerCase();
     if (ext === 'pdf') return <FileText className="w-4 h-4 text-rose-400" />;
     if (ext === 'csv') return <FileSpreadsheet className="w-4 h-4 text-emerald-400" />;
+    if (ext === 'json') return <FileCode className="w-4 h-4 text-yellow-400" />;
     if (ext === 'md' || ext === 'txt') return <FileCode className="w-4 h-4 text-orange-400" />;
     return <FileText className="w-4 h-4 text-sky-400" />;
   };
@@ -586,7 +616,7 @@ console.log(data.answer);`;
             ref={fileInputRef}
             type="file"
             className="hidden"
-            accept=".pdf,.txt,.md,.docx,.csv"
+            accept=".pdf,.txt,.md,.docx,.csv,.json"
             onChange={(e) => handleFileUpload(e.target.files)}
           />
 
@@ -597,7 +627,7 @@ console.log(data.answer);`;
           <p className="text-sm font-semibold text-neutral-200 mb-1">
             {uploading ? 'Uploading and indexing document...' : 'Click to upload or drag and drop'}
           </p>
-          <p className="text-xs text-neutral-400">PDF, TXT, MD or DOCX (max. 10MB)</p>
+          <p className="text-xs text-neutral-400">PDF, TXT, MD, DOCX, CSV or JSON (max. 100MB)</p>
 
           {uploading && (
             <div className="w-48 h-1 bg-neutral-800 rounded-full mx-auto mt-4 overflow-hidden">
@@ -637,8 +667,13 @@ console.log(data.answer);`;
         {/* Documents Table */}
         <div className="rounded-2xl border border-neutral-800/80 bg-neutral-900/40 overflow-hidden">
           <div className="grid grid-cols-12 px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-neutral-400 border-b border-neutral-800/60">
-            <div className="col-span-6 flex items-center gap-1">
+            <div className="col-span-6 flex items-center gap-1.5">
               <span>FILE NAME</span>
+              {documents.length > 0 && (
+                <span className="px-1.5 py-0.2 bg-neutral-800 text-neutral-300 rounded text-[10px] font-mono">
+                  {documents.length}
+                </span>
+              )}
               <ChevronDown className="w-3 h-3 text-neutral-400" />
             </div>
             <div className="col-span-2 text-center">STATUS</div>
@@ -646,7 +681,7 @@ console.log(data.answer);`;
             <div className="col-span-2 text-right">SIZE</div>
           </div>
 
-          <div className="divide-y divide-neutral-800/40">
+          <div className="divide-y divide-neutral-800/40 max-h-64 overflow-y-auto scrollbar-thin scrollbar-thumb-neutral-700 scrollbar-track-transparent">
             {documents.length === 0 ? (
               <div className="p-8 text-center text-xs text-neutral-400">
                 No documents uploaded yet. Drag & drop a document above to get started.
@@ -661,9 +696,16 @@ console.log(data.answer);`;
                     <div className="p-2 rounded-lg bg-neutral-800/80 flex-shrink-0">
                       {getFileIcon(doc.filename)}
                     </div>
-                    <span className="font-medium text-neutral-200 truncate">
-                      {doc.filename}
-                    </span>
+                    <div className="flex flex-col min-w-0">
+                      <span className="font-medium text-neutral-200 truncate" title={doc.filename}>
+                        {doc.filename}
+                      </span>
+                      {doc.chunks !== undefined && (
+                        <span className="text-[10px] text-neutral-400">
+                          {doc.chunks} {doc.chunks === 1 ? 'chunk' : 'chunks'} indexed
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <div className="col-span-2 text-center">
                     <span

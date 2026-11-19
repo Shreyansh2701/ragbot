@@ -227,3 +227,6 @@ frontend/node_modules/
 *.db
 *.sqlite
 *.sqlite3
+
+# GitHub Workflows & Config (local only)
+.github/

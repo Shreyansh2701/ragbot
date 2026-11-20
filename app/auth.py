@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import secrets
+from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 
@@ -224,6 +225,19 @@ async def get_current_user_or_widget(
     )
 
 
+def normalize_origin(val: str) -> str:
+    """Normalize origin string to scheme://host[:port] in lowercase without trailing slash."""
+    if not val:
+        return ""
+    val = val.strip().lower()
+    if not (val.startswith("http://") or val.startswith("https://")):
+        val = "https://" + val
+    parsed = urlparse(val)
+    if not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
 def _resolve_widget_key(raw_key: str, request: Request, db: Session) -> WidgetKey:
     """
     Validate a raw widget key:
@@ -231,7 +245,7 @@ def _resolve_widget_key(raw_key: str, request: Request, db: Session) -> WidgetKe
     2. Load candidate rows by prefix.
     3. Verify Argon2id hash.
     4. Check not revoked.
-    5. Optionally check allowed_origins against request Origin.
+    5. Check allowed_origins against request Origin (or Referer fallback).
     """
     if raw_key.startswith(_WIDGET_KEY_PREFIX):
         prefix = raw_key[len(_WIDGET_KEY_PREFIX):][:_KEY_PREFIX_LEN]
@@ -255,11 +269,26 @@ def _resolve_widget_key(raw_key: str, request: Request, db: Session) -> WidgetKe
     # Enforce origin restriction
     origins = matched.get_allowed_origins()
     if origins is not None:
-        request_origin = request.headers.get("origin", "")
-        if request_origin not in origins:
+        raw_origin = request.headers.get("origin", "").strip()
+        if not raw_origin:
+            # Fallback to Referer header if Origin header was omitted
+            referer = request.headers.get("referer", "").strip()
+            if referer:
+                raw_origin = normalize_origin(referer)
+
+        req_origin = normalize_origin(raw_origin)
+        normalized_allowed = {normalize_origin(o) for o in origins if o}
+
+        if req_origin not in normalized_allowed:
+            logger.warning(
+                "Widget key rejected: origin '%s' (raw: '%s') not in allowed origins %s",
+                req_origin,
+                raw_origin,
+                normalized_allowed,
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Widget key not authorised for this origin.",
+                detail=f"Widget key not authorised for origin '{raw_origin or 'unknown'}'.",
             )
 
     return matched

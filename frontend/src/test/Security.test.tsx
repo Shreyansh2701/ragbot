@@ -109,13 +109,13 @@ describe('Frontend Security & XSS Resistance Tests', () => {
       expect(screen.getAllByText('test_kb').length).toBeGreaterThan(0);
     });
 
-    // Check pre tag containing snippet code
-    const preElement = container.querySelector('pre');
-    expect(preElement).not.toBeNull();
-    const snippetText = preElement?.textContent || '';
+    // Check pre tag containing snippet code with widget key
+    await waitFor(() => {
+      const pre = container.querySelector('pre');
+      expect(pre?.textContent || '').toContain('wk_safe1234');
+    });
 
-    // It must use the widget key
-    expect(snippetText).toContain('wk_safe1234');
+    const snippetText = container.querySelector('pre')?.textContent || '';
 
     // Crucial security check: Ensure Bearer access tokens are NEVER injected into snippets
     expect(snippetText).not.toContain('Bearer');

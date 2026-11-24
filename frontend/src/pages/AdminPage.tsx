@@ -2,6 +2,7 @@ import React, { useEffect, useState, useRef } from 'react';
 import { kbApi, uploadApi, widgetKeyApi, chatApi } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { KnowledgeBase, WidgetKey, WidgetKeyCreated, DocItem, ChatMessage } from '../types';
+import { copyToClipboard } from '../utils/clipboard';
 import {
   Home,
   Plus,
@@ -14,8 +15,6 @@ import {
   Send,
   Bot,
   ChevronDown,
-  LayoutGrid,
-  Settings,
   LogOut,
   X,
   ShieldCheck,
@@ -23,6 +22,7 @@ import {
   FileSpreadsheet,
   FileCode,
   FolderOpen,
+  Menu,
 } from 'lucide-react';
 
 export const AdminPage: React.FC = () => {
@@ -70,6 +70,8 @@ export const AdminPage: React.FC = () => {
 
   // Navigation state
   const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'home' | 'team'>('home');
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [mobileChatOpen, setMobileChatOpen] = useState(false);
 
   // Fetch Knowledge Bases
   const fetchKbs = async () => {
@@ -385,10 +387,16 @@ console.log(data.answer);`;
     }
   };
 
-  const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text);
+  const handleCopySnippet = async (text: string) => {
+    await copyToClipboard(text);
     setSnippetCopied(true);
     setTimeout(() => setSnippetCopied(false), 2000);
+  };
+
+  const handleCopyRawKey = async (key: string) => {
+    await copyToClipboard(key);
+    setCopiedKey(true);
+    setTimeout(() => setCopiedKey(false), 2000);
   };
 
   const getFileIcon = (filename: string) => {
@@ -401,17 +409,33 @@ console.log(data.answer);`;
   };
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#0A0A0C] text-neutral-100 font-sans selection:bg-orange-500/30 selection:text-orange-200">
+    <div className="flex flex-col lg:flex-row h-screen h-[100dvh] w-full overflow-hidden bg-[#0A0A0C] text-neutral-100 font-sans selection:bg-orange-500/30 selection:text-orange-200 relative">
+      {/* Mobile Sidebar Overlay Backdrop */}
+      {mobileSidebarOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm lg:hidden"
+          onClick={() => setMobileSidebarOpen(false)}
+        />
+      )}
+
       {/* ================================================================= */}
       {/* 1. LEFT SIDEBAR                                                   */}
       {/* ================================================================= */}
-      <aside className="w-64 flex-shrink-0 bg-[#0E0F12] border-r border-neutral-800/70 flex flex-col justify-between">
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 w-72 lg:w-64 flex-shrink-0 bg-[#0E0F12] border-r border-neutral-800/70 flex flex-col justify-between transition-transform duration-300 ease-in-out lg:static lg:translate-x-0 ${
+          mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
         <div className="flex flex-col min-h-0">
-          {/* Mac window controls */}
-          <div className="flex items-center gap-2 px-5 pt-4 pb-3">
-            <div className="w-3 h-3 rounded-full bg-[#FF5F56] border border-red-600/30" />
-            <div className="w-3 h-3 rounded-full bg-[#FFBD2E] border border-yellow-600/30" />
-            <div className="w-3 h-3 rounded-full bg-[#27C93F] border border-green-600/30" />
+          {/* Mobile Drawer Header with Close Button */}
+          <div className="flex items-center justify-between px-4 pt-3 pb-1 lg:hidden">
+            <span className="text-xs font-bold text-white">Menu & Projects</span>
+            <button
+              onClick={() => setMobileSidebarOpen(false)}
+              className="p-1 rounded-lg text-neutral-400 hover:text-white hover:bg-neutral-800 transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
 
           {/* User Profile Card */}
@@ -429,7 +453,6 @@ console.log(data.answer);`;
                 </p>
               </div>
             </div>
-            <ChevronDown className="w-3.5 h-3.5 text-neutral-400 flex-shrink-0" />
           </div>
 
           {/* WORKSPACE SECTION */}
@@ -485,7 +508,10 @@ console.log(data.answer);`;
                   return (
                     <div key={kb.id} className="group">
                       <button
-                        onClick={() => setSelectedKb(kb)}
+                        onClick={() => {
+                          setSelectedKb(kb);
+                          setMobileSidebarOpen(false);
+                        }}
                         className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-all ${
                           isSelected
                             ? 'bg-neutral-800/90 text-orange-400 border border-orange-500/30'
@@ -523,8 +549,6 @@ console.log(data.answer);`;
                               {kb.vectors_count} chunks
                             </span>
                           </div>
-                          <div className="py-0.5 hover:text-neutral-300">Components</div>
-                          <div className="py-0.5 hover:text-neutral-300">Tokens</div>
                         </div>
                       )}
                     </div>
@@ -533,34 +557,10 @@ console.log(data.answer);`;
               </div>
             )}
           </div>
-
-          {/* TAGS SECTION */}
-          <div className="px-4 mt-5 mb-2">
-            <p className="text-[10px] font-semibold tracking-wider text-neutral-400 uppercase mb-2">
-              TAGS
-            </p>
-            <div className="space-y-1.5 text-xs text-neutral-400">
-              <div className="flex items-center gap-2">
-                <div className="w-2 h-2 rounded-full bg-orange-500" />
-                <span>Urgent</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="w-2 h-2 rounded-full bg-emerald-500" />
-                <span>Reviewed</span>
-              </div>
-            </div>
-          </div>
         </div>
 
         {/* Sidebar Footer */}
         <div className="p-3 border-t border-neutral-800/80 space-y-1">
-          <button
-            onClick={() => setShowKeysModal(true)}
-            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-800/60 transition-all"
-          >
-            <Settings className="w-4 h-4" />
-            <span>Settings</span>
-          </button>
           <button
             onClick={logout}
             className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-neutral-400 hover:text-rose-400 hover:bg-rose-500/10 transition-all"
@@ -574,7 +574,46 @@ console.log(data.answer);`;
       {/* ================================================================= */}
       {/* 2. MIDDLE PANEL: UPLOAD & KNOWLEDGE BASE                          */}
       {/* ================================================================= */}
-      <section className="flex-1 flex flex-col min-w-0 bg-[#0B0C0E] border-r border-neutral-800/70 p-6 overflow-y-auto">
+      <section className="flex-1 flex flex-col min-w-0 bg-[#0B0C0E] border-r border-neutral-800/70 p-4 sm:p-6 overflow-y-auto">
+        {/* Mobile Top Navigation Bar */}
+        <div className="lg:hidden flex items-center justify-between pb-4 mb-4 border-b border-neutral-800/80 -mx-4 px-4 sm:-mx-6 sm:px-6">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              onClick={() => setMobileSidebarOpen(true)}
+              className="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-neutral-800 transition-colors flex-shrink-0"
+              title="Open Navigation"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-6 h-6 rounded-md bg-gradient-to-tr from-orange-500 to-amber-500 flex items-center justify-center font-bold text-white text-[10px] flex-shrink-0 shadow-sm shadow-orange-500/20">
+                GC
+              </div>
+              <span className="text-xs font-semibold text-white truncate max-w-[140px] sm:max-w-[220px]">
+                {selectedKb?.display_name || 'Knowledge Base'}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-shrink-0">
+            <button
+              onClick={() => setShowKeysModal(true)}
+              className="p-1.5 rounded-lg text-neutral-400 hover:text-orange-400 hover:bg-neutral-800 transition-colors"
+              title="Widget Keys"
+            >
+              <Key className="w-4 h-4 text-orange-400" />
+            </button>
+            <button
+              onClick={() => setMobileChatOpen(true)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-orange-500/15 border border-orange-500/30 text-orange-400 hover:bg-orange-500/25 text-xs font-medium transition-colors"
+              title="Open AI Chat"
+            >
+              <Bot className="w-4 h-4" />
+              <span className="hidden sm:inline">AI Chat</span>
+            </button>
+          </div>
+        </div>
+
         {/* Error banner */}
         {error && (
           <div className="mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between">
@@ -590,7 +629,7 @@ console.log(data.answer);`;
 
         {/* Header */}
         <div className="mb-4">
-          <h1 className="text-xl font-bold text-white tracking-tight">Upload Knowledge</h1>
+          <h1 className="text-xl font-bold text-white tracking-tight">Upload Knowledge </h1>
         </div>
 
         {/* Drag and drop upload zone */}
@@ -636,111 +675,110 @@ console.log(data.answer);`;
           )}
         </div>
 
-        {/* Sub-header / Breadcrumbs & Add Button */}
-        <div className="flex items-center justify-between mb-4">
-          <div className="flex items-center gap-2 text-xs text-neutral-400 font-medium">
+        {/* Sub-header / Breadcrumbs & Mobile Chat Button */}
+        <div className="flex items-center justify-between gap-3 mb-4">
+          <div className="flex items-center gap-2 text-xs text-neutral-400 font-medium min-w-0 truncate">
             <span>Home</span>
             <span>&gt;</span>
-            <span className="text-neutral-200 font-semibold">Knowledge Base</span>
+            <span className="text-neutral-200 font-semibold truncate">Knowledge Base</span>
             {selectedKb && (
               <>
                 <span>&gt;</span>
-                <span className="text-orange-400">{selectedKb.display_name}</span>
+                <span className="text-orange-400 truncate">{selectedKb.display_name}</span>
               </>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
-            <button className="p-2 text-neutral-400 hover:text-white rounded-lg hover:bg-neutral-800/60 transition-colors">
-              <LayoutGrid className="w-4 h-4" />
-            </button>
-            <button
-              onClick={() => setShowNewKbModal(true)}
-              className="flex items-center gap-1.5 bg-orange-500 hover:bg-orange-600 active:scale-95 text-white font-semibold text-xs px-3.5 py-2 rounded-xl shadow-lg shadow-orange-500/25 transition-all"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Add New</span>
-            </button>
-          </div>
+          <button
+            onClick={() => setMobileChatOpen(true)}
+            className="xl:hidden flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-500/15 border border-orange-500/30 text-orange-400 hover:bg-orange-500/25 text-xs font-medium transition-colors flex-shrink-0"
+            title="Open AI Chat"
+          >
+            <Bot className="w-4 h-4" />
+            <span>AI Chat</span>
+          </button>
         </div>
 
         {/* Documents Table */}
-        <div className="rounded-2xl border border-neutral-800/80 bg-neutral-900/40 overflow-hidden">
-          <div className="grid grid-cols-12 px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-neutral-400 border-b border-neutral-800/60">
-            <div className="col-span-6 flex items-center gap-1.5">
-              <span>FILE NAME</span>
-              {documents.length > 0 && (
-                <span className="px-1.5 py-0.2 bg-neutral-800 text-neutral-300 rounded text-[10px] font-mono">
-                  {documents.length}
-                </span>
-              )}
-              <ChevronDown className="w-3 h-3 text-neutral-400" />
-            </div>
-            <div className="col-span-2 text-center">STATUS</div>
-            <div className="col-span-2 text-center">ADDED</div>
-            <div className="col-span-2 text-right">SIZE</div>
-          </div>
-
-          <div className="divide-y divide-neutral-800/40 max-h-64 overflow-y-auto scrollbar-thin scrollbar-thumb-neutral-700 scrollbar-track-transparent">
-            {documents.length === 0 ? (
-              <div className="p-8 text-center text-xs text-neutral-400">
-                No documents uploaded yet. Drag & drop a document above to get started.
-              </div>
-            ) : (
-              documents.map((doc, idx) => (
-                <div
-                  key={`${doc.filename}-${idx}`}
-                  className="grid grid-cols-12 px-4 py-3 items-center hover:bg-neutral-800/30 transition-colors text-xs"
-                >
-                  <div className="col-span-6 flex items-center gap-3 min-w-0">
-                    <div className="p-2 rounded-lg bg-neutral-800/80 flex-shrink-0">
-                      {getFileIcon(doc.filename)}
-                    </div>
-                    <div className="flex flex-col min-w-0">
-                      <span className="font-medium text-neutral-200 truncate" title={doc.filename}>
-                        {doc.filename}
-                      </span>
-                      {doc.chunks !== undefined && (
-                        <span className="text-[10px] text-neutral-400">
-                          {doc.chunks} {doc.chunks === 1 ? 'chunk' : 'chunks'} indexed
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="col-span-2 text-center">
-                    <span
-                      className={`inline-block px-2.5 py-0.5 rounded-full text-[11px] font-medium ${
-                        doc.status === 'Indexed'
-                          ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                          : 'bg-orange-500/10 text-orange-400 border border-orange-500/20'
-                      }`}
-                    >
-                      {doc.status}
+        <div className="rounded-2xl border border-neutral-800/80 bg-neutral-900/40 flex flex-col">
+          <div className="overflow-x-auto">
+            <div className="min-w-[500px]">
+              <div className="grid grid-cols-12 px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-neutral-400 border-b border-neutral-800/60 bg-neutral-900/90 sticky top-0 z-10 backdrop-blur-sm">
+                <div className="col-span-6 flex items-center gap-1.5">
+                  <span>FILE NAME</span>
+                  {documents.length > 0 && (
+                    <span className="px-1.5 py-0.2 bg-neutral-800 text-neutral-300 rounded text-[10px] font-mono">
+                      {documents.length}
                     </span>
-                  </div>
-                  <div className="col-span-2 text-center text-neutral-400">{doc.added}</div>
-                  <div className="col-span-2 text-right text-neutral-400 font-mono text-[11px]">
-                    {doc.size}
-                  </div>
+                  )}
                 </div>
-              ))
-            )}
+                <div className="col-span-2 text-center">STATUS</div>
+                <div className="col-span-2 text-center">ADDED</div>
+                <div className="col-span-2 text-right">SIZE</div>
+              </div>
+
+              <div className="divide-y divide-neutral-800/40 max-h-64 sm:max-h-72 overflow-y-auto">
+                {documents.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-neutral-400">
+                    No documents uploaded yet. Drag & drop a document above to get started.
+                  </div>
+                ) : (
+                  documents.map((doc, idx) => (
+                    <div
+                      key={`${doc.filename}-${idx}`}
+                      className="grid grid-cols-12 px-4 py-3 items-center hover:bg-neutral-800/30 transition-colors text-xs"
+                    >
+                      <div className="col-span-6 flex items-center gap-3 min-w-0">
+                        <div className="p-2 rounded-lg bg-neutral-800/80 flex-shrink-0">
+                          {getFileIcon(doc.filename)}
+                        </div>
+                        <div className="flex flex-col min-w-0">
+                          <span className="font-medium text-neutral-200 truncate" title={doc.filename}>
+                            {doc.filename}
+                          </span>
+                          {doc.chunks !== undefined && (
+                            <span className="text-[10px] text-neutral-400">
+                              {doc.chunks} {doc.chunks === 1 ? 'chunk' : 'chunks'} indexed
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="col-span-2 text-center">
+                        <span
+                          className={`inline-block px-2.5 py-0.5 rounded-full text-[11px] font-medium ${
+                            doc.status === 'Indexed'
+                              ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                              : 'bg-orange-500/10 text-orange-400 border border-orange-500/20'
+                          }`}
+                        >
+                          {doc.status}
+                        </span>
+                      </div>
+                      <div className="col-span-2 text-center text-neutral-400">{doc.added}</div>
+                      <div className="col-span-2 text-right text-neutral-400 font-mono text-[11px]">
+                        {doc.size}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
           </div>
         </div>
 
         {/* Embedded Snippet & Widget Preview (Satisfies Security & RTL Tests) */}
         <div className="mt-8 pt-6 border-t border-neutral-800/70">
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
             <div className="flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-orange-400" />
+              <ShieldCheck className="w-4 h-4 text-orange-400 flex-shrink-0" />
               <h2 className="text-xs font-semibold text-neutral-300 uppercase tracking-wider">
                 Embed & Scoped Widget Key
               </h2>
             </div>
-            <div className="flex items-center gap-1.5 bg-neutral-900/90 rounded-lg p-0.5 border border-neutral-800 text-[11px]">
+            <div className="flex items-center gap-1.5 bg-neutral-900/90 rounded-lg p-0.5 border border-neutral-800 text-[11px] self-start sm:self-auto overflow-x-auto max-w-full">
               <button
                 onClick={() => setActiveSnippetTab('widget')}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
                   activeSnippetTab === 'widget'
                     ? 'bg-orange-500 text-white'
                     : 'text-neutral-400 hover:text-white'
@@ -750,7 +788,7 @@ console.log(data.answer);`;
               </button>
               <button
                 onClick={() => setActiveSnippetTab('curl')}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
                   activeSnippetTab === 'curl'
                     ? 'bg-orange-500 text-white'
                     : 'text-neutral-400 hover:text-white'
@@ -760,7 +798,7 @@ console.log(data.answer);`;
               </button>
               <button
                 onClick={() => setActiveSnippetTab('js')}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
                   activeSnippetTab === 'js'
                     ? 'bg-orange-500 text-white'
                     : 'text-neutral-400 hover:text-white'
@@ -773,8 +811,9 @@ console.log(data.answer);`;
 
           <div className="relative rounded-xl bg-neutral-950 border border-neutral-800/80 p-4 overflow-hidden">
             <button
-              onClick={() => copyToClipboard(getActiveSnippet())}
-              className="absolute top-3 right-3 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-[11px] font-medium transition-colors"
+              onClick={() => handleCopySnippet(getActiveSnippet())}
+              className="absolute top-3 right-3 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-[11px] font-medium transition-colors z-10"
+              title="Copy snippet"
             >
               {snippetCopied ? (
                 <>
@@ -788,17 +827,29 @@ console.log(data.answer);`;
                 </>
               )}
             </button>
-            <pre className="font-mono text-xs text-orange-300/90 overflow-x-auto whitespace-pre">
+            <pre className="font-mono text-xs text-orange-300/90 overflow-x-auto whitespace-pre pr-20">
               {getActiveSnippet()}
             </pre>
           </div>
         </div>
       </section>
 
+      {/* Mobile Chat Overlay Backdrop */}
+      {mobileChatOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm xl:hidden"
+          onClick={() => setMobileChatOpen(false)}
+        />
+      )}
+
       {/* ================================================================= */}
       {/* 3. RIGHT PANEL: AI ASSISTANT CHAT                                 */}
       {/* ================================================================= */}
-      <section className="w-96 flex-shrink-0 bg-[#0E0F12] flex flex-col justify-between border-l border-neutral-800/70">
+      <section
+        className={`fixed inset-y-0 right-0 z-50 w-full sm:w-96 flex-shrink-0 bg-[#0E0F12] flex flex-col justify-between border-l border-neutral-800/70 transition-transform duration-300 ease-in-out xl:static xl:translate-x-0 ${
+          mobileChatOpen ? 'translate-x-0' : 'translate-x-full xl:translate-x-0'
+        }`}
+      >
         {/* Chat Header */}
         <div className="p-4 border-b border-neutral-800/70 flex items-center justify-between">
           <div className="flex items-center gap-3">
@@ -814,22 +865,31 @@ console.log(data.answer);`;
             </div>
           </div>
 
-          <button
-            onClick={() =>
-              setChatMessages([
-                {
-                  id: String(Date.now()),
-                  role: 'bot',
-                  content: 'Chat refreshed. How can I help you with your documents?',
-                  timestamp: 'Just now',
-                },
-              ])
-            }
-            className="w-7 h-7 rounded-lg hover:bg-neutral-800 flex items-center justify-center text-neutral-400 hover:text-white transition-colors"
-            title="New Chat"
-          >
-            <Plus className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              onClick={() =>
+                setChatMessages([
+                  {
+                    id: String(Date.now()),
+                    role: 'bot',
+                    content: 'Chat refreshed. How can I help you with your documents?',
+                    timestamp: 'Just now',
+                  },
+                ])
+              }
+              className="w-7 h-7 rounded-lg hover:bg-neutral-800 flex items-center justify-center text-neutral-400 hover:text-white transition-colors"
+              title="New Chat"
+            >
+              <Plus className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => setMobileChatOpen(false)}
+              className="xl:hidden w-7 h-7 rounded-lg hover:bg-neutral-800 flex items-center justify-center text-neutral-400 hover:text-white transition-colors"
+              title="Close Chat"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Message Feed */}
@@ -1024,12 +1084,9 @@ console.log(data.answer);`;
                 <div className="flex items-center justify-between bg-black/60 p-2.5 rounded-lg font-mono text-orange-300">
                   <span>{createdRawKey.raw_key}</span>
                   <button
-                    onClick={() => {
-                      navigator.clipboard.writeText(createdRawKey.raw_key);
-                      setCopiedKey(true);
-                      setTimeout(() => setCopiedKey(false), 2000);
-                    }}
-                    className="text-neutral-300 hover:text-white"
+                    onClick={() => handleCopyRawKey(createdRawKey.raw_key)}
+                    className="text-neutral-300 hover:text-white transition-colors"
+                    title="Copy key"
                   >
                     {copiedKey ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
                   </button>

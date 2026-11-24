@@ -8,8 +8,8 @@ import { AdminPage } from './pages/AdminPage';
 
 const AppLayout: React.FC = () => {
   return (
-    <div className="min-h-screen bg-[#0A0A0C] text-neutral-100 overflow-hidden">
-      <main className="h-screen w-screen overflow-hidden">
+    <div className="min-h-screen bg-[#0A0A0C] text-neutral-100">
+      <main className="h-screen h-[100dvh] w-full overflow-hidden">
         <Outlet />
       </main>
     </div>

@@ -160,12 +160,14 @@ def create_widget_key(
     label: Optional[str] = None,
     allowed_origins: Optional[List[str]] = None,
 ) -> WidgetKey:
+    from app.auth import normalize_origin
+    clean_origins = [normalize_origin(o) for o in allowed_origins if o and normalize_origin(o)] if allowed_origins else None
     wk = WidgetKey(
         kb_id=kb_id,
         label=label,
         hashed_key=hashed_key,
         key_prefix=key_prefix,
-        allowed_origins=json.dumps(allowed_origins) if allowed_origins else None,
+        allowed_origins=json.dumps(clean_origins) if clean_origins else None,
     )
     db.add(wk)
     db.commit()

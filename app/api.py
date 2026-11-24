@@ -57,6 +57,7 @@ from app.auth import (
 from app.database import engine, get_db
 from app.models import Base, KnowledgeBase, User, WidgetKey, AuditLog
 from app.quota import check_kb_quota, check_upload_size
+from app.cache import get_cache_stats, invalidate_kb_cache
 from app.rag import chat as rag_chat
 from app.ingestion import ingest_file
 from app.vector_store import delete_collection, ensure_collection, get_collection_info
@@ -387,6 +388,9 @@ async def delete_knowledge_base(
     qdrant_col = kb.qdrant_col
     display_name = kb.display_name
 
+    # Invalidate semantic cache before deleting the KB
+    invalidate_kb_cache(kb_id)
+
     # Delete DB row first — if Qdrant fails the row is gone and we log the orphan
     crud.delete_kb(db, kb)
 
@@ -491,6 +495,9 @@ async def upload_file(
         ip_addr=_client_ip(request),
         extra={"filename": safe_filename, "chunks": result.get("chunks", 0), "size": size_label},
     )
+
+    # Invalidate semantic cache — new documents change retrieval context
+    invalidate_kb_cache(kb.id)
 
     return UploadResponse(
         kb_id=kb.id,
@@ -701,6 +708,12 @@ async def revoke_widget_key_endpoint(
 # ===========================================================================
 # HEALTH
 # ===========================================================================
+
+@app.get("/cache/stats", tags=["System"])
+async def cache_stats(current_user: User = Depends(get_current_user)):
+    """Return semantic cache hit/miss counters (authenticated users only)."""
+    return get_cache_stats()
+
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])
 async def health():

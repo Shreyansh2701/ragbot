@@ -15,9 +15,9 @@ from dotenv import load_dotenv
 # Find and load .env file from project root or parent
 env_path = Path(__file__).resolve().parent / ".env"
 if env_path.exists():
-    load_dotenv(dotenv_path=env_path)
+    load_dotenv(dotenv_path=env_path, override=True)
 else:
-    load_dotenv()
+    load_dotenv(override=True)
 
 _DEFAULT_SENTINEL = "globalchatbot-default-key-change-me"
 
@@ -78,6 +78,14 @@ class Settings:
     # --- Rate Limiting (slowapi / limits format) ---
     RATE_LIMIT_AUTH: str = os.getenv("RATE_LIMIT_AUTH", "10/minute")
     RATE_LIMIT_API: str = os.getenv("RATE_LIMIT_API", "60/minute")
+
+    # --- Semantic Cache (Redis) ---
+    REDIS_URL: str = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
+    REDIS_PASSWORD: str = os.getenv("REDIS_PASSWORD", "")
+    SEMANTIC_CACHE_ENABLED: bool = os.getenv("SEMANTIC_CACHE_ENABLED", "false").lower() == "true"
+    SEMANTIC_CACHE_TTL: int = int(os.getenv("SEMANTIC_CACHE_TTL", "3600"))
+    SEMANTIC_CACHE_THRESHOLD: float = float(os.getenv("SEMANTIC_CACHE_THRESHOLD", "0.95"))
+    SEMANTIC_CACHE_MAX_SCAN: int = int(os.getenv("SEMANTIC_CACHE_MAX_SCAN", "5000"))
 
     # --- Legacy API key (deprecated, accepted only for widget widget-key chat calls) ---
     # Remove after deprecation window expires.

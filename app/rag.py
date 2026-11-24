@@ -10,6 +10,7 @@ import re
 from typing import Any, Dict, List, Optional
 from groq import Groq
 from config import settings
+from app.cache import get_cached_answer, set_cached_answer
 from app.embeddings import embed_text
 from app.vector_store import search, COMMON_QUERY_STOP_WORDS
 
@@ -106,8 +107,19 @@ def chat(
     active_kb = collection_name or settings.QDRANT_COLLECTION
     logger.info(f"Processing query on knowledge base '{active_kb}': {query[:80]}...")
 
-    # Step 1: Embed the query
+    # Step 1: Embed the query (needed for both cache Level 2 and Qdrant search)
     query_embedding = embed_text(query)
+
+    # ----- Semantic Cache Check (before Qdrant / LLM) -----
+    cached = get_cached_answer(
+        query=query,
+        query_embedding=query_embedding,
+        kb_id=active_kb,
+    )
+    if cached is not None:
+        logger.info("Returning cached answer for kb=%s", active_kb)
+        return cached
+    # -------------------------------------------------------
 
     # Detect queries asking for exhaustive results (all, every, total, count, list all).
     # Exhaustive queries use a larger top_k but only for CSV-style KBs; for document KBs
@@ -248,6 +260,16 @@ def chat(
                         if k not in ("source_file", "source_type")},
             "relevance_score": round(result.get("score", 0), 4),
         })
+
+    # ----- Write to Semantic Cache (only valid, substantive answers) -----
+    set_cached_answer(
+        query=query,
+        query_embedding=query_embedding,
+        kb_id=active_kb,
+        answer=answer,
+        sources=sources,
+    )
+    # -------------------------------------------------------------------
 
     return {
         "answer": answer,

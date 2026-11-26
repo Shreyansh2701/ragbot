@@ -5,14 +5,11 @@ Starts the FastAPI server with Uvicorn.
 """
 
 import uvicorn
-import logging
 from config import settings
+from app.logging_config import setup_logging
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
+# Configure logging (console + rotating file logs)
+setup_logging()
 
 if __name__ == "__main__":
     uvicorn.run(

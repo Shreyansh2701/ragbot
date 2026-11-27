@@ -128,6 +128,8 @@ export const kbApi = {
   delete: (id: string) => api.delete(`/knowledge-bases/${id}`),
   listDocuments: (kbId: string) =>
     api.get<DocItem[]>(`/knowledge-bases/${kbId}/documents`),
+  deleteDocument: (kbId: string, filename: string) =>
+    api.delete(`/knowledge-bases/${kbId}/documents/${encodeURIComponent(filename)}`),
 };
 
 export const widgetKeyApi = {

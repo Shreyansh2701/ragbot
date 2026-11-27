@@ -8,7 +8,6 @@ import uvicorn
 import logging
 from config import settings
 
-# Configure logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",

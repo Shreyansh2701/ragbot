@@ -47,6 +47,7 @@ export const AdminPage: React.FC = () => {
 
   // Documents state
   const [documents, setDocuments] = useState<DocItem[]>([]);
+  const [deletingDoc, setDeletingDoc] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -174,6 +175,25 @@ export const AdminPage: React.FC = () => {
     } catch (err: unknown) {
       const axiosErr = err as { response?: { data?: { detail?: string } } };
       alert(axiosErr.response?.data?.detail || 'Failed to delete knowledge base.');
+    }
+  };
+
+  // Delete Document / Chunks
+  const handleDeleteDocument = async (filename: string) => {
+    if (!selectedKb) return;
+    if (!confirm(`Are you sure you want to delete "${filename}" and remove all its indexed chunks?`)) {
+      return;
+    }
+    try {
+      setDeletingDoc(filename);
+      await kbApi.deleteDocument(selectedKb.id, filename);
+      await fetchDocuments(selectedKb.id);
+      await fetchKbs();
+    } catch (err: unknown) {
+      const axiosErr = err as { response?: { data?: { detail?: string } } };
+      alert(axiosErr.response?.data?.detail || 'Failed to delete document chunks.');
+    } finally {
+      setDeletingDoc(null);
     }
   };
 
@@ -704,7 +724,7 @@ console.log(data.answer);`;
           <div className="overflow-x-auto">
             <div className="min-w-[500px]">
               <div className="grid grid-cols-12 px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-neutral-400 border-b border-neutral-800/60 bg-neutral-900/90 sticky top-0 z-10 backdrop-blur-sm">
-                <div className="col-span-6 flex items-center gap-1.5">
+                <div className="col-span-5 flex items-center gap-1.5">
                   <span>FILE NAME</span>
                   {documents.length > 0 && (
                     <span className="px-1.5 py-0.2 bg-neutral-800 text-neutral-300 rounded text-[10px] font-mono">
@@ -715,6 +735,7 @@ console.log(data.answer);`;
                 <div className="col-span-2 text-center">STATUS</div>
                 <div className="col-span-2 text-center">ADDED</div>
                 <div className="col-span-2 text-right">SIZE</div>
+                <div className="col-span-1 text-center">ACTION</div>
               </div>
 
               <div className="divide-y divide-neutral-800/40 max-h-64 sm:max-h-72 overflow-y-auto">
@@ -728,7 +749,7 @@ console.log(data.answer);`;
                       key={`${doc.filename}-${idx}`}
                       className="grid grid-cols-12 px-4 py-3 items-center hover:bg-neutral-800/30 transition-colors text-xs"
                     >
-                      <div className="col-span-6 flex items-center gap-3 min-w-0">
+                      <div className="col-span-5 flex items-center gap-3 min-w-0">
                         <div className="p-2 rounded-lg bg-neutral-800/80 flex-shrink-0">
                           {getFileIcon(doc.filename)}
                         </div>
@@ -757,6 +778,20 @@ console.log(data.answer);`;
                       <div className="col-span-2 text-center text-neutral-400">{doc.added}</div>
                       <div className="col-span-2 text-right text-neutral-400 font-mono text-[11px]">
                         {doc.size}
+                      </div>
+                      <div className="col-span-1 text-center">
+                        <button
+                          onClick={() => handleDeleteDocument(doc.filename)}
+                          disabled={deletingDoc === doc.filename}
+                          className="p-1.5 rounded-lg text-neutral-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors disabled:opacity-50 inline-flex items-center justify-center"
+                          title={`Delete ${doc.filename} and remove chunks`}
+                        >
+                          {deletingDoc === doc.filename ? (
+                            <span className="w-3.5 h-3.5 border-2 border-neutral-400 border-t-transparent rounded-full animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                        </button>
                       </div>
                     </div>
                   ))

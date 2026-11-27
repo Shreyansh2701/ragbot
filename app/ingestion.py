@@ -76,6 +76,7 @@ def ingest_file(
     # NOTE: adjust the key/location to match the chunk structure parse_file returns.
     for chunk in chunks:
         chunk.setdefault("metadata", {})["source"] = display_name
+        chunk["metadata"]["source_file"] = display_name
 
     target = ensure_collection(collection_name)
 

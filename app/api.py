@@ -62,7 +62,14 @@ from app.quota import check_kb_quota, check_upload_size
 from app.cache import get_cache_stats, invalidate_kb_cache
 from app.rag import chat as rag_chat
 from app.ingestion import IngestionError, ingest_file
-from app.vector_store import delete_collection, ensure_collection, get_collection_info
+from app.vector_store import (
+    collection_exists,
+    delete_collection,
+    delete_file_chunks,
+    ensure_collection,
+    get_client,
+    get_collection_info,
+)
 from app.schemas import (
     ChatRequest,
     ChatResponse,
@@ -81,10 +88,6 @@ from app.schemas import (
     WidgetKeyResponse,
 )
 from config import settings
-from app.logging_config import setup_logging
-
-# Initialize file and console logging
-setup_logging()
 
 logger = logging.getLogger(__name__)
 
@@ -378,10 +381,20 @@ async def list_knowledge_bases(
     """
     List knowledge bases owned by the current user.
     Queries the ownership table — never calls Qdrant's global collection list.
+    Auto-cleans orphaned KBs whose Qdrant collection no longer exists.
     """
     kbs = crud.list_kbs_for_user(db, current_user.id)
     result = []
     for kb in kbs:
+        # Check if the Qdrant collection still exists; if not, auto-cleanup
+        if not collection_exists(kb.qdrant_col):
+            logger.warning(
+                "Orphaned KB '%s' (id=%s): Qdrant collection '%s' missing. Auto-deleting.",
+                kb.display_name, kb.id, kb.qdrant_col,
+            )
+            invalidate_kb_cache(kb.id)
+            crud.delete_kb(db, kb)
+            continue
         result.append(KBListItem(
             id=kb.id,
             display_name=kb.display_name,
@@ -629,7 +642,92 @@ async def list_kb_documents(
                     })
             except Exception:
                 pass
+
+    # Discover distinct files and real chunk counts directly from Qdrant
+    qdrant_file_counts = {}
+    try:
+        client = get_client()
+        offset = None
+        while True:
+            records, next_offset = client.scroll(
+                collection_name=kb.qdrant_col,
+                limit=100,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for rec in records:
+                p = rec.payload or {}
+                fn = p.get("source_file") or p.get("source")
+                if fn:
+                    qdrant_file_counts[fn] = qdrant_file_counts.get(fn, 0) + 1
+            if next_offset is None or not records:
+                break
+            offset = next_offset
+    except Exception as exc:
+        logger.debug("Could not scroll Qdrant points for KB %s: %s", kb.id, exc)
+
+    # Sync chunk counts for audit-logged docs with real points in Qdrant
+    for doc in docs:
+        fn = doc["filename"]
+        if fn in qdrant_file_counts:
+            doc["chunks"] = qdrant_file_counts[fn]
+
+    # If any file exists in Qdrant but its audit log was removed, include it so the user can see and delete it
+    for fn, count in qdrant_file_counts.items():
+        if fn not in seen:
+            seen.add(fn)
+            docs.append({
+                "filename": fn,
+                "status": "Indexed",
+                "added": "In Vector Store",
+                "size": "—",
+                "chunks": count,
+            })
+
     return docs
+
+
+@app.delete("/knowledge-bases/{kb_id}/documents/{filename:path}", status_code=204, tags=["Knowledge Base"])
+async def delete_kb_document(
+    kb_id: str,
+    filename: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Delete a document and all its chunks from the knowledge base:
+      - Deletes matching vector points from Qdrant
+      - Deletes UPLOAD audit records
+      - Invalidates the semantic cache for this KB
+    """
+    kb = _get_owned_kb_or_404(kb_id, current_user, db)
+
+    # Invalidate semantic cache for this KB
+    invalidate_kb_cache(kb.id)
+
+    # 1. Delete points / chunks from Qdrant collection
+    success = delete_file_chunks(kb.qdrant_col, filename)
+    if not success:
+        logger.error("Failed to delete chunks for '%s' in collection '%s'", filename, kb.qdrant_col)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to delete chunks for '{filename}' from vector store.",
+        )
+
+    # 2. Delete audit log entries for this file
+    crud.delete_file_audit_logs(db, kb.id, filename)
+
+    # 3. Log document deletion audit
+    crud.write_audit(
+        db,
+        "DOCUMENT_DELETE",
+        user_id=current_user.id,
+        kb_id=kb.id,
+        ip_addr=_client_ip(request),
+        extra={"filename": filename},
+    )
 
 
 # ===========================================================================
@@ -853,4 +951,12 @@ if _static_dir.exists():
         wp = _static_dir / "widget.js"
         if not wp.exists():
             raise HTTPException(status_code=404, detail="Widget not found.")
-        return FileResponse(str(wp), media_type="application/javascript")
+        return FileResponse(
+            str(wp),
+            media_type="application/javascript",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )

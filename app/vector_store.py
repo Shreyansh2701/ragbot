@@ -17,6 +17,8 @@ from qdrant_client.models import (
     Filter,
     MatchText,
     MatchValue,
+    PayloadSchemaType,
+    PointIdsList,
     PointStruct,
     TextIndexParams,
     TokenizerType,
@@ -118,6 +120,17 @@ def ensure_collection(collection_name: Optional[str] = None) -> str:
     except Exception:
         # Index already exists or collection is mock in tests
         pass
+
+    # Ensure keyword payload index exists on 'source_file' and 'source' for filtering and deletion
+    for field in ("source_file", "source"):
+        try:
+            client.create_payload_index(
+                collection_name=target,
+                field_name=field,
+                field_schema=PayloadSchemaType.KEYWORD,
+            )
+        except Exception:
+            pass
 
     return target
 
@@ -446,6 +459,28 @@ def list_collections() -> List[Dict[str, Any]]:
         return [{"name": settings.QDRANT_COLLECTION, "points_count": 0, "error": str(e)}]
 
 
+def collection_exists(collection_name: str) -> bool:
+    """
+    Check whether a Qdrant collection exists.
+
+    Args:
+        collection_name: Name of the collection to check.
+
+    Returns:
+        True if the collection exists in Qdrant, False otherwise.
+    """
+    target = sanitize_collection_name(collection_name)
+    client = get_client()
+    try:
+        if hasattr(client, "collection_exists"):
+            return client.collection_exists(target)
+        collections = [c.name for c in client.get_collections().collections]
+        return target in collections
+    except Exception as e:
+        logger.error(f"Error checking if collection '{target}' exists: {e}")
+        return False
+
+
 def delete_collection(collection_name: str) -> bool:
     """
     Delete a collection from Qdrant.
@@ -464,4 +499,87 @@ def delete_collection(collection_name: str) -> bool:
         return True
     except Exception as e:
         logger.error(f"Error deleting collection '{target}': {e}")
+        return False
+
+
+def delete_file_chunks(collection_name: str, filename: str) -> bool:
+    """
+    Delete all chunks/points belonging to a specific file from a Qdrant collection.
+
+    Args:
+        collection_name: Target collection / knowledge base name.
+        filename: Name of the file whose chunks should be deleted.
+
+    Returns:
+        True if the deletion request succeeded, False otherwise.
+    """
+    target = sanitize_collection_name(collection_name)
+    client = get_client()
+    try:
+        if not collection_exists(target):
+            logger.warning(f"Collection '{target}' does not exist, cannot delete chunks for '{filename}'.")
+            return False
+
+        # 1. Ensure keyword payload indexes exist on source_file and source
+        for field in ("source_file", "source"):
+            try:
+                client.create_payload_index(
+                    collection_name=target,
+                    field_name=field,
+                    field_schema=PayloadSchemaType.KEYWORD,
+                    wait=True,
+                )
+            except Exception as idx_err:
+                logger.debug(f"Index creation for '{field}' on '{target}': {idx_err}")
+
+        # 2. Try filter-based deletion first
+        delete_filter = Filter(
+            should=[
+                FieldCondition(key="source_file", match=MatchValue(value=filename)),
+                FieldCondition(key="source", match=MatchValue(value=filename)),
+            ]
+        )
+        try:
+            client.delete(
+                collection_name=target,
+                points_selector=delete_filter,
+                wait=True,
+            )
+            logger.info(f"Deleted chunks for file '{filename}' from collection '{target}' via filter.")
+            return True
+        except Exception as filter_err:
+            logger.warning(f"Filter deletion failed for '{filename}' in '{target}': {filter_err}. Attempting ID-based deletion fallback.")
+
+        # 3. ID-based deletion fallback: scroll points and delete matching IDs directly
+        matching_ids = []
+        offset = None
+        while True:
+            records, next_offset = client.scroll(
+                collection_name=target,
+                limit=100,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for record in records:
+                payload = record.payload or {}
+                if payload.get("source_file") == filename or payload.get("source") == filename:
+                    matching_ids.append(record.id)
+            if next_offset is None or not records:
+                break
+            offset = next_offset
+
+        if matching_ids:
+            client.delete(
+                collection_name=target,
+                points_selector=PointIdsList(points=matching_ids),
+                wait=True,
+            )
+            logger.info(f"Deleted {len(matching_ids)} points by ID for file '{filename}' in '{target}'.")
+        else:
+            logger.info(f"No points found matching file '{filename}' in '{target}'.")
+
+        return True
+    except Exception as e:
+        logger.error(f"Error deleting chunks for '{filename}' in '{target}': {e}")
         return False

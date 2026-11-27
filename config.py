@@ -79,13 +79,6 @@ class Settings:
     RATE_LIMIT_AUTH: str = os.getenv("RATE_LIMIT_AUTH", "10/minute")
     RATE_LIMIT_API: str = os.getenv("RATE_LIMIT_API", "60/minute")
 
-    # --- Logging Configuration ---
-    LOG_DIR: str = os.getenv("LOG_DIR", "logs")
-    ERROR_LOG_FILE: str = os.getenv("ERROR_LOG_FILE", "logs/error.log")
-    APP_LOG_FILE: str = os.getenv("APP_LOG_FILE", "logs/app.log")
-    LOG_MAX_BYTES: int = int(os.getenv("LOG_MAX_BYTES", str(10 * 1024 * 1024)))  # 10 MB
-    LOG_BACKUP_COUNT: int = int(os.getenv("LOG_BACKUP_COUNT", "5"))
-
     # --- Semantic Cache (Redis) ---
     REDIS_URL: str = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
     REDIS_PASSWORD: str = os.getenv("REDIS_PASSWORD", "")

@@ -139,7 +139,9 @@ def create_kb(db: Session, owner_id: str, display_name: str) -> KnowledgeBase:
 
 
 def delete_kb(db: Session, kb: KnowledgeBase) -> None:
-    """Delete the KB ownership row. Qdrant collection deletion is done separately."""
+    """Delete the KB ownership row and associated audit logs. Qdrant collection deletion is done separately."""
+    # Delete audit log entries for this KB (they reference kb_id but have no FK cascade)
+    db.query(AuditLog).filter(AuditLog.kb_id == kb.id).delete(synchronize_session=False)
     db.delete(kb)
     db.commit()
 
@@ -227,4 +229,29 @@ def write_audit(
     except Exception as exc:
         logger.error("Audit log write failed: %s", exc)
         db.rollback()
+
+
+def delete_file_audit_logs(db: Session, kb_id: str, filename: str) -> int:
+    """
+    Delete audit log entries for an uploaded file in a knowledge base.
+    Returns the count of deleted rows.
+    """
+    logs = (
+        db.query(AuditLog)
+        .filter(AuditLog.kb_id == kb_id, AuditLog.action == "UPLOAD")
+        .all()
+    )
+    deleted_count = 0
+    for log in logs:
+        if log.extra:
+            try:
+                data = json.loads(log.extra)
+                if data.get("filename") == filename:
+                    db.delete(log)
+                    deleted_count += 1
+            except Exception:
+                pass
+    if deleted_count > 0:
+        db.commit()
+    return deleted_count
 

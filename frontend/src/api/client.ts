@@ -8,18 +8,51 @@ import {
   DocItem,
 } from '../types';
 
-let accessToken: string | null = localStorage.getItem('gcb_access_token');
+const LEGACY_TOKEN_STORAGE_KEY = 'gcb_access_token';
+const AUTH_CHANNEL_NAME = 'gcb_auth_channel';
 
-export const setAccessToken = (token: string | null) => {
+// Clean up any legacy access token previously persisted in localStorage
+try {
+  localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
+} catch {
+  // Ignore if storage is unavailable
+}
+
+// Keep access token in JS memory only; persistence across reloads relies on the HttpOnly gcb_refresh cookie
+let accessToken: string | null = null;
+
+const authChannel =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(AUTH_CHANNEL_NAME) : null;
+
+export const setAccessToken = (
+  token: string | null,
+  options: { broadcast?: boolean } = { broadcast: true }
+) => {
   accessToken = token;
-  if (token) {
-    localStorage.setItem('gcb_access_token', token);
-  } else {
-    localStorage.removeItem('gcb_access_token');
+  if (options.broadcast) {
+    try {
+      authChannel?.postMessage(token ? { type: 'token', token } : { type: 'logout' });
+    } catch {
+      // Ignore closed or unsupported channel errors
+    }
   }
 };
 
 export const getAccessToken = () => accessToken;
+
+if (authChannel) {
+  authChannel.onmessage = (event: MessageEvent<{ type?: string; token?: string }>) => {
+    const data = event.data;
+    if (!data?.type) return;
+    if (data.type === 'token' && data.token) {
+      setAccessToken(data.token, { broadcast: false });
+      window.dispatchEvent(new CustomEvent('gcb_auth_synced', { detail: data.token }));
+    } else if (data.type === 'logout') {
+      setAccessToken(null, { broadcast: false });
+      window.dispatchEvent(new Event('gcb_auth_expired'));
+    }
+  };
+}
 
 export const api = axios.create({
   baseURL: '',
@@ -34,22 +67,27 @@ api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   return config;
 });
 
-// Response interceptor: refresh token on 401
-let isRefreshing = false;
-let failedQueue: Array<{
-  resolve: (value?: unknown) => void;
-  reject: (reason?: unknown) => void;
-}> = [];
+// Single-flight refresh lock shared by startup hydration and 401 retries
+let refreshPromise: Promise<string> | null = null;
 
-const processQueue = (error: unknown, token: string | null = null) => {
-  failedQueue.forEach((prom) => {
-    if (error) {
-      prom.reject(error);
-    } else {
-      prom.resolve(token);
-    }
-  });
-  failedQueue = [];
+export const refreshAccessToken = async (): Promise<string> => {
+  if (!refreshPromise) {
+    refreshPromise = axios
+      .post<{ access_token: string }>(
+        '/auth/refresh',
+        {},
+        { withCredentials: true }
+      )
+      .then((res) => {
+        const newToken = res.data.access_token;
+        setAccessToken(newToken);
+        return newToken;
+      })
+      .finally(() => {
+        refreshPromise = null;
+      });
+  }
+  return refreshPromise;
 };
 
 api.interceptors.response.use(
@@ -67,42 +105,18 @@ api.interceptors.response.use(
       !originalRequest.url?.includes('/auth/register') &&
       !originalRequest.url?.includes('/auth/refresh')
     ) {
-      if (isRefreshing) {
-        return new Promise((resolve, reject) => {
-          failedQueue.push({ resolve, reject });
-        })
-          .then((token) => {
-            if (originalRequest.headers) {
-              originalRequest.headers.Authorization = `Bearer ${token}`;
-            }
-            return api(originalRequest);
-          })
-          .catch((err) => Promise.reject(err));
-      }
-
       originalRequest._retry = true;
-      isRefreshing = true;
 
       try {
-        const res = await axios.post<{ access_token: string }>(
-          '/auth/refresh',
-          {},
-          { withCredentials: true }
-        );
-        const newToken = res.data.access_token;
-        setAccessToken(newToken);
-        processQueue(null, newToken);
+        const newToken = await refreshAccessToken();
         if (originalRequest.headers) {
           originalRequest.headers.Authorization = `Bearer ${newToken}`;
         }
         return api(originalRequest);
       } catch (refreshErr) {
-        processQueue(refreshErr, null);
         setAccessToken(null);
         window.dispatchEvent(new Event('gcb_auth_expired'));
         return Promise.reject(refreshErr);
-      } finally {
-        isRefreshing = false;
       }
     }
 

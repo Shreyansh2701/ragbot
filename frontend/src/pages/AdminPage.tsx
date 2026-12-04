@@ -4,7 +4,9 @@ import { useAuth } from '../context/AuthContext';
 import { KnowledgeBase, WidgetKey, WidgetKeyCreated, DocItem, ChatMessage } from '../types';
 import { copyToClipboard } from '../utils/clipboard';
 import { ThemeToggle } from '../components/ThemeToggle';
-// import { BrandMark } from '../components/BrandMark';
+import { BrandMark } from '../components/BrandMark';
+import { useTheme } from '../context/ThemeContext';
+
 import {
   Home,
   Plus,
@@ -75,7 +77,7 @@ export const AdminPage: React.FC = () => {
   const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'home' | 'team'>('home');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
-
+  const { theme } = useTheme();
   // Fetch Knowledge Bases
   const fetchKbs = async () => {
     try {
@@ -450,7 +452,7 @@ console.log(data.answer);`;
           {/* Brand Header */}
           <div className="flex items-center justify-between px-4 py-4 border-b border-[#d9d9dd] dark:border-[#2c2c35]">
             <div className="flex items-center gap-2.5 min-w-0">
-              {/* <BrandMark className="w-6 h-6 flex-shrink-0" /> */}
+              <BrandMark className="w-6 h-6 flex-shrink-0" inverted={theme === 'dark'} />
               <span className="font-display text-base font-normal tracking-[-0.02em] text-[#17171c] dark:text-white truncate">
                 GlobalChatbot
               </span>
@@ -632,7 +634,7 @@ console.log(data.answer);`;
               <Menu className="w-4 h-4" />
             </button>
             <div className="flex items-center gap-2 min-w-0">
-              {/* <BrandMark className="w-5 h-5 flex-shrink-0" /> */}
+              <BrandMark className="w-5 h-5 flex-shrink-0" inverted={theme === 'dark'} />
               <span className="text-sm font-medium text-[#17171c] dark:text-white truncate max-w-[140px] sm:max-w-[220px]">
                 {selectedKb?.display_name || 'Knowledge Base'}
               </span>

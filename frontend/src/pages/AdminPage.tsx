@@ -3,6 +3,10 @@ import { kbApi, uploadApi, widgetKeyApi, chatApi } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { KnowledgeBase, WidgetKey, WidgetKeyCreated, DocItem, ChatMessage } from '../types';
 import { copyToClipboard } from '../utils/clipboard';
+import { ThemeToggle } from '../components/ThemeToggle';
+import { BrandMark } from '../components/BrandMark';
+import { useTheme } from '../context/ThemeContext';
+
 import {
   Home,
   Plus,
@@ -73,7 +77,7 @@ export const AdminPage: React.FC = () => {
   const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'home' | 'team'>('home');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
-
+  const { theme } = useTheme();
   // Fetch Knowledge Bases
   const fetchKbs = async () => {
     try {
@@ -119,10 +123,10 @@ export const AdminPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    setCreatedRawKey(null);
     if (selectedKb) {
       fetchDocuments(selectedKb.id);
       fetchWidgetKeys(selectedKb.id);
-      // Initialize chat message for selected KB
       setChatMessages([
         {
           id: 'welcome',
@@ -204,7 +208,6 @@ export const AdminPage: React.FC = () => {
 
     const file = files[0];
 
-    // Client-side size guard (100 MB)
     const MAX_MB = 100;
     if (file.size > MAX_MB * 1024 * 1024) {
       setError(`File is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Maximum allowed size is ${MAX_MB} MB.`);
@@ -231,13 +234,12 @@ export const AdminPage: React.FC = () => {
         )
       );
 
-      // Add announcement to chat
       setChatMessages((prev) => [
         ...prev,
         {
           id: String(Date.now()),
           role: 'bot',
-          content: `I have successfully indexed **${res.data.file}** (${res.data.chunks} chunks). You can now ask questions about it!`,
+          content: `Indexed ${res.data.file} (${res.data.chunks} chunks). You can now ask questions grounded in this document.`,
           timestamp: 'Just now',
         },
       ]);
@@ -370,7 +372,7 @@ export const AdminPage: React.FC = () => {
   data-kb-id="${selectedKb?.id || 'YOUR_KB_ID'}"
   data-api-url="${window.location.origin}"
   data-title="${selectedKb?.display_name || 'AI Assistant'}"
-  data-theme-color="#FF6A00"
+  data-theme-color="#17171c"
   data-position="bottom-right"
 ></script>`;
 
@@ -421,54 +423,63 @@ console.log(data.answer);`;
 
   const getFileIcon = (filename: string) => {
     const ext = filename.split('.').pop()?.toLowerCase();
-    if (ext === 'pdf') return <FileText className="w-4 h-4 text-rose-400" />;
-    if (ext === 'csv') return <FileSpreadsheet className="w-4 h-4 text-emerald-400" />;
-    if (ext === 'json') return <FileCode className="w-4 h-4 text-yellow-400" />;
-    if (ext === 'md' || ext === 'txt') return <FileCode className="w-4 h-4 text-orange-400" />;
-    return <FileText className="w-4 h-4 text-sky-400" />;
+    if (ext === 'pdf') return <FileText className="w-4 h-4 text-[#b30000] dark:text-[#ffad9b]" />;
+    if (ext === 'csv') return <FileSpreadsheet className="w-4 h-4 text-[#003c33] dark:text-[#edfce9]" />;
+    if (ext === 'json') return <FileCode className="w-4 h-4 text-[#1863dc] dark:text-[#9dc0f6]" />;
+    if (ext === 'md' || ext === 'txt') return <FileCode className="w-4 h-4 text-[#17171c] dark:text-white" />;
+    return <FileText className="w-4 h-4 text-[#616161] dark:text-[#93939f]" />;
   };
 
   return (
-    <div className="flex flex-col lg:flex-row h-screen h-[100dvh] w-full overflow-hidden bg-[#0A0A0C] text-neutral-100 font-sans selection:bg-orange-500/30 selection:text-orange-200 relative">
+    <div className="flex flex-col lg:flex-row h-screen h-[100dvh] w-full overflow-hidden bg-white dark:bg-[#17171c] text-[#212121] dark:text-[#f2f2f2] font-sans relative transition-colors">
       {/* Mobile Sidebar Overlay Backdrop */}
       {mobileSidebarOpen && (
         <div
-          className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm lg:hidden"
+          className="fixed inset-0 z-40 bg-black/40 dark:bg-black/65 backdrop-blur-[1px] lg:hidden"
           onClick={() => setMobileSidebarOpen(false)}
         />
       )}
 
       {/* ================================================================= */}
-      {/* 1. LEFT SIDEBAR                                                   */}
+      {/* 1. LEFT SIDEBAR (Soft Stone / Dark Near-Black Rail)               */}
       {/* ================================================================= */}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 w-72 lg:w-64 flex-shrink-0 bg-[#0E0F12] border-r border-neutral-800/70 flex flex-col justify-between transition-transform duration-300 ease-in-out lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-50 w-72 lg:w-64 flex-shrink-0 bg-[#eeece7] dark:bg-[#111115] border-r border-[#d9d9dd] dark:border-[#2c2c35] flex flex-col justify-between transition-transform duration-300 ease-in-out lg:static lg:translate-x-0 ${
           mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div className="flex flex-col min-h-0">
-          {/* Mobile Drawer Header with Close Button */}
-          <div className="flex items-center justify-between px-4 pt-3 pb-1 lg:hidden">
-            <span className="text-xs font-bold text-white">Menu & Projects</span>
-            <button
-              onClick={() => setMobileSidebarOpen(false)}
-              className="p-1 rounded-lg text-neutral-400 hover:text-white hover:bg-neutral-800 transition-colors"
-            >
-              <X className="w-4 h-4" />
-            </button>
+        <div className="flex flex-col min-h-0 flex-1">
+          {/* Brand Header */}
+          <div className="flex items-center justify-between px-4 py-4 border-b border-[#d9d9dd] dark:border-[#2c2c35]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <BrandMark className="w-6 h-6 flex-shrink-0" inverted={theme === 'dark'} />
+              <span className="font-display text-base font-normal tracking-[-0.02em] text-[#17171c] dark:text-white truncate">
+                GlobalChatbot
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <ThemeToggle compact />
+              <button
+                onClick={() => setMobileSidebarOpen(false)}
+                className="p-1 rounded-[4px] text-[#616161] dark:text-[#93939f] hover:text-[#17171c] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors lg:hidden"
+                aria-label="Close navigation"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
-          {/* User Profile Card */}
-          <div className="px-4 py-3 mx-3 my-2 rounded-xl bg-neutral-900/80 border border-neutral-800/80 flex items-center justify-between">
+          {/* Operator Profile Card */}
+          <div className="px-3 py-2.5 mx-3 mt-3 rounded-[8px] bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] flex items-center justify-between">
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-orange-500 to-amber-500 flex items-center justify-center font-bold text-white text-xs shadow-md shadow-orange-500/20 flex-shrink-0">
+              <div className="w-7 h-7 rounded-full bg-[#003c33] flex items-center justify-center font-medium text-white text-xs flex-shrink-0">
                 {user?.email ? user.email.charAt(0).toUpperCase() : 'U'}
               </div>
               <div className="min-w-0">
-                <p className="text-xs font-semibold text-white truncate">
-                  {user?.email ? user.email.split('@')[0] : 'User'}
+                <p className="text-xs font-medium text-[#17171c] dark:text-white truncate">
+                  {user?.email ? user.email.split('@')[0] : 'Operator'}
                 </p>
-                <p className="text-[10px] text-neutral-400 truncate">
+                <p className="text-[11px] text-[#616161] dark:text-[#93939f] truncate">
                   {user?.email || 'admin@example.com'}
                 </p>
               </div>
@@ -476,39 +487,32 @@ console.log(data.answer);`;
           </div>
 
           {/* WORKSPACE SECTION */}
-          <div className="px-3 mt-3">
-            <p className="text-[10px] font-semibold tracking-wider text-neutral-400 uppercase px-3 mb-2">
-              WORKSPACE
+          <div className="px-3 mt-5">
+            <p className="font-mono text-[11px] uppercase tracking-[0.04em] text-[#616161] dark:text-[#93939f] px-2.5 mb-2">
+              Workspace
             </p>
             <button
               onClick={() => setActiveWorkspaceTab('home')}
-              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium transition-all ${
+              className={`w-full flex items-center gap-2.5 px-3.5 py-2 rounded-[32px] text-xs font-medium transition-colors ${
                 activeWorkspaceTab === 'home'
-                  ? 'bg-orange-500 text-white shadow-lg shadow-orange-500/25'
-                  : 'text-neutral-400 hover:text-white hover:bg-neutral-800/50'
+                  ? 'bg-[#17171c] text-white dark:bg-white dark:text-[#17171c]'
+                  : 'text-[#212121] dark:text-[#d9d9dd] hover:bg-black/5 dark:hover:bg-white/10'
               }`}
             >
-              <Home className="w-4 h-4" />
-              <span>Home</span>
-            </button>
-            <button
-              onClick={() => setShowKeysModal(true)}
-              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-800/50 transition-all mt-1"
-            >
-              <Key className="w-4 h-4 text-orange-400" />
-              <span>Widget Keys</span>
+              <Home className="w-3.5 h-3.5" />
+              <span>Knowledge Bases</span>
             </button>
           </div>
 
-          {/* KNOWLEDGE BASES SECTION (PROJECTS TREE) */}
-          <div className="px-3 mt-6 flex-1 min-h-0 overflow-y-auto">
-            <div className="flex items-center justify-between px-3 mb-2">
-              <span className="text-[10px] font-semibold tracking-wider text-neutral-400 uppercase">
-                PROJECTS
+          {/* KNOWLEDGE BASES SECTION */}
+          <div className="px-3 mt-6 flex-1 min-h-0 overflow-y-auto pb-4">
+            <div className="flex items-center justify-between px-2.5 mb-2">
+              <span className="font-mono text-[11px] uppercase tracking-[0.04em] text-[#616161] dark:text-[#93939f]">
+                Projects
               </span>
               <button
                 onClick={() => setShowNewKbModal(true)}
-                className="text-neutral-400 hover:text-orange-400 p-0.5 rounded transition-colors"
+                className="flex items-center justify-center w-6 h-6 rounded-[30px] border border-[#d9d9dd] dark:border-[#2c2c35] bg-white dark:bg-[#1b1b22] text-[#17171c] dark:text-white hover:border-[#17171c] dark:hover:border-white/50 transition-colors"
                 title="Create Knowledge Base"
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -516,13 +520,13 @@ console.log(data.answer);`;
             </div>
 
             {loadingKbs ? (
-              <div className="px-3 py-2 text-xs text-neutral-400">Loading...</div>
+              <div className="px-2.5 py-2 text-xs text-[#616161] dark:text-[#93939f]">Loading...</div>
             ) : kbs.length === 0 ? (
-              <div className="px-3 py-3 text-xs text-neutral-400">
+              <div className="px-2.5 py-3 text-xs text-[#616161] dark:text-[#93939f]">
                 No KBs created yet. Click + to add one.
               </div>
             ) : (
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 {kbs.map((kb) => {
                   const isSelected = selectedKb?.id === kb.id;
                   return (
@@ -532,27 +536,36 @@ console.log(data.answer);`;
                           setSelectedKb(kb);
                           setMobileSidebarOpen(false);
                         }}
-                        className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition-all ${
+                        className={`w-full flex items-center justify-between px-3 py-2 rounded-[8px] text-xs font-medium transition-colors ${
                           isSelected
-                            ? 'bg-neutral-800/90 text-orange-400 border border-orange-500/30'
-                            : 'text-neutral-400 hover:text-white hover:bg-neutral-800/40'
+                            ? 'bg-white dark:bg-[#1e1e26] text-[#17171c] dark:text-white border border-[#17171c] dark:border-white/40'
+                            : 'text-[#212121] dark:text-[#d9d9dd] border border-transparent hover:bg-white/60 dark:hover:bg-white/5'
                         }`}
                       >
                         <div className="flex items-center gap-2 min-w-0">
-                          <FolderOpen
-                            className={`w-3.5 h-3.5 flex-shrink-0 ${
-                              isSelected ? 'text-orange-400' : 'text-neutral-400'
+                          <span
+                            className={`w-2 h-2 rounded-full flex-shrink-0 ${
+                              isSelected ? 'bg-[#ff7759]' : 'bg-[#93939f]'
                             }`}
                           />
+                          <FolderOpen className="w-3.5 h-3.5 flex-shrink-0 text-[#003c33] dark:text-[#edfce9]" />
                           <span className="truncate">{kb.display_name}</span>
                         </div>
-                        <div className="flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                           <span
+                            role="button"
+                            tabIndex={0}
                             onClick={(e) => {
                               e.stopPropagation();
                               handleDeleteKb(kb.id, kb.display_name);
                             }}
-                            className="p-1 text-neutral-400 hover:text-rose-400 transition-colors"
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.stopPropagation();
+                                handleDeleteKb(kb.id, kb.display_name);
+                              }
+                            }}
+                            className="p-1 text-[#616161] dark:text-[#93939f] hover:text-[#b30000] dark:hover:text-[#ffad9b] transition-colors"
                             title="Delete"
                           >
                             <Trash2 className="w-3 h-3" />
@@ -560,15 +573,30 @@ console.log(data.answer);`;
                         </div>
                       </button>
 
-                      {/* Tree branch items for active KB */}
                       {isSelected && (
-                        <div className="pl-6 pr-2 py-1 space-y-0.5 border-l border-neutral-800 ml-4 mt-0.5 text-[11px] text-neutral-400">
-                          <div className="py-0.5 hover:text-neutral-300 flex items-center justify-between">
-                            <span>Documentation</span>
-                            <span className="text-[10px] text-neutral-400">
+                        <div className="pl-3 pr-1 py-1.5 ml-3 border-l border-[#d9d9dd] dark:border-[#2c2c35] mt-1 space-y-1 text-[11px] text-[#616161] dark:text-[#93939f]">
+                          <div className="flex items-center justify-between px-2 py-0.5">
+                            <span>Indexed vectors</span>
+                            <span className="font-mono text-[11px] tabular-nums text-[#17171c] dark:text-white">
                               {kb.vectors_count} chunks
                             </span>
                           </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowKeysModal(true);
+                              setMobileSidebarOpen(false);
+                            }}
+                            className="w-full flex items-center justify-between px-2 py-1.5 rounded-[6px] text-[#17171c] dark:text-[#f2f2f2] hover:bg-white dark:hover:bg-white/10 transition-colors"
+                          >
+                            <span className="flex items-center gap-1.5 font-medium">
+                              <Key className="w-3 h-3 text-[#003c33] dark:text-[#edfce9]" />
+                              <span>Widget Keys</span>
+                            </span>
+                            <span className="font-mono text-[10px] tabular-nums px-1.5 py-0.5 rounded-[30px] bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] text-[#616161] dark:text-[#d9d9dd]">
+                              {widgetKeys.filter((k) => !k.revoked_at).length}
+                            </span>
+                          </button>
                         </div>
                       )}
                     </div>
@@ -580,12 +608,12 @@ console.log(data.answer);`;
         </div>
 
         {/* Sidebar Footer */}
-        <div className="p-3 border-t border-neutral-800/80 space-y-1">
+        <div className="p-3 border-t border-[#d9d9dd] dark:border-[#2c2c35]">
           <button
             onClick={logout}
-            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-neutral-400 hover:text-rose-400 hover:bg-rose-500/10 transition-all"
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 rounded-[32px] text-xs font-medium text-[#616161] dark:text-[#93939f] hover:text-[#b30000] dark:hover:text-[#ffad9b] hover:bg-[#fff5f5] dark:hover:bg-[#b30000]/15 transition-colors"
           >
-            <LogOut className="w-4 h-4" />
+            <LogOut className="w-3.5 h-3.5" />
             <span>Log out</span>
           </button>
         </div>
@@ -594,41 +622,42 @@ console.log(data.answer);`;
       {/* ================================================================= */}
       {/* 2. MIDDLE PANEL: UPLOAD & KNOWLEDGE BASE                          */}
       {/* ================================================================= */}
-      <section className="flex-1 flex flex-col min-w-0 bg-[#0B0C0E] border-r border-neutral-800/70 p-4 sm:p-6 overflow-y-auto">
+      <section className="flex-1 flex flex-col min-w-0 bg-white dark:bg-[#17171c] border-r border-[#d9d9dd] dark:border-[#2c2c35] p-5 sm:p-8 overflow-y-auto transition-colors">
         {/* Mobile Top Navigation Bar */}
-        <div className="lg:hidden flex items-center justify-between pb-4 mb-4 border-b border-neutral-800/80 -mx-4 px-4 sm:-mx-6 sm:px-6">
+        <div className="lg:hidden flex items-center justify-between pb-4 mb-5 border-b border-[#d9d9dd] dark:border-[#2c2c35] -mx-5 px-5 sm:-mx-8 sm:px-8">
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               onClick={() => setMobileSidebarOpen(true)}
-              className="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-neutral-800 transition-colors flex-shrink-0"
+              className="p-1.5 rounded-[4px] border border-[#d9d9dd] dark:border-[#2c2c35] text-[#17171c] dark:text-white hover:bg-[#eeece7] dark:hover:bg-white/10 transition-colors flex-shrink-0"
               title="Open Navigation"
             >
-              <Menu className="w-5 h-5" />
+              <Menu className="w-4 h-4" />
             </button>
             <div className="flex items-center gap-2 min-w-0">
-              <div className="w-6 h-6 rounded-md bg-gradient-to-tr from-orange-500 to-amber-500 flex items-center justify-center font-bold text-white text-[10px] flex-shrink-0 shadow-sm shadow-orange-500/20">
-                GC
-              </div>
-              <span className="text-xs font-semibold text-white truncate max-w-[140px] sm:max-w-[220px]">
+              <BrandMark className="w-5 h-5 flex-shrink-0" inverted={theme === 'dark'} />
+              <span className="text-sm font-medium text-[#17171c] dark:text-white truncate max-w-[140px] sm:max-w-[220px]">
                 {selectedKb?.display_name || 'Knowledge Base'}
               </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 flex-shrink-0">
-            <button
-              onClick={() => setShowKeysModal(true)}
-              className="p-1.5 rounded-lg text-neutral-400 hover:text-orange-400 hover:bg-neutral-800 transition-colors"
-              title="Widget Keys"
-            >
-              <Key className="w-4 h-4 text-orange-400" />
-            </button>
+          <div className="flex items-center gap-2 flex-shrink-0">
+            <ThemeToggle compact />
+            {selectedKb && (
+              <button
+                onClick={() => setShowKeysModal(true)}
+                className="p-2 rounded-[30px] border border-[#d9d9dd] dark:border-[#2c2c35] text-[#17171c] dark:text-white hover:border-[#17171c] dark:hover:border-white/50 transition-colors"
+                title={`Widget Keys for ${selectedKb.display_name}`}
+              >
+                <Key className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               onClick={() => setMobileChatOpen(true)}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-orange-500/15 border border-orange-500/30 text-orange-400 hover:bg-orange-500/25 text-xs font-medium transition-colors"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-[32px] bg-[#17171c] dark:bg-white text-white dark:text-[#17171c] text-xs font-medium hover:bg-[#003c33] dark:hover:bg-[#edfce9] transition-colors"
               title="Open AI Chat"
             >
-              <Bot className="w-4 h-4" />
+              <Bot className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">AI Chat</span>
             </button>
           </div>
@@ -636,20 +665,59 @@ console.log(data.answer);`;
 
         {/* Error banner */}
         {error && (
-          <div className="mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center justify-between">
+          <div
+            role="alert"
+            className="mb-5 p-3.5 rounded-[8px] bg-[#fff5f5] dark:bg-[#b30000]/15 border border-[#b30000] dark:border-[#ff7759]/50 text-[#b30000] dark:text-[#ffad9b] text-xs flex items-center justify-between"
+          >
             <div className="flex items-center gap-2">
               <AlertCircle className="w-4 h-4 flex-shrink-0" />
               <span>{error}</span>
             </div>
-            <button onClick={() => setError(null)} className="text-rose-400 hover:text-rose-200">
+            <button
+              onClick={() => setError(null)}
+              className="text-[#b30000] dark:text-[#ffad9b] hover:text-[#17171c] dark:hover:text-white transition-colors"
+              aria-label="Dismiss error"
+            >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
         )}
 
-        {/* Header */}
-        <div className="mb-4">
-          <h1 className="text-xl font-bold text-white tracking-tight">Upload Knowledge </h1>
+        {/* Breadcrumbs & Tablet/Mobile Console Toggle */}
+        <div className="flex items-center justify-between gap-3 mb-3">
+          <div className="flex items-center gap-2 font-mono text-[12px] text-[#616161] dark:text-[#93939f] min-w-0 truncate">
+            <span>Home</span>
+            <span aria-hidden="true">/</span>
+            <span className="text-[#212121] dark:text-[#d9d9dd] truncate">Knowledge Base</span>
+            {selectedKb && (
+              <>
+                <span aria-hidden="true">/</span>
+                <span className="text-[#1863dc] dark:text-[#edfce9] truncate">{selectedKb.display_name}</span>
+              </>
+            )}
+          </div>
+
+          <button
+            onClick={() => setMobileChatOpen(true)}
+            className="xl:hidden flex items-center gap-1.5 px-3.5 py-1.5 rounded-[32px] bg-[#17171c] dark:bg-white text-white dark:text-[#17171c] hover:bg-[#003c33] dark:hover:bg-[#edfce9] text-xs font-medium transition-colors flex-shrink-0"
+            title="Open AI Chat"
+          >
+            <Bot className="w-3.5 h-3.5" />
+            <span>AI Chat</span>
+          </button>
+        </div>
+
+        {/* Page Heading */}
+        <div className="flex flex-wrap items-baseline justify-between gap-3 mb-6">
+          <h1 className="font-display text-[32px] font-normal text-[#17171c] dark:text-white leading-[1.15] tracking-[-0.02em]">
+            Upload Knowledge
+          </h1>
+          {selectedKb && (
+            <span className="inline-flex items-center gap-2 rounded-[30px] border border-[#003c33]/20 dark:border-white/15 bg-[#edfce9] dark:bg-[#003c33] px-3 py-1 font-mono text-[11px] tabular-nums text-[#003c33] dark:text-[#edfce9]">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#003c33] dark:bg-[#edfce9]" />
+              <span>{selectedKb.vectors_count} vectors indexed</span>
+            </span>
+          )}
         </div>
 
         {/* Drag and drop upload zone */}
@@ -665,10 +733,18 @@ console.log(data.answer);`;
             handleFileUpload(e.dataTransfer.files);
           }}
           onClick={() => fileInputRef.current?.click()}
-          className={`relative border-2 border-dashed rounded-2xl p-8 text-center cursor-pointer transition-all duration-200 mb-6 ${
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              fileInputRef.current?.click();
+            }
+          }}
+          className={`relative border border-dashed rounded-[16px] p-8 text-center cursor-pointer transition-colors duration-200 mb-8 ${
             isDragging
-              ? 'border-orange-500 bg-orange-500/10 scale-[1.01]'
-              : 'border-neutral-800 hover:border-orange-500/60 bg-neutral-900/40 hover:bg-neutral-900/80'
+              ? 'border-[#003c33] dark:border-[#edfce9] bg-[#edfce9] dark:bg-[#003c33]/40'
+              : 'border-[#75758a] dark:border-[#3e3e4a] bg-[#eeece7]/45 dark:bg-[#1e1e26]/60 hover:bg-[#eeece7]/80 dark:hover:bg-[#1e1e26] hover:border-[#17171c] dark:hover:border-white/40'
           }`}
         >
           <input
@@ -679,86 +755,63 @@ console.log(data.answer);`;
             onChange={(e) => handleFileUpload(e.target.files)}
           />
 
-          <div className="w-12 h-12 rounded-full bg-neutral-800/90 flex items-center justify-center mx-auto mb-3 text-neutral-400 group-hover:text-orange-400 transition-colors">
-            <Upload className="w-5 h-5" />
+          <div className="w-11 h-11 rounded-full bg-white dark:bg-[#111115] border border-[#d9d9dd] dark:border-[#2c2c35] flex items-center justify-center mx-auto mb-3 text-[#17171c] dark:text-white">
+            <Upload className="w-4 h-4" />
           </div>
 
-          <p className="text-sm font-semibold text-neutral-200 mb-1">
+          <p className="text-sm font-medium text-[#17171c] dark:text-white mb-1">
             {uploading ? 'Uploading and indexing document...' : 'Click to upload or drag and drop'}
           </p>
-          <p className="text-xs text-neutral-400">PDF, TXT, MD, DOCX, CSV or JSON (max. 100MB)</p>
+          <p className="text-xs text-[#616161] dark:text-[#93939f]">
+            PDF, TXT, MD, DOCX, CSV or JSON (max. 100 MB)
+          </p>
 
           {uploading && (
-            <div className="w-48 h-1 bg-neutral-800 rounded-full mx-auto mt-4 overflow-hidden">
-              <div className="w-full h-full bg-orange-500 animate-pulse" />
+            <div className="w-48 h-1 bg-[#d9d9dd] dark:bg-[#2c2c35] rounded-full mx-auto mt-4 overflow-hidden">
+              <div className="w-full h-full bg-[#003c33] dark:bg-[#edfce9] animate-pulse" />
             </div>
           )}
         </div>
 
-        {/* Sub-header / Breadcrumbs & Mobile Chat Button */}
-        <div className="flex items-center justify-between gap-3 mb-4">
-          <div className="flex items-center gap-2 text-xs text-neutral-400 font-medium min-w-0 truncate">
-            <span>Home</span>
-            <span>&gt;</span>
-            <span className="text-neutral-200 font-semibold truncate">Knowledge Base</span>
-            {selectedKb && (
-              <>
-                <span>&gt;</span>
-                <span className="text-orange-400 truncate">{selectedKb.display_name}</span>
-              </>
-            )}
-          </div>
-
-          <button
-            onClick={() => setMobileChatOpen(true)}
-            className="xl:hidden flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-500/15 border border-orange-500/30 text-orange-400 hover:bg-orange-500/25 text-xs font-medium transition-colors flex-shrink-0"
-            title="Open AI Chat"
-          >
-            <Bot className="w-4 h-4" />
-            <span>AI Chat</span>
-          </button>
-        </div>
-
-        {/* Documents Table */}
-        <div className="rounded-2xl border border-neutral-800/80 bg-neutral-900/40 flex flex-col">
+        <div className="rounded-[8px] border border-[#d9d9dd] dark:border-[#2c2c35] bg-white dark:bg-[#1b1b22] flex flex-col">
           <div className="overflow-x-auto">
-            <div className="min-w-[500px]">
-              <div className="grid grid-cols-12 px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-neutral-400 border-b border-neutral-800/60 bg-neutral-900/90 sticky top-0 z-10 backdrop-blur-sm">
-                <div className="col-span-5 flex items-center gap-1.5">
-                  <span>FILE NAME</span>
+            <div className="min-w-[520px]">
+              <div className="grid grid-cols-12 px-4 py-3 font-mono text-[11px] uppercase tracking-[0.03em] text-[#616161] dark:text-[#93939f] border-b border-[#d9d9dd] dark:border-[#2c2c35] bg-[#eeece7]/50 dark:bg-[#222229] sticky top-0 z-10">
+                <div className="col-span-5 flex items-center gap-2">
+                  <span>File Name</span>
                   {documents.length > 0 && (
-                    <span className="px-1.5 py-0.2 bg-neutral-800 text-neutral-300 rounded text-[10px] font-mono">
+                    <span className="px-2 py-0.5 bg-white dark:bg-[#111115] border border-[#d9d9dd] dark:border-[#2c2c35] text-[#17171c] dark:text-white rounded-[30px] text-[10px] tabular-nums">
                       {documents.length}
                     </span>
                   )}
                 </div>
-                <div className="col-span-2 text-center">STATUS</div>
-                <div className="col-span-2 text-center">ADDED</div>
-                <div className="col-span-2 text-right">SIZE</div>
-                <div className="col-span-1 text-center">ACTION</div>
+                <div className="col-span-2 text-center">Status</div>
+                <div className="col-span-2 text-center">Added</div>
+                <div className="col-span-2 text-right">Size</div>
+                <div className="col-span-1 text-center">Action</div>
               </div>
 
-              <div className="divide-y divide-neutral-800/40 max-h-64 sm:max-h-72 overflow-y-auto">
+              <div className="divide-y divide-[#e5e7eb] dark:divide-[#2c2c35] max-h-64 sm:max-h-72 overflow-y-auto">
                 {documents.length === 0 ? (
-                  <div className="p-8 text-center text-xs text-neutral-400">
-                    No documents uploaded yet. Drag & drop a document above to get started.
+                  <div className="p-8 text-center text-sm text-[#616161] dark:text-[#93939f]">
+                    No documents uploaded yet. Drag and drop a file above to index chunks into this knowledge base.
                   </div>
                 ) : (
                   documents.map((doc, idx) => (
                     <div
                       key={`${doc.filename}-${idx}`}
-                      className="grid grid-cols-12 px-4 py-3 items-center hover:bg-neutral-800/30 transition-colors text-xs"
+                      className="grid grid-cols-12 px-4 py-3.5 items-center hover:bg-[#eeece7]/35 dark:hover:bg-white/5 transition-colors text-xs"
                     >
                       <div className="col-span-5 flex items-center gap-3 min-w-0">
-                        <div className="p-2 rounded-lg bg-neutral-800/80 flex-shrink-0">
+                        <div className="p-2 rounded-[4px] bg-[#eeece7] dark:bg-[#111115] border border-[#e5e7eb] dark:border-[#2c2c35] flex-shrink-0">
                           {getFileIcon(doc.filename)}
                         </div>
                         <div className="flex flex-col min-w-0">
-                          <span className="font-medium text-neutral-200 truncate" title={doc.filename}>
+                          <span className="font-medium text-[#17171c] dark:text-white truncate" title={doc.filename}>
                             {doc.filename}
                           </span>
                           {doc.chunks !== undefined && (
-                            <span className="text-[10px] text-neutral-400">
+                            <span className="text-[11px] text-[#616161] dark:text-[#93939f] tabular-nums">
                               {doc.chunks} {doc.chunks === 1 ? 'chunk' : 'chunks'} indexed
                             </span>
                           )}
@@ -766,28 +819,28 @@ console.log(data.answer);`;
                       </div>
                       <div className="col-span-2 text-center">
                         <span
-                          className={`inline-block px-2.5 py-0.5 rounded-full text-[11px] font-medium ${
+                          className={`inline-block px-2.5 py-0.5 rounded-[30px] text-[11px] font-medium ${
                             doc.status === 'Indexed'
-                              ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                              : 'bg-orange-500/10 text-orange-400 border border-orange-500/20'
+                              ? 'bg-[#edfce9] dark:bg-[#003c33] text-[#003c33] dark:text-[#edfce9] border border-[#003c33]/20 dark:border-white/15'
+                              : 'bg-[#ffad9b]/30 dark:bg-[#ff7759]/20 text-[#17171c] dark:text-[#ffad9b] border border-[#ff7759]'
                           }`}
                         >
                           {doc.status}
                         </span>
                       </div>
-                      <div className="col-span-2 text-center text-neutral-400">{doc.added}</div>
-                      <div className="col-span-2 text-right text-neutral-400 font-mono text-[11px]">
+                      <div className="col-span-2 text-center text-[#616161] dark:text-[#93939f]">{doc.added}</div>
+                      <div className="col-span-2 text-right text-[#212121] dark:text-[#d9d9dd] font-mono text-[11px] tabular-nums">
                         {doc.size}
                       </div>
                       <div className="col-span-1 text-center">
                         <button
                           onClick={() => handleDeleteDocument(doc.filename)}
                           disabled={deletingDoc === doc.filename}
-                          className="p-1.5 rounded-lg text-neutral-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors disabled:opacity-50 inline-flex items-center justify-center"
+                          className="p-1.5 rounded-[4px] text-[#616161] dark:text-[#93939f] hover:text-[#b30000] dark:hover:text-[#ffad9b] hover:bg-[#fff5f5] dark:hover:bg-[#b30000]/15 transition-colors disabled:opacity-50 inline-flex items-center justify-center"
                           title={`Delete ${doc.filename} and remove chunks`}
                         >
                           {deletingDoc === doc.filename ? (
-                            <span className="w-3.5 h-3.5 border-2 border-neutral-400 border-t-transparent rounded-full animate-spin" />
+                            <span className="w-3.5 h-3.5 border-2 border-[#616161] dark:border-[#93939f] border-t-transparent rounded-full animate-spin" />
                           ) : (
                             <Trash2 className="w-3.5 h-3.5" />
                           )}
@@ -801,42 +854,52 @@ console.log(data.answer);`;
           </div>
         </div>
 
-        {/* Embedded Snippet & Widget Preview (Satisfies Security & RTL Tests) */}
-        <div className="mt-8 pt-6 border-t border-neutral-800/70">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-orange-400 flex-shrink-0" />
-              <h2 className="text-xs font-semibold text-neutral-300 uppercase tracking-wider">
-                Embed & Scoped Widget Key
+        {/* Embedded Snippet & Scoped Widget Key */}
+        <div className="mt-8 pt-6 border-t border-[#d9d9dd] dark:border-[#2c2c35]">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <ShieldCheck className="w-4 h-4 text-[#003c33] dark:text-[#edfce9] flex-shrink-0" />
+              <h2 className="font-mono text-xs uppercase tracking-[0.03em] text-[#17171c] dark:text-white">
+                Embed &amp; Scoped Widget Key
               </h2>
+              {selectedKb && (
+                <button
+                  type="button"
+                  onClick={() => setShowKeysModal(true)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[30px] border border-[#d9d9dd] dark:border-[#2c2c35] bg-[#eeece7] dark:bg-[#1b1b22] hover:border-[#17171c] dark:hover:border-white/50 text-[11px] font-medium text-[#17171c] dark:text-white transition-colors"
+                >
+                  <Key className="w-3 h-3 text-[#003c33] dark:text-[#edfce9]" />
+                  <span>Manage Keys</span>
+                </button>
+              )}
             </div>
-            <div className="flex items-center gap-1.5 bg-neutral-900/90 rounded-lg p-0.5 border border-neutral-800 text-[11px] self-start sm:self-auto overflow-x-auto max-w-full">
+            <div className="flex items-center gap-1.5 self-start sm:self-auto overflow-x-auto max-w-full">
               <button
                 onClick={() => setActiveSnippetTab('widget')}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                className={`px-3 py-1 rounded-[30px] border text-xs font-medium transition-colors whitespace-nowrap ${
                   activeSnippetTab === 'widget'
-                    ? 'bg-orange-500 text-white'
-                    : 'text-neutral-400 hover:text-white'
+                    ? 'bg-[#17171c] text-white border-[#17171c] dark:bg-white dark:text-[#17171c] dark:border-white'
+                    : 'bg-white dark:bg-[#1b1b22] text-[#212121] dark:text-[#d9d9dd] border-[#d9d9dd] dark:border-[#2c2c35] hover:border-[#17171c] dark:hover:border-white/50'
                 }`}
               >
                 HTML Widget
               </button>
               <button
                 onClick={() => setActiveSnippetTab('curl')}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                className={`px-3 py-1 rounded-[30px] border text-xs font-medium transition-colors whitespace-nowrap ${
                   activeSnippetTab === 'curl'
-                    ? 'bg-orange-500 text-white'
-                    : 'text-neutral-400 hover:text-white'
+                    ? 'bg-[#17171c] text-white border-[#17171c] dark:bg-white dark:text-[#17171c] dark:border-white'
+                    : 'bg-white dark:bg-[#1b1b22] text-[#212121] dark:text-[#d9d9dd] border-[#d9d9dd] dark:border-[#2c2c35] hover:border-[#17171c] dark:hover:border-white/50'
                 }`}
               >
                 cURL
               </button>
               <button
                 onClick={() => setActiveSnippetTab('js')}
-                className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                className={`px-3 py-1 rounded-[30px] border text-xs font-medium transition-colors whitespace-nowrap ${
                   activeSnippetTab === 'js'
-                    ? 'bg-orange-500 text-white'
-                    : 'text-neutral-400 hover:text-white'
+                    ? 'bg-[#17171c] text-white border-[#17171c] dark:bg-white dark:text-[#17171c] dark:border-white'
+                    : 'bg-white dark:bg-[#1b1b22] text-[#212121] dark:text-[#d9d9dd] border-[#d9d9dd] dark:border-[#2c2c35] hover:border-[#17171c] dark:hover:border-white/50'
                 }`}
               >
                 JavaScript
@@ -844,16 +907,16 @@ console.log(data.answer);`;
             </div>
           </div>
 
-          <div className="relative rounded-xl bg-neutral-950 border border-neutral-800/80 p-4 overflow-hidden">
+          <div className="relative rounded-[8px] bg-[#071829] border border-[#071829] dark:border-[#2c2c35] p-4 overflow-hidden">
             <button
               onClick={() => handleCopySnippet(getActiveSnippet())}
-              className="absolute top-3 right-3 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-[11px] font-medium transition-colors z-10"
+              className="absolute top-3 right-3 flex items-center gap-1.5 px-3 py-1 rounded-[30px] bg-white/10 hover:bg-white/20 text-white text-[11px] font-medium transition-colors z-10"
               title="Copy snippet"
             >
               {snippetCopied ? (
                 <>
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                  <span className="text-emerald-400">Copied</span>
+                  <Check className="w-3.5 h-3.5 text-[#edfce9]" />
+                  <span className="text-[#edfce9]">Copied</span>
                 </>
               ) : (
                 <>
@@ -862,7 +925,7 @@ console.log(data.answer);`;
                 </>
               )}
             </button>
-            <pre className="font-mono text-xs text-orange-300/90 overflow-x-auto whitespace-pre pr-20">
+            <pre className="font-mono text-xs text-[#edfce9] overflow-x-auto whitespace-pre pr-24 leading-relaxed">
               {getActiveSnippet()}
             </pre>
           </div>
@@ -872,35 +935,35 @@ console.log(data.answer);`;
       {/* Mobile Chat Overlay Backdrop */}
       {mobileChatOpen && (
         <div
-          className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm xl:hidden"
+          className="fixed inset-0 z-40 bg-black/50 backdrop-blur-[1px] xl:hidden"
           onClick={() => setMobileChatOpen(false)}
         />
       )}
 
       {/* ================================================================= */}
-      {/* 3. RIGHT PANEL: AI ASSISTANT CHAT                                 */}
+      {/* 3. RIGHT PANEL: AGENT CONSOLE (Near-Black + Deep Green Header)    */}
       {/* ================================================================= */}
       <section
-        className={`fixed inset-y-0 right-0 z-50 w-full sm:w-96 flex-shrink-0 bg-[#0E0F12] flex flex-col justify-between border-l border-neutral-800/70 transition-transform duration-300 ease-in-out xl:static xl:translate-x-0 ${
+        className={`fixed inset-y-0 right-0 z-50 w-full sm:w-96 xl:w-[400px] flex-shrink-0 bg-[#17171c] dark:bg-[#111115] text-white flex flex-col justify-between border-l border-[#17171c] dark:border-[#2c2c35] transition-transform duration-300 ease-in-out xl:static xl:translate-x-0 ${
           mobileChatOpen ? 'translate-x-0' : 'translate-x-full xl:translate-x-0'
         }`}
       >
-        {/* Chat Header */}
-        <div className="p-4 border-b border-neutral-800/70 flex items-center justify-between">
+        {/* Console Header (Deep Enterprise Green) */}
+        <div className="px-4 py-3.5 bg-[#003c33] border-b border-white/10 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-full bg-orange-500/15 border border-orange-500/30 flex items-center justify-center text-orange-400">
+            <div className="w-8 h-8 rounded-[8px] bg-white/15 border border-white/15 flex items-center justify-center text-[#edfce9]">
               <Bot className="w-4 h-4" />
             </div>
             <div>
-              <h2 className="text-xs font-semibold text-white">AI Assistant</h2>
-              <div className="flex items-center gap-1.5 text-[11px] text-emerald-400 font-medium">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              <h2 className="text-sm font-medium text-white">AI Assistant</h2>
+              <div className="flex items-center gap-1.5 text-[11px] text-[#edfce9]">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#edfce9]" />
                 <span>RAG Active</span>
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1.5">
             <button
               onClick={() =>
                 setChatMessages([
@@ -912,52 +975,61 @@ console.log(data.answer);`;
                   },
                 ])
               }
-              className="w-7 h-7 rounded-lg hover:bg-neutral-800 flex items-center justify-center text-neutral-400 hover:text-white transition-colors"
+              className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-white transition-colors"
               title="New Chat"
             >
-              <Plus className="w-4 h-4" />
+              <Plus className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={() => setMobileChatOpen(false)}
-              className="xl:hidden w-7 h-7 rounded-lg hover:bg-neutral-800 flex items-center justify-center text-neutral-400 hover:text-white transition-colors"
+              className="xl:hidden w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-white transition-colors"
               title="Close Chat"
             >
-              <X className="w-4 h-4" />
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
 
         {/* Message Feed */}
-        <div className="flex-1 p-4 overflow-y-auto space-y-4">
+        <div className="flex-1 p-4 overflow-y-auto space-y-4 console-scroll">
           {chatMessages.map((msg) => {
             if (msg.role === 'user') {
               return (
                 <div key={msg.id} className="flex flex-col items-end">
-                  <div className="flex items-start gap-2 max-w-[85%]">
-                    <div className="bg-orange-500 text-white p-3 rounded-2xl rounded-tr-sm text-xs shadow-md shadow-orange-500/20 leading-relaxed break-words">
+                  <div className="flex items-start gap-2 max-w-[86%]">
+                    <div className="bg-[#003c33] border border-white/15 text-white px-3.5 py-2.5 rounded-[16px] rounded-tr-[4px] text-xs leading-relaxed break-words">
                       {msg.content}
                     </div>
-                    <div className="w-6 h-6 rounded-full bg-neutral-800 flex items-center justify-center text-white text-[10px] font-bold flex-shrink-0 mt-0.5">
+                    <div className="w-6 h-6 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white text-[10px] font-medium flex-shrink-0 mt-0.5">
                       {user?.email ? user.email.charAt(0).toUpperCase() : 'U'}
                     </div>
                   </div>
-                  <span className="text-[10px] text-neutral-400 mt-1 mr-8">{msg.timestamp}</span>
+                  <span className="text-[10px] text-[#93939f] mt-1 mr-8">{msg.timestamp}</span>
+                </div>
+              );
+            }
+
+            if (msg.role === 'system') {
+              return (
+                <div key={msg.id} className="flex justify-center">
+                  <div className="max-w-[90%] rounded-[8px] border border-[#ff7759]/50 bg-[#ff7759]/10 px-3 py-2 text-xs text-[#ffad9b] text-center">
+                    {msg.content}
+                  </div>
                 </div>
               );
             }
 
             return (
               <div key={msg.id} className="flex flex-col items-start">
-                <div className="flex items-start gap-2.5 max-w-[90%]">
-                  <div className="w-6 h-6 rounded-full bg-orange-500/20 border border-orange-500/30 flex items-center justify-center text-orange-400 flex-shrink-0 mt-0.5">
+                <div className="flex items-start gap-2.5 max-w-[92%]">
+                  <div className="w-6 h-6 rounded-[6px] bg-[#003c33] border border-white/15 flex items-center justify-center text-[#edfce9] flex-shrink-0 mt-0.5">
                     <Bot className="w-3.5 h-3.5" />
                   </div>
-                  <div className="bg-[#18191E] border border-neutral-800/80 p-3.5 rounded-2xl rounded-tl-sm text-xs text-neutral-200 leading-relaxed shadow-sm space-y-2">
+                  <div className="bg-[#222229] border border-white/10 p-3.5 rounded-[16px] rounded-tl-[4px] text-xs text-[#f2f2f2] leading-relaxed space-y-2.5">
                     <div className="whitespace-pre-wrap">{msg.content}</div>
 
-                    {/* Sources preview */}
                     {msg.sources && msg.sources.length > 0 && (
-                      <div className="pt-2 border-t border-neutral-800/80">
+                      <div className="pt-2.5 border-t border-white/10">
                         <button
                           onClick={() =>
                             setExpandedSources((prev) => ({
@@ -965,7 +1037,7 @@ console.log(data.answer);`;
                               [msg.id]: !prev[msg.id],
                             }))
                           }
-                          className="text-[11px] text-orange-400 hover:text-orange-300 flex items-center gap-1 font-medium"
+                          className="text-[11px] text-[#ffad9b] hover:text-[#ff7759] flex items-center gap-1 font-medium transition-colors"
                         >
                           <span>{msg.sources.length} Sources cited</span>
                           <ChevronDown
@@ -980,11 +1052,13 @@ console.log(data.answer);`;
                             {msg.sources.map((src, idx) => (
                               <div
                                 key={idx}
-                                className="p-2 rounded-lg bg-neutral-900 border border-neutral-800 text-[10px] text-neutral-400"
+                                className="flex items-center justify-between gap-2 p-2 rounded-[4px] bg-[#111115] border border-white/10 text-[11px]"
                               >
-                                <span className="text-neutral-300 font-semibold">{src.file}</span>
-                                <span className="ml-2 text-orange-400">
-                                  Score: {Math.round(src.relevance_score * 100)}%
+                                <span className="text-white font-medium truncate">
+                                  {src.file}
+                                </span>
+                                <span className="font-mono text-[10px] tabular-nums px-1.5 py-0.5 rounded-[4px] bg-[#ff7759]/15 text-[#ffad9b] border border-[#ff7759]/30 flex-shrink-0">
+                                  {Math.round(src.relevance_score * 100)}%
                                 </span>
                               </div>
                             ))}
@@ -994,40 +1068,41 @@ console.log(data.answer);`;
                     )}
                   </div>
                 </div>
-                <span className="text-[10px] text-neutral-400 mt-1 ml-9">{msg.timestamp}</span>
+                <span className="text-[10px] text-[#93939f] mt-1 ml-9">{msg.timestamp}</span>
               </div>
             );
           })}
 
           {sendingChat && (
-            <div className="flex items-center gap-2 text-xs text-neutral-400 pl-8">
-              <span className="w-2 h-2 rounded-full bg-orange-500 animate-ping" />
-              <span>Thinking with Groq RAG...</span>
+            <div className="flex items-center gap-2 text-xs text-[#edfce9] pl-8">
+              <span className="w-2 h-2 rounded-full bg-[#ff7759] animate-ping" />
+              <span>Retrieving grounded context...</span>
             </div>
           )}
           <div ref={messagesEndRef} />
         </div>
 
         {/* Bottom Input Area */}
-        <div className="p-4 border-t border-neutral-800/70 bg-[#0E0F12]">
+        <div className="p-4 border-t border-white/10 bg-[#17171c] dark:bg-[#111115]">
           <form onSubmit={handleSendMessage} className="relative flex items-center">
             <input
               type="text"
               value={inputQuery}
               onChange={(e) => setInputQuery(e.target.value)}
               placeholder="Ask a question about your documents..."
-              className="w-full bg-neutral-900/90 border border-neutral-800 focus:border-orange-500/80 rounded-full py-2.5 pl-4 pr-11 text-xs text-white placeholder-neutral-400 focus:outline-none transition-all shadow-inner"
+              className="w-full bg-[#222229] border border-white/15 focus:border-[#9b60aa] rounded-[32px] py-2.5 pl-4 pr-11 text-xs text-white placeholder-[#93939f] focus:outline-none transition-colors"
             />
             <button
               type="submit"
               disabled={!inputQuery.trim() || sendingChat}
-              className="absolute right-1.5 w-7 h-7 rounded-full bg-orange-500 hover:bg-orange-600 disabled:opacity-40 active:scale-95 text-white flex items-center justify-center shadow-md shadow-orange-500/25 transition-all"
+              className="absolute right-1.5 w-7 h-7 rounded-full bg-white hover:bg-[#edfce9] disabled:opacity-40 text-[#17171c] flex items-center justify-center transition-colors"
+              aria-label="Send query"
             >
               <Send className="w-3.5 h-3.5" />
             </button>
           </form>
-          <p className="text-[10px] text-neutral-400 text-center mt-2">
-            AI can make mistakes. Verify important information.
+          <p className="text-[10px] text-[#93939f] text-center mt-2">
+            Answers are grounded in indexed documents. Verify critical details.
           </p>
         </div>
       </section>
@@ -1036,13 +1111,16 @@ console.log(data.answer);`;
       {/* 4. MODALS: ADD KNOWLEDGE BASE                                     */}
       {/* ================================================================= */}
       {showNewKbModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-[#141519] border border-neutral-800 rounded-2xl p-6 shadow-2xl">
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="text-base font-bold text-white">Create Knowledge Base</h2>
+        <div className="fixed inset-0 z-50 bg-black/50 dark:bg-black/70 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] rounded-[22px] p-6 sm:p-7 shadow-[0_24px_48px_rgba(0,0,0,0.18)]">
+            <div className="flex items-center justify-between mb-5">
+              <h2 className="font-display text-2xl font-normal tracking-[-0.01em] text-[#17171c] dark:text-white">
+                Create Knowledge Base
+              </h2>
               <button
                 onClick={() => setShowNewKbModal(false)}
-                className="text-neutral-400 hover:text-white"
+                className="p-1 rounded-full text-[#616161] dark:text-[#93939f] hover:text-[#17171c] dark:hover:text-white hover:bg-[#eeece7] dark:hover:bg-white/10 transition-colors"
+                aria-label="Close modal"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1050,34 +1128,34 @@ console.log(data.answer);`;
 
             <form onSubmit={handleCreateKb} className="space-y-4">
               <div>
-                <label className="block text-xs font-semibold text-neutral-300 mb-1">
+                <label className="block font-mono text-[11px] uppercase tracking-[0.03em] text-[#212121] dark:text-[#d9d9dd] mb-1.5">
                   Knowledge Base Name
                 </label>
                 <input
                   type="text"
                   value={newKbName}
                   onChange={(e) => setNewKbName(e.target.value)}
-                  placeholder="e.g. Design System"
+                  placeholder="e.g. Support Documentation"
                   required
-                  className="w-full bg-neutral-900 border border-neutral-800 focus:border-orange-500 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-neutral-400 focus:outline-none"
+                  className="w-full bg-white dark:bg-[#111115] border border-[#d9d9dd] dark:border-[#2c2c35] focus:border-[#9b60aa] rounded-[4px] px-3.5 py-2.5 text-sm text-[#212121] dark:text-white placeholder-[#616161] dark:placeholder-[#93939f] focus:outline-none"
                 />
-                <p className="text-[11px] text-neutral-400 mt-1">
+                <p className="text-[11px] text-[#616161] dark:text-[#93939f] mt-1.5">
                   Letters, numbers, underscores, dashes, and spaces only (max 64 chars).
                 </p>
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2">
+              <div className="flex items-center justify-end gap-2.5 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowNewKbModal(false)}
-                  className="px-4 py-2 rounded-xl text-xs font-medium text-neutral-400 hover:text-white hover:bg-neutral-800 transition-colors"
+                  className="px-4 py-2 rounded-[30px] border border-[#d9d9dd] dark:border-[#2c2c35] text-xs font-medium text-[#212121] dark:text-[#d9d9dd] hover:border-[#17171c] dark:hover:border-white/50 transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={creatingKb || !newKbName.trim()}
-                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-orange-500 hover:bg-orange-600 disabled:opacity-40 text-white shadow-lg shadow-orange-500/25 transition-all"
+                  className="px-5 py-2 rounded-[32px] text-xs font-medium bg-[#17171c] dark:bg-white hover:bg-[#003c33] dark:hover:bg-[#edfce9] disabled:opacity-40 text-white dark:text-[#17171c] transition-colors"
                 >
                   {creatingKb ? 'Creating...' : 'Create Knowledge Base'}
                 </button>
@@ -1091,16 +1169,26 @@ console.log(data.answer);`;
       {/* 5. MODALS: WIDGET KEYS & SETTINGS                                 */}
       {/* ================================================================= */}
       {showKeysModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-2xl bg-[#141519] border border-neutral-800 rounded-2xl p-6 shadow-2xl max-h-[85vh] overflow-y-auto">
-            <div className="flex items-center justify-between mb-4 pb-3 border-b border-neutral-800">
-              <div className="flex items-center gap-2">
-                <Key className="w-5 h-5 text-orange-400" />
-                <h2 className="text-base font-bold text-white">Widget Keys & Permissions</h2>
+        <div className="fixed inset-0 z-50 bg-black/50 dark:bg-black/70 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] rounded-[22px] p-6 sm:p-7 shadow-[0_24px_48px_rgba(0,0,0,0.18)] max-h-[85vh] overflow-y-auto">
+            <div className="flex items-center justify-between mb-5 pb-3.5 border-b border-[#d9d9dd] dark:border-[#2c2c35]">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Key className="w-5 h-5 text-[#003c33] dark:text-[#edfce9] flex-shrink-0" />
+                <div className="min-w-0">
+                  <h2 className="font-display text-2xl font-normal tracking-[-0.01em] text-[#17171c] dark:text-white">
+                    Widget Keys &amp; Permissions
+                  </h2>
+                  {selectedKb && (
+                    <p className="text-xs text-[#616161] dark:text-[#93939f] truncate">
+                      Project: <span className="font-medium text-[#17171c] dark:text-white">{selectedKb.display_name}</span>
+                    </p>
+                  )}
+                </div>
               </div>
               <button
                 onClick={() => setShowKeysModal(false)}
-                className="text-neutral-400 hover:text-white"
+                className="p-1 rounded-full text-[#616161] dark:text-[#93939f] hover:text-[#17171c] dark:hover:text-white hover:bg-[#eeece7] dark:hover:bg-white/10 transition-colors"
+                aria-label="Close modal"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1108,56 +1196,62 @@ console.log(data.answer);`;
 
             {/* Created Key Banner */}
             {createdRawKey && (
-              <div className="mb-5 p-4 rounded-xl bg-orange-500/10 border border-orange-500/30 text-xs space-y-2">
-                <p className="font-semibold text-orange-400 flex items-center gap-1.5">
+              <div className="mb-5 p-4 rounded-[8px] bg-[#edfce9] dark:bg-[#003c33] border border-[#003c33]/25 dark:border-white/15 text-xs space-y-2.5">
+                <p className="font-medium text-[#003c33] dark:text-[#edfce9] flex items-center gap-1.5">
                   <ShieldCheck className="w-4 h-4" />
-                  Key Generated Successfully
+                  <span>Key Generated Successfully</span>
                 </p>
-                <p className="text-neutral-300">
+                <p className="text-[#212121] dark:text-white/90">
                   Copy this key now. For your security, it will not be displayed again:
                 </p>
-                <div className="flex items-center justify-between bg-black/60 p-2.5 rounded-lg font-mono text-orange-300">
-                  <span>{createdRawKey.raw_key}</span>
+                <div className="flex items-center justify-between gap-2 bg-[#071829] px-3 py-2.5 rounded-[4px] font-mono text-[#edfce9]">
+                  <span className="truncate">{createdRawKey.raw_key}</span>
                   <button
                     onClick={() => handleCopyRawKey(createdRawKey.raw_key)}
-                    className="text-neutral-300 hover:text-white transition-colors"
+                    className="text-white/80 hover:text-white transition-colors flex-shrink-0"
                     title="Copy key"
                   >
-                    {copiedKey ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+                    {copiedKey ? <Check className="w-4 h-4 text-[#edfce9]" /> : <Copy className="w-4 h-4" />}
                   </button>
                 </div>
               </div>
             )}
 
             {/* Create new key form */}
-            <form onSubmit={handleCreateWidgetKey} className="space-y-3 mb-6 p-4 rounded-xl bg-neutral-900/60 border border-neutral-800">
-              <h3 className="text-xs font-semibold text-white uppercase tracking-wider">Generate New Widget Key</h3>
-              <div className="grid grid-cols-2 gap-3">
+            <form onSubmit={handleCreateWidgetKey} className="space-y-4 mb-6 p-4 rounded-[8px] bg-[#eeece7] dark:bg-[#111115] border border-[#d9d9dd] dark:border-[#2c2c35]">
+              <h3 className="font-mono text-[11px] uppercase tracking-[0.04em] text-[#17171c] dark:text-white">
+                Generate New Widget Key
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] text-neutral-400 mb-1">Key Label</label>
+                  <label className="block text-[11px] font-medium text-[#212121] dark:text-[#d9d9dd] mb-1">
+                    Key Label
+                  </label>
                   <input
                     type="text"
                     value={newKeyLabel}
                     onChange={(e) => setNewKeyLabel(e.target.value)}
                     placeholder="e.g. Website Widget"
-                    className="w-full bg-neutral-950 border border-neutral-800 focus:border-orange-500 rounded-lg px-3 py-2 text-xs text-white"
+                    className="w-full bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] focus:border-[#9b60aa] rounded-[4px] px-3 py-2 text-xs text-[#212121] dark:text-white placeholder-[#616161] dark:placeholder-[#93939f] focus:outline-none"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] text-neutral-400 mb-1">Allowed Origins (optional)</label>
+                  <label className="block text-[11px] font-medium text-[#212121] dark:text-[#d9d9dd] mb-1">
+                    Allowed Origins (optional)
+                  </label>
                   <input
                     type="text"
                     value={newKeyOrigins}
                     onChange={(e) => setNewKeyOrigins(e.target.value)}
                     placeholder="https://example.com"
-                    className="w-full bg-neutral-950 border border-neutral-800 focus:border-orange-500 rounded-lg px-3 py-2 text-xs text-white"
+                    className="w-full bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] focus:border-[#9b60aa] rounded-[4px] px-3 py-2 text-xs text-[#212121] dark:text-white placeholder-[#616161] dark:placeholder-[#93939f] focus:outline-none"
                   />
                 </div>
               </div>
               <button
                 type="submit"
                 disabled={!selectedKb}
-                className="mt-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-orange-500 hover:bg-orange-600 disabled:opacity-40 text-white shadow-md shadow-orange-500/20"
+                className="px-4 py-2 rounded-[32px] text-xs font-medium bg-[#17171c] dark:bg-white hover:bg-[#003c33] dark:hover:bg-[#edfce9] disabled:opacity-40 text-white dark:text-[#17171c] transition-colors"
               >
                 Create Key for {selectedKb?.display_name || 'KB'}
               </button>
@@ -1165,39 +1259,43 @@ console.log(data.answer);`;
 
             {/* Keys Table */}
             <div>
-              <h3 className="text-xs font-semibold text-neutral-300 uppercase tracking-wider mb-2">Existing Keys</h3>
-              <div className="space-y-2">
+              <h3 className="font-mono text-[11px] uppercase tracking-[0.04em] text-[#616161] dark:text-[#93939f] mb-2.5">
+                Existing Keys
+              </h3>
+              <div className="divide-y divide-[#e5e7eb] dark:divide-[#2c2c35] rounded-[8px] border border-[#d9d9dd] dark:border-[#2c2c35] bg-white dark:bg-[#111115]">
                 {widgetKeys.length === 0 ? (
-                  <p className="text-xs text-neutral-400">No keys generated for this KB yet.</p>
+                  <p className="p-4 text-xs text-[#616161] dark:text-[#93939f]">No keys generated for this KB yet.</p>
                 ) : (
                   widgetKeys.map((k) => (
                     <div
                       key={k.id}
-                      className="flex items-center justify-between p-3 rounded-xl bg-neutral-900/80 border border-neutral-800 text-xs"
+                      className="flex items-center justify-between p-3.5 text-xs"
                     >
                       <div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-orange-400">wk_{k.key_prefix}...</span>
-                          {k.label && <span className="text-neutral-300 font-medium">({k.label})</span>}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-[#17171c] dark:text-white font-medium">
+                            wk_{k.key_prefix}...
+                          </span>
+                          {k.label && <span className="text-[#212121] dark:text-[#d9d9dd]">({k.label})</span>}
                           {k.revoked_at ? (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-rose-500/10 text-rose-400 border border-rose-500/20">
+                            <span className="px-2 py-0.5 rounded-[30px] text-[10px] font-medium bg-[#fff5f5] dark:bg-[#b30000]/20 text-[#b30000] dark:text-[#ffad9b] border border-[#b30000]/30 dark:border-[#ff7759]/40">
                               Revoked
                             </span>
                           ) : (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                            <span className="px-2 py-0.5 rounded-[30px] text-[10px] font-medium bg-[#edfce9] dark:bg-[#003c33] text-[#003c33] dark:text-[#edfce9] border border-[#003c33]/20 dark:border-white/15">
                               Active
                             </span>
                           )}
                         </div>
-                        <p className="text-[11px] text-neutral-400 mt-0.5">
-                          Created {new Date(k.created_at).toLocaleDateString()} • Chat-Only
+                        <p className="text-[11px] text-[#616161] dark:text-[#93939f] mt-0.5">
+                          Created {new Date(k.created_at).toLocaleDateString()} · Chat-Only
                         </p>
                       </div>
 
                       {!k.revoked_at && (
                         <button
                           onClick={() => handleRevokeKey(k.id)}
-                          className="px-2.5 py-1 rounded-lg text-rose-400 hover:text-rose-200 hover:bg-rose-500/10 text-xs transition-colors"
+                          className="px-3 py-1 rounded-[30px] border border-[#b30000]/30 dark:border-[#ff7759]/40 text-[#b30000] dark:text-[#ffad9b] hover:bg-[#fff5f5] dark:hover:bg-[#b30000]/20 text-xs font-medium transition-colors"
                         >
                           Revoke
                         </button>

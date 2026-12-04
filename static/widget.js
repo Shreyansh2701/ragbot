@@ -317,11 +317,12 @@
     </g>
   </svg>`;
 
-  // --- Shadow DOM Styles ---
+  // --- Shadow DOM Styles (Cohere 2026 System) ---
   const STYLES = `
     :host {
       all: initial;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      font-family: 'Unica77 Cohere Web', 'Inter', Arial, ui-sans-serif, system-ui, sans-serif;
+      color: #212121;
       -webkit-font-smoothing: antialiased;
     }
     *, *::before, *::after {
@@ -329,6 +330,10 @@
       margin: 0;
       padding: 0;
       font-family: inherit;
+    }
+    ::selection {
+      background: #003c33;
+      color: #ffffff;
     }
     #gcb-widget-container {
       position: fixed;
@@ -390,23 +395,32 @@
     /* Speech bubble from doll */
     #gcb-doll-speech {
       display: none;
+      align-items: center;
+      gap: 6px;
       position: absolute;
-      top: -8px;
+      top: -10px;
       left: 50%;
       transform: translateX(-50%);
-      background: white;
-      border: 2px solid #FF6A00;
-      border-radius: 12px;
-      padding: 4px 10px;
+      background: #17171c;
+      border: 1.5px solid #ff7759;
+      border-radius: 30px;
+      padding: 5px 12px;
       font-size: 11px;
-      color: #FF6A00;
-      font-weight: 600;
+      color: #ffffff;
+      font-weight: 500;
       white-space: nowrap;
-      box-shadow: 0 2px 8px rgba(255,106,0,0.15);
+      box-shadow: 0 6px 16px rgba(23, 23, 28, 0.22);
       animation: gcb-pop 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
     }
     #gcb-doll-speech.show {
-      display: block;
+      display: inline-flex;
+    }
+    .gcb-speech-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #ff7759;
+      flex-shrink: 0;
     }
     @keyframes gcb-pop {
       from { transform: translateX(-50%) scale(0.6); opacity: 0; }
@@ -422,7 +436,7 @@
       height: 0;
       border-left: 6px solid transparent;
       border-right: 6px solid transparent;
-      border-top: 7px solid #FF6A00;
+      border-top: 7px solid #ff7759;
     }
 
     /* ========== CHAT WINDOW ========== */
@@ -431,10 +445,11 @@
       max-width: calc(100vw - 32px);
       height: 540px;
       max-height: calc(100vh - 120px);
-      border-radius: 20px;
+      border-radius: 10px;
       overflow: hidden;
-      box-shadow: 0 20px 48px -8px rgba(0,0,0,0.18), 0 0 0 1px rgba(255,106,0,0.1);
-      background: #FFFFFF;
+      border: 1px solid #d9d9dd;
+      box-shadow: 0 20px 48px -12px rgba(23, 23, 28, 0.22);
+      background: #ffffff;
       display: flex;
       flex-direction: column;
       flex-shrink: 0;
@@ -446,48 +461,49 @@
 
     /* ========== TOGGLE BUTTON ========== */
     #gcb-toggle-btn {
-      width: 60px;
-      height: 60px;
+      width: 58px;
+      height: 58px;
       border-radius: 50%;
-      border: none;
+      border: 1px solid rgba(255, 255, 255, 0.16);
       cursor: pointer;
-      background: linear-gradient(135deg, #FF6A00 0%, #FF8533 50%, #FF5100 100%);
-      color: white;
-      box-shadow: 0 8px 24px rgba(255, 106, 0, 0.38), 0 2px 6px rgba(0,0,0,0.08);
-      transition: all 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+      background: #17171c;
+      color: #ffffff;
+      box-shadow: 0 8px 24px rgba(23, 23, 28, 0.28);
+      transition: background 0.2s, transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
       display: flex;
       align-items: center;
       justify-content: center;
     }
     #gcb-toggle-btn:hover {
-      transform: scale(1.08) translateY(-2px);
-      box-shadow: 0 12px 28px rgba(255, 106, 0, 0.48), 0 4px 8px rgba(0,0,0,0.1);
+      background: #003c33;
+      transform: translateY(-2px);
     }
     #gcb-toggle-btn svg {
-      width: 26px;
-      height: 26px;
-      fill: white;
+      width: 24px;
+      height: 24px;
+      fill: #ffffff;
       transition: transform 0.2s;
     }
 
     /* ========== HEADER ========== */
     #gcb-header {
-      background: linear-gradient(135deg, #FF6A00 0%, #FF5100 100%);
-      color: white;
+      background: #003c33;
+      color: #ffffff;
       padding: 14px 18px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      box-shadow: 0 2px 10px rgba(255, 106, 0, 0.2);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.12);
     }
     .gcb-header-title {
-      font-size: 15px;
-      font-weight: 700;
-      letter-spacing: -0.2px;
+      font-family: 'CohereText', 'Space Grotesk', 'Inter', ui-sans-serif, system-ui, sans-serif;
+      font-size: 16px;
+      font-weight: 400;
+      letter-spacing: -0.01em;
     }
     .gcb-header-status {
       font-size: 11px;
-      opacity: 0.9;
+      color: #edfce9;
       display: flex;
       align-items: center;
       gap: 5px;
@@ -496,17 +512,16 @@
     .gcb-dot {
       width: 6px;
       height: 6px;
-      background: #4ADE80;
+      background: #edfce9;
       border-radius: 50%;
     }
     #gcb-close-btn {
-      background: rgba(255, 255, 255, 0.2);
-      border: none;
-      color: white;
+      background: rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #ffffff;
       width: 30px;
       height: 30px;
       border-radius: 50%;
-      font-size: 14px;
       cursor: pointer;
       display: flex;
       align-items: center;
@@ -514,18 +529,17 @@
       transition: background 0.2s;
     }
     #gcb-close-btn:hover {
-      background: rgba(255, 255, 255, 0.35);
+      background: rgba(255, 255, 255, 0.24);
     }
 
     /* Speaker/mute button */
     #gcb-speaker-btn {
-      background: rgba(255, 255, 255, 0.2);
-      border: none;
-      color: white;
+      background: rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #ffffff;
       width: 30px;
       height: 30px;
       border-radius: 50%;
-      font-size: 15px;
       cursor: pointer;
       display: flex;
       align-items: center;
@@ -534,7 +548,7 @@
       margin-right: 6px;
     }
     #gcb-speaker-btn:hover {
-      background: rgba(255, 255, 255, 0.35);
+      background: rgba(255, 255, 255, 0.24);
     }
 
     /* ========== MESSAGES ========== */
@@ -545,13 +559,20 @@
       display: flex;
       flex-direction: column;
       gap: 12px;
-      background: #FDFBF9;
+      background: #ffffff;
       scroll-behavior: smooth;
+    }
+    #gcb-messages::-webkit-scrollbar {
+      width: 5px;
+    }
+    #gcb-messages::-webkit-scrollbar-thumb {
+      background: #d9d9dd;
+      border-radius: 9999px;
     }
     .gcb-msg-row {
       display: flex;
       gap: 8px;
-      max-width: 86%;
+      max-width: 88%;
     }
     .gcb-msg-row.user {
       align-self: flex-end;
@@ -561,61 +582,58 @@
       align-self: flex-start;
     }
     .gcb-avatar {
-      width: 32px;
-      height: 32px;
-      border-radius: 50%;
-      background: #FFEAD9;
-      color: #FF6A00;
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: #003c33;
+      color: #edfce9;
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 13px;
       flex-shrink: 0;
       margin-top: 2px;
     }
     .gcb-msg {
-      padding: 9px 14px;
+      padding: 10px 14px;
       font-size: 14px;
       line-height: 1.5;
       word-break: break-word;
     }
     .gcb-msg.user {
-      background: linear-gradient(135deg, #FF6A00 0%, #FF5100 100%);
-      color: #FFFFFF;
-      border-radius: 16px 16px 2px 16px;
-      box-shadow: 0 3px 10px rgba(255, 106, 0, 0.2);
+      background: #17171c;
+      color: #ffffff;
+      border-radius: 16px 16px 4px 16px;
     }
     .gcb-msg.bot {
-      background: #FFFFFF;
-      color: #1F2937;
-      border: 1px solid #F2ECE4;
-      border-radius: 16px 16px 16px 2px;
-      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
+      background: #eeece7;
+      color: #212121;
+      border: 1px solid #d9d9dd;
+      border-radius: 16px 16px 16px 4px;
     }
     .gcb-msg.bot a {
-      color: #FF6A00;
+      color: #1863dc;
       text-decoration: underline;
-      text-decoration-color: rgba(255, 106, 0, 0.3);
+      text-decoration-color: rgba(24, 99, 220, 0.35);
       text-underline-offset: 2px;
       word-break: break-all;
       transition: text-decoration-color 0.2s;
     }
     .gcb-msg.bot a:hover {
-      text-decoration-color: #FF6A00;
+      text-decoration-color: #1863dc;
     }
     .gcb-msg.bot strong {
-      font-weight: 700;
-      color: #111827;
+      font-weight: 600;
+      color: #17171c;
     }
     .gcb-msg.bot em {
       font-style: italic;
     }
     .gcb-msg.system {
       align-self: center;
-      background: #FFF7ED;
-      color: #C2410C;
-      border: 1px dashed #FDBA74;
-      border-radius: 12px;
+      background: #fff5f5;
+      color: #b30000;
+      border: 1px solid rgba(179, 0, 0, 0.25);
+      border-radius: 8px;
       font-size: 12px;
       padding: 6px 12px;
       text-align: center;
@@ -623,10 +641,9 @@
     .gcb-typing {
       align-self: flex-start;
       padding: 10px 14px;
-      background: #FFFFFF;
-      border: 1px solid #F2ECE4;
-      border-radius: 16px 16px 16px 2px;
-      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
+      background: #eeece7;
+      border: 1px solid #d9d9dd;
+      border-radius: 16px 16px 16px 4px;
       display: inline-flex;
       align-items: center;
       gap: 4px;
@@ -635,7 +652,7 @@
       display: inline-block;
       width: 6px;
       height: 6px;
-      background: #FF8533;
+      background: #003c33;
       border-radius: 50%;
       animation: gcb-bounce 1.3s infinite ease-in-out both;
     }
@@ -651,54 +668,54 @@
       display: flex;
       align-items: center;
       padding: 12px 14px;
-      border-top: 1px solid #F2ECE4;
-      background: #FFFFFF;
+      border-top: 1px solid #d9d9dd;
+      background: #ffffff;
       gap: 8px;
     }
     #gcb-input {
       flex: 1;
-      border: 1.5px solid #E5E7EB;
-      border-radius: 20px;
+      border: 1px solid #d9d9dd;
+      border-radius: 8px;
       padding: 9px 14px;
       font-size: 14px;
       outline: none;
       resize: none;
       min-height: 40px;
       max-height: 80px;
-      color: #1F2937;
-      background: #FDFBF9;
-      transition: border-color 0.2s;
+      color: #212121;
+      background: #ffffff;
+      caret-color: #17171c;
+      transition: border-color 0.2s, box-shadow 0.2s;
     }
     #gcb-input:focus {
-      border-color: #FF6A00;
-      background: #FFFFFF;
+      border-color: #9b60aa;
+      box-shadow: 0 0 0 2px rgba(76, 110, 230, 0.16);
     }
     #gcb-send-btn {
       width: 40px;
       height: 40px;
-      border-radius: 50%;
+      border-radius: 32px;
       border: none;
-      background: linear-gradient(135deg, #FF6A00 0%, #FF5100 100%);
-      color: white;
+      background: #17171c;
+      color: #ffffff;
       cursor: pointer;
       display: flex;
       align-items: center;
       justify-content: center;
       flex-shrink: 0;
-      box-shadow: 0 3px 10px rgba(255, 106, 0, 0.25);
-      transition: transform 0.15s, opacity 0.2s;
+      transition: background 0.15s, opacity 0.2s;
     }
     #gcb-send-btn:hover:not(:disabled) {
-      transform: scale(1.05);
+      background: #003c33;
     }
     #gcb-send-btn:disabled {
-      opacity: 0.45;
+      opacity: 0.4;
       cursor: not-allowed;
     }
     #gcb-send-btn svg {
       width: 16px;
       height: 16px;
-      fill: white;
+      fill: #ffffff;
       margin-left: 2px;
     }
 
@@ -740,10 +757,74 @@
   dollContainer.id = "gcb-doll-container";
   dollContainer.innerHTML = DOLL_SVG;
 
+  // Helper for crisp geometric SVG icons (zero emoji glyphs, zero innerHTML)
+  function createSvgIcon(paths, size) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.8");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    paths.forEach(([tag, attrs]) => {
+      const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        el.setAttribute(k, v);
+      }
+      svg.appendChild(el);
+    });
+    return svg;
+  }
+
+  function createSpeakerIcon(enabled) {
+    if (enabled) {
+      return createSvgIcon(
+        [
+          ["polygon", { points: "11 5 6 9 2 9 2 15 6 15 11 19 11 5" }],
+          ["path", { d: "M15.54 8.46a5 5 0 0 1 0 7.07" }],
+          ["path", { d: "M19.07 4.93a10 10 0 0 1 0 14.14" }],
+        ],
+        15
+      );
+    }
+    return createSvgIcon(
+      [
+        ["polygon", { points: "11 5 6 9 2 9 2 15 6 15 11 19 11 5" }],
+        ["line", { x1: "23", y1: "9", x2: "17", y2: "15" }],
+        ["line", { x1: "17", y1: "9", x2: "23", y2: "15" }],
+      ],
+      15
+    );
+  }
+
+  function createBotAvatar() {
+    const avatar = document.createElement("div");
+    avatar.className = "gcb-avatar";
+    avatar.appendChild(
+      createSvgIcon(
+        [
+          ["rect", { x: "3", y: "8", width: "18", height: "12", rx: "3" }],
+          ["path", { d: "M12 4v4" }],
+          ["circle", { cx: "9", cy: "14", r: "1", fill: "currentColor" }],
+          ["circle", { cx: "15", cy: "14", r: "1", fill: "currentColor" }],
+        ],
+        15
+      )
+    );
+    return avatar;
+  }
+
   // Speech bubble above doll
   const dollSpeech = document.createElement("div");
   dollSpeech.id = "gcb-doll-speech";
-  dollSpeech.textContent = "🔊 Speaking…";
+  const speechDot = document.createElement("span");
+  speechDot.className = "gcb-speech-dot";
+  const speechLabel = document.createElement("span");
+  speechLabel.textContent = "Speaking...";
+  dollSpeech.appendChild(speechDot);
+  dollSpeech.appendChild(speechLabel);
   dollContainer.appendChild(dollSpeech);
 
   // --- Chat Window ---
@@ -779,12 +860,20 @@
   const speakerBtn = document.createElement("button");
   speakerBtn.id = "gcb-speaker-btn";
   speakerBtn.setAttribute("aria-label", "Toggle speech");
-  speakerBtn.textContent = "🔊";
+  speakerBtn.appendChild(createSpeakerIcon(true));
 
   const closeBtn = document.createElement("button");
   closeBtn.id = "gcb-close-btn";
   closeBtn.setAttribute("aria-label", "Close chat");
-  closeBtn.textContent = "✕";
+  closeBtn.appendChild(
+    createSvgIcon(
+      [
+        ["line", { x1: "18", y1: "6", x2: "6", y2: "18" }],
+        ["line", { x1: "6", y1: "6", x2: "18", y2: "18" }],
+      ],
+      14
+    )
+  );
 
   headerRight.appendChild(speakerBtn);
   headerRight.appendChild(closeBtn);
@@ -799,9 +888,7 @@
   // Greeting
   const greetRow = document.createElement("div");
   greetRow.className = "gcb-msg-row bot";
-  const greetAvatar = document.createElement("div");
-  greetAvatar.className = "gcb-avatar";
-  greetAvatar.textContent = "🤖";
+  const greetAvatar = createBotAvatar();
   const greetBubble = document.createElement("div");
   greetBubble.className = "gcb-msg bot";
   greetBubble.textContent = "Hello! How can I help you today?";
@@ -1133,7 +1220,8 @@
   // --- Speaker toggle ---
   speakerBtn.addEventListener("click", () => {
     ttsEnabled = !ttsEnabled;
-    speakerBtn.textContent = ttsEnabled ? "🔊" : "🔇";
+    speakerBtn.textContent = "";
+    speakerBtn.appendChild(createSpeakerIcon(ttsEnabled));
     if (!ttsEnabled) stopSpeaking();
   });
 
@@ -1187,9 +1275,7 @@
 
         if (role === "bot") {
           bubble.innerHTML = text; // already sanitised when originally saved
-          const avatar = document.createElement("div");
-          avatar.className = "gcb-avatar";
-          avatar.textContent = "🤖";
+          const avatar = createBotAvatar();
           row.appendChild(avatar);
           row.appendChild(bubble);
         } else {
@@ -1242,9 +1328,7 @@
     const typingRow = document.createElement("div");
     typingRow.className = "gcb-msg-row bot";
     typingRow.id = "gcb-typing-indicator";
-    const typingAvatar = document.createElement("div");
-    typingAvatar.className = "gcb-avatar";
-    typingAvatar.textContent = "🤖";
+    const typingAvatar = createBotAvatar();
     const typingDots = document.createElement("div");
     typingDots.className = "gcb-typing";
     typingDots.appendChild(document.createElement("span"));
@@ -1285,7 +1369,7 @@
     } catch (err) {
       const typingEl = shadow.getElementById("gcb-typing-indicator");
       if (typingEl) typingEl.remove();
-      addMessage(`⚠️ ${err.message}`, "bot");
+      addMessage(`Error: ${err.message}`, "bot");
       setMouthViseme("smile");
     } finally {
       sendBtn.disabled = false;
@@ -1342,9 +1426,7 @@
       // Render markdown for bot messages (HTML-escaped first for safety)
       bubble.innerHTML = renderBotMarkdown(text);
 
-      const avatar = document.createElement("div");
-      avatar.className = "gcb-avatar";
-      avatar.textContent = "🤖";
+      const avatar = createBotAvatar();
       row.appendChild(avatar);
       row.appendChild(bubble);
     } else {

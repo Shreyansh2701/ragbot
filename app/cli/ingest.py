@@ -26,7 +26,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 
-from app.ingestion import ingest_file, ingest_directory
+from app.rag.ingestion import ingest_directory, ingest_file
 
 
 def main():

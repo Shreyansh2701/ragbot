@@ -9,10 +9,10 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from app.embeddings import embed_texts
-from app.parsers import parse_file
-from app.vector_store import ensure_collection, upsert_chunks
-from config import settings
+from app.core.config import settings
+from app.rag.embeddings import embed_texts
+from app.rag.parsers import parse_file
+from app.rag.vector_store import ensure_collection, upsert_chunks
 
 logger = logging.getLogger(__name__)
 

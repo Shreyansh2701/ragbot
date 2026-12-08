@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import redis
 
-from config import settings
+from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 

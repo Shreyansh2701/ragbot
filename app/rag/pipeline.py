@@ -7,12 +7,14 @@ Supports user-specified knowledge base / collection querying.
 from __future__ import annotations
 import logging
 import re
-from typing import Any, Dict, List, Optional
-from groq import Groq
-from config import settings
-from app.cache import get_cached_answer, set_cached_answer
-from app.embeddings import embed_text
-from app.vector_store import search, COMMON_QUERY_STOP_WORDS
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from app.core.config import settings
+from app.rag.embeddings import embed_text
+from app.rag.vector_store import COMMON_QUERY_STOP_WORDS, search
+from app.services.cache import get_cached_answer, set_cached_answer
+
+if TYPE_CHECKING:
+    from groq import Groq
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +26,8 @@ def get_groq_client() -> Groq:
     """Get or initialize the Groq client."""
     global _groq_client
     if _groq_client is None:
+        from groq import Groq
+
         _groq_client = Groq(api_key=settings.GROQ_API_KEY)
     return _groq_client
 

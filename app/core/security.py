@@ -4,27 +4,25 @@ Authentication service.
 Responsibilities:
   - Argon2id password hashing (via passlib)
   - JWT access-token and refresh-token creation / verification
-  - FastAPI dependencies: get_current_user, get_current_user_from_widget_key
+  - FastAPI dependencies: get_current_user, get_current_user_or_widget
   - Refresh-token cookie helpers
   - Widget-key generation and verification
 """
 
-import json
 import logging
-import os
 import secrets
-from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
+from urllib.parse import urlparse
 
-from fastapi import Cookie, Depends, Header, HTTPException, Request, status
+from fastapi import Depends, Header, HTTPException, Request, status
 from jose import ExpiredSignatureError, JWTError, jwt
 from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 
-from app.database import get_db
-from app.models import KnowledgeBase, RefreshToken, User, WidgetKey, _now
-from config import settings
+from app.core.config import settings
+from app.db.models import User, WidgetKey
+from app.db.session import get_db
 
 logger = logging.getLogger(__name__)
 
@@ -292,4 +290,3 @@ def _resolve_widget_key(raw_key: str, request: Request, db: Session) -> WidgetKe
             )
 
     return matched
-

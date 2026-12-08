@@ -13,28 +13,29 @@ Multi-tenant isolation:
   - GET /knowledge-bases filters by owner_id — never calls Qdrant global list
 """
 
+from __future__ import annotations
+
 import logging
 from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Optional
 
-from fastapi import FastAPI
-from slowapi import _rate_limit_exceeded_handler
-from slowapi.errors import RateLimitExceeded
+from app.core.config import PROJECT_ROOT, settings
 
-import app.db.crud as crud
-from app.api.middleware import configure_middleware
-from app.api.routes import api_router
-from app.api.routes.system import mount_static_assets
-from app.core.config import settings
-from app.core.rate_limit import limiter
-from app.db.models import User
-from app.db.session import Base, engine, get_db
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 logger = logging.getLogger(__name__)
+
+_app: Optional[FastAPI] = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize schema and optional seed admin account on startup."""
+    import app.db.crud as crud
+    from app.db.models import User
+    from app.db.session import Base, engine, get_db
+
     logger.info("GlobalChatbot API starting…")
     try:
         Base.metadata.create_all(bind=engine)
@@ -60,6 +61,15 @@ async def lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application instance."""
+    from fastapi import FastAPI
+    from slowapi import _rate_limit_exceeded_handler
+    from slowapi.errors import RateLimitExceeded
+
+    from app.api.middleware import configure_middleware
+    from app.api.routes import api_router
+    from app.api.routes.system import mount_static_assets
+    from app.core.rate_limit import limiter
+
     application = FastAPI(
         title=settings.APP_TITLE,
         version=settings.APP_VERSION,
@@ -78,7 +88,19 @@ def create_app() -> FastAPI:
     return application
 
 
-app = create_app()
+def get_app() -> FastAPI:
+    """Return the singleton FastAPI application, creating it on first access."""
+    global _app
+    if _app is None:
+        _app = create_app()
+    return _app
+
+
+def __getattr__(name: str):
+    """Lazily construct `app` so importing `app.main:main` does not load routes in the reloader parent."""
+    if name == "app":
+        return get_app()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main() -> None:
@@ -94,6 +116,7 @@ def main() -> None:
         host=settings.HOST,
         port=settings.PORT,
         reload=True,
+        reload_dirs=[str(PROJECT_ROOT / "app")],
         log_level="info",
     )
 

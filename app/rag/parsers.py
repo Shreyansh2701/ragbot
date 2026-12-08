@@ -17,7 +17,6 @@ import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-import pandas as pd
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +35,8 @@ def parse_csv(file_path: str, chunk_size: int = 5) -> List[Dict[str, Any]]:
     Returns:
         List of chunk dicts with 'text' and 'metadata'.
     """
+    import pandas as pd
+
     logger.info(f"Parsing CSV: {file_path}")
     df = pd.read_csv(file_path)
     source_name = Path(file_path).name

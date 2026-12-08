@@ -5,11 +5,12 @@ Gracefully handles both online and air-gapped/offline environments.
 """
 
 from __future__ import annotations
-import os
 import logging
-from typing import List, Optional
-from sentence_transformers import SentenceTransformer
+from typing import TYPE_CHECKING, List, Optional
 from app.core.config import settings
+
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,8 @@ def get_model() -> SentenceTransformer:
     """
     global _model
     if _model is None:
+        from sentence_transformers import SentenceTransformer
+
         logger.info(f"Loading embedding model: {settings.EMBEDDING_MODEL}")
         try:
             # First attempt standard load

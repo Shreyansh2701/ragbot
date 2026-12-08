@@ -5,27 +5,17 @@ collection management, upserting, similarity search, and collection listing.
 Supports dynamic, user-selected knowledge bases / collections.
 """
 
+from __future__ import annotations
+
 import logging
 import re
 import uuid
-from typing import Any, Dict, List, Optional
-
-from qdrant_client import QdrantClient
-from qdrant_client.models import (
-    Distance,
-    FieldCondition,
-    Filter,
-    MatchText,
-    MatchValue,
-    PayloadSchemaType,
-    PointIdsList,
-    PointStruct,
-    TextIndexParams,
-    TokenizerType,
-    VectorParams,
-)
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from app.core.config import settings
+
+if TYPE_CHECKING:
+    from qdrant_client import QdrantClient
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +32,8 @@ def get_client() -> QdrantClient:
     """
     global _client
     if _client is None:
+        from qdrant_client import QdrantClient
+
         logger.info(f"Connecting to Qdrant at {settings.QDRANT_URL}")
         kwargs = {"url": settings.QDRANT_URL}
         if settings.QDRANT_API_KEY:
@@ -80,6 +72,14 @@ def ensure_collection(collection_name: Optional[str] = None) -> str:
     Returns:
         The resolved collection name that was ensured.
     """
+    from qdrant_client.models import (
+        Distance,
+        PayloadSchemaType,
+        TextIndexParams,
+        TokenizerType,
+        VectorParams,
+    )
+
     target = sanitize_collection_name(collection_name)
     client = get_client()
     exists = False
@@ -155,6 +155,8 @@ def upsert_chunks(
     Returns:
         Number of points upserted.
     """
+    from qdrant_client.models import PointStruct
+
     target = ensure_collection(collection_name)
     client = get_client()
     
@@ -265,6 +267,8 @@ def search(
     Returns:
         List of result dicts with keys: text, score, metadata.
     """
+    from qdrant_client.models import FieldCondition, Filter, MatchText, MatchValue
+
     target = sanitize_collection_name(collection_name)
     client = get_client()
     
@@ -513,6 +517,14 @@ def delete_file_chunks(collection_name: str, filename: str) -> bool:
     Returns:
         True if the deletion request succeeded, False otherwise.
     """
+    from qdrant_client.models import (
+        FieldCondition,
+        Filter,
+        MatchValue,
+        PayloadSchemaType,
+        PointIdsList,
+    )
+
     target = sanitize_collection_name(collection_name)
     client = get_client()
     try:

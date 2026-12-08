@@ -27,7 +27,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import relationship
 
-from app.database import Base
+from app.db.session import Base
 
 
 def _uuid() -> str:
@@ -172,4 +172,3 @@ class AuditLog(Base):
 # Indexes for common query patterns
 Index("ix_audit_log_user_action", AuditLog.user_id, AuditLog.action)
 Index("ix_kb_owner_name", KnowledgeBase.owner_id, KnowledgeBase.display_name)
-

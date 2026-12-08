@@ -6,14 +6,25 @@ Supports MySQL, PostgreSQL, and SQLite via DATABASE_URL.
 
 from __future__ import annotations
 
+import importlib
 import logging
+
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-from config import settings
+from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+def _is_module_available(module_name: str) -> bool:
+    """Return True if an optional database driver can be imported."""
+    try:
+        importlib.import_module(module_name)
+        return True
+    except ImportError:
+        return False
 
 
 def normalize_database_url(url: str | None) -> str:
@@ -38,32 +49,20 @@ def normalize_database_url(url: str | None) -> str:
 
     # For postgresql:// without an explicit driver (+psycopg or +psycopg2)
     if clean_url.startswith("postgresql://"):
-        try:
-            import psycopg  # noqa: F401
-            # SQLAlchemy 2.0+ default for postgresql:// is psycopg (v3)
-        except ImportError:
-            try:
-                import psycopg2  # noqa: F401
-                clean_url = "postgresql+psycopg2://" + clean_url[len("postgresql://"):]
-            except ImportError:
-                pass
+        # SQLAlchemy 2.0+ default for postgresql:// is psycopg (v3)
+        if not _is_module_available("psycopg") and _is_module_available("psycopg2"):
+            clean_url = "postgresql+psycopg2://" + clean_url[len("postgresql://"):]
 
     # For mysql:// without an explicit driver (+pymysql or +mysqldb)
     elif clean_url.startswith("mysql://"):
-        try:
-            import pymysql  # noqa: F401
+        if _is_module_available("pymysql"):
             # Default to pymysql for pure-Python portability across platforms
             clean_url = "mysql+pymysql://" + clean_url[len("mysql://"):]
-        except ImportError:
-            pass
 
     # For mariadb:// without an explicit driver
     elif clean_url.startswith("mariadb://"):
-        try:
-            import pymysql  # noqa: F401
+        if _is_module_available("pymysql"):
             clean_url = "mariadb+pymysql://" + clean_url[len("mariadb://"):]
-        except ImportError:
-            pass
 
     return clean_url
 
@@ -123,5 +122,3 @@ def get_db():
         yield db
     finally:
         db.close()
-
-

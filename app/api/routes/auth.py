@@ -1,0 +1,131 @@
+"""Authentication endpoints."""
+
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from sqlalchemy.orm import Session
+
+import app.db.crud as crud
+from app.api.dependencies import get_client_ip
+from app.core.config import settings
+from app.core.rate_limit import limiter
+from app.core.security import (
+    REFRESH_COOKIE_NAME,
+    clear_refresh_cookie,
+    create_access_token,
+    create_refresh_jwt,
+    decode_token,
+    get_current_user,
+    set_refresh_cookie,
+    verify_password,
+)
+from app.db.models import User
+from app.db.session import get_db
+from app.schemas import LoginRequest, RegisterRequest, TokenResponse, UserResponse
+
+router = APIRouter(prefix="/auth", tags=["Auth"])
+
+
+@router.post("/register", response_model=TokenResponse)
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+async def register(
+    request: Request,
+    response: Response,
+    body: RegisterRequest,
+    db: Session = Depends(get_db),
+):
+    """Register a new account. Returns an access token; sets refresh cookie."""
+    try:
+        user = crud.create_user(db, body.email, body.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    jti = str(uuid.uuid4())
+    crud.create_refresh_token_row(db, jti, user.id)
+    access = create_access_token(user.id)
+    refresh_jwt = create_refresh_jwt(user.id, jti)
+    set_refresh_cookie(response, refresh_jwt)
+
+    crud.write_audit(db, "REGISTER", user_id=user.id, ip_addr=get_client_ip(request))
+    return TokenResponse(access_token=access)
+
+
+@router.post("/login", response_model=TokenResponse)
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+async def login(
+    request: Request,
+    response: Response,
+    body: LoginRequest,
+    db: Session = Depends(get_db),
+):
+    """Authenticate and return an access token; sets refresh cookie."""
+    user = crud.get_user_by_email(db, body.email)
+    if not user or not user.is_active or not verify_password(body.password, user.hashed_pw):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    jti = str(uuid.uuid4())
+    crud.create_refresh_token_row(db, jti, user.id)
+    access = create_access_token(user.id)
+    refresh_jwt = create_refresh_jwt(user.id, jti)
+    set_refresh_cookie(response, refresh_jwt)
+
+    crud.write_audit(db, "LOGIN", user_id=user.id, ip_addr=get_client_ip(request))
+    return TokenResponse(access_token=access)
+
+
+@router.post("/refresh", response_model=TokenResponse)
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+async def refresh_token(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    """
+    Issue a new access token using the HttpOnly refresh cookie.
+    Rotates the refresh token (old JTI is revoked, new one issued).
+    """
+    gcb_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
+    if not gcb_refresh:
+        raise HTTPException(status_code=401, detail="No refresh token cookie found.")
+
+    payload = decode_token(gcb_refresh, expected_type="refresh")
+    jti = payload.get("jti")
+    if not jti:
+        raise HTTPException(status_code=401, detail="Malformed refresh token.")
+
+    rt = crud.get_valid_refresh_token(db, jti)
+    if not rt:
+        raise HTTPException(status_code=401, detail="Refresh token is invalid or expired.")
+
+    user = crud.get_user_by_id(db, rt.user_id)
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found.")
+
+    # Rotate: revoke old, issue new
+    crud.revoke_refresh_token(db, jti)
+    new_jti = str(uuid.uuid4())
+    crud.create_refresh_token_row(db, new_jti, user.id)
+    access = create_access_token(user.id)
+    new_refresh = create_refresh_jwt(user.id, new_jti)
+    set_refresh_cookie(response, new_refresh)
+
+    return TokenResponse(access_token=access)
+
+
+@router.post("/logout", status_code=204)
+async def logout(
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Revoke all refresh tokens and clear the cookie."""
+    crud.revoke_all_user_refresh_tokens(db, current_user.id)
+    clear_refresh_cookie(response)
+    crud.write_audit(db, "LOGOUT", user_id=current_user.id, ip_addr=get_client_ip(request))
+
+
+@router.get("/me", response_model=UserResponse)
+async def get_me(current_user: User = Depends(get_current_user)):
+    """Return the current user's profile."""
+    return current_user

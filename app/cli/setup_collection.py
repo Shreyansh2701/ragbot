@@ -12,8 +12,8 @@ from __future__ import annotations
 import argparse
 import logging
 from typing import Optional
-from config import settings
-from app.vector_store import get_client
+from app.core.config import settings
+from app.rag.vector_store import get_client
 from qdrant_client.models import VectorParams, Distance
 
 logging.basicConfig(

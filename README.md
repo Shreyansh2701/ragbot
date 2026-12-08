@@ -110,25 +110,28 @@ globalchatbot/
 ├── Dockerfile                   # Multi-stage production non-root container
 ├── docker-compose.yml           # Self-hosted stack (API + local Qdrant)
 ├── requirements.txt             # Pinned production dependencies
-├── pyproject.toml               # Project metadata & Python configuration
-├── config.py                    # Centralized settings & environment loader
+├── pyproject.toml               # Project metadata, packaging, & tool config
 ├── main.py                      # Production FastAPI server entrypoint
-├── test_suite.py                # 16 automated backend unit, privacy, & auth tests
 ├── alembic.ini                  # Alembic database migration config
 ├── alembic/                     # Database migrations
 │   └── versions/                # Migration scripts (users, kbs, widget_keys)
 │
 ├── app/                         # Core Python Application
-│   ├── api.py                   # FastAPI application, middleware, & routes
-│   ├── auth.py                  # JWT, Argon2id, credentials verification & audit logs
-│   ├── db.py                    # SQLAlchemy session and engine management
-│   ├── models.py                # User, KnowledgeBase, WidgetKey ORM models
-│   ├── schemas.py               # Pydantic input models with regex allowlists
-│   ├── embeddings.py            # SentenceTransformers embedding provider
-│   ├── vector_store.py          # Qdrant vector database client
-│   ├── parsers.py               # Document parsers (CSV, PDF, DOCX, TXT)
-│   ├── ingestion.py             # Batch chunking & embedding orchestration
-│   └── rag.py                   # Groq LLM grounded answering engine
+│   ├── main.py                  # FastAPI app factory, lifespan, & Uvicorn runner
+│   ├── core/                    # Config, JWT/Argon2id security, & rate limiting
+│   ├── db/                      # SQLAlchemy session/engine, ORM models, & CRUD
+│   ├── schemas/                 # Pydantic request/response schemas
+│   ├── api/                     # Middleware, shared dependencies, & modular routers
+│   ├── services/                # Business services (quotas, Redis semantic cache)
+│   ├── rag/                     # Parsers, embeddings, Qdrant store, ingestion, & RAG
+│   └── cli/                     # CLI commands (ingest, setup_collection, migrate_legacy)
+│
+├── tests/                       # Automated backend test suite
+│   ├── conftest.py              # Shared in-memory DB & FastAPI client overrides
+│   ├── test_parsers.py          # Document parser tests (CSV, DOCX, TXT)
+│   ├── test_embeddings.py       # SentenceTransformers embedding tests
+│   ├── test_database.py         # Multi-database URL & DDL compilation tests
+│   └── test_security_tenancy.py # Auth, multi-tenant isolation, & widget key tests
 │
 ├── frontend/                    # Modern React 18 SPA
 │   ├── package.json             # Pinned React dependencies
@@ -408,9 +411,9 @@ Public health status (does not expose collection names or counts).
 ## 🧪 Testing & Validation
 
 ### Backend Privacy & Security Tests
-Run the comprehensive 16-test suite:
+Run the automated backend test suite:
 ```bash
-HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python test_suite.py
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python -m unittest discover -s tests -v
 ```
 Coverage includes:
 - Document parser accuracy (CSV, DOCX, TXT)

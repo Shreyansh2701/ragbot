@@ -5,14 +5,16 @@ All multi-tenant isolation logic flows through here.
 
 import json
 import logging
-from datetime import datetime, timezone
+import uuid as _uuid_mod
+from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.auth import hash_password
-from app.models import AuditLog, KnowledgeBase, RefreshToken, User, WidgetKey, _now
+from app.core.config import settings
+from app.core.security import hash_password, normalize_origin
+from app.db.models import AuditLog, KnowledgeBase, RefreshToken, User, WidgetKey, _now
 
 logger = logging.getLogger(__name__)
 
@@ -49,8 +51,6 @@ def create_user(db: Session, email: str, plain_password: str) -> User:
 # ---------------------------------------------------------------------------
 
 def create_refresh_token_row(db: Session, jti: str, user_id: str) -> RefreshToken:
-    from datetime import timedelta
-    from config import settings
     rt = RefreshToken(
         jti=jti,
         user_id=user_id,
@@ -118,7 +118,6 @@ def create_kb(db: Session, owner_id: str, display_name: str) -> KnowledgeBase:
     Create a new KB row. Generates an internal Qdrant collection name: kb_<uuid>.
     Raises ValueError on duplicate name for this owner.
     """
-    import uuid as _uuid_mod
     kb_uuid = str(_uuid_mod.uuid4())
     qdrant_col = f"kb_{kb_uuid.replace('-', '')}"
 
@@ -162,8 +161,11 @@ def create_widget_key(
     label: Optional[str] = None,
     allowed_origins: Optional[List[str]] = None,
 ) -> WidgetKey:
-    from app.auth import normalize_origin
-    clean_origins = [normalize_origin(o) for o in allowed_origins if o and normalize_origin(o)] if allowed_origins else None
+    clean_origins = (
+        [normalize_origin(o) for o in allowed_origins if o and normalize_origin(o)]
+        if allowed_origins
+        else None
+    )
     wk = WidgetKey(
         kb_id=kb_id,
         label=label,
@@ -254,4 +256,3 @@ def delete_file_audit_logs(db: Session, kb_id: str, filename: str) -> int:
     if deleted_count > 0:
         db.commit()
     return deleted_count
-

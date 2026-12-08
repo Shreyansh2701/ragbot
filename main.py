@@ -1,23 +1,12 @@
 #!/usr/bin/env python3
 """
-GlobalChatbot — Entry point.
-Starts the FastAPI server with Uvicorn.
+GlobalChatbot — Root entry point.
+Starts the FastAPI server with Uvicorn via app.main.
 """
 
-import uvicorn
-import logging
-from config import settings
+from app.main import app, main
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
+__all__ = ["app", "main"]
 
 if __name__ == "__main__":
-    uvicorn.run(
-        "app.api:app",
-        host=settings.HOST,
-        port=settings.PORT,
-        reload=True,
-        log_level="info",
-    )
+    main()

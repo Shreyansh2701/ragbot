@@ -7,8 +7,8 @@ All limits are configurable via environment variables.
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.crud import count_kbs_for_user
-from config import settings
+from app.core.config import settings
+from app.db.crud import count_kbs_for_user
 
 
 def check_kb_quota(db: Session, owner_id: str) -> None:

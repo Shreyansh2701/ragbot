@@ -12,8 +12,11 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-# Find and load .env file from project root or parent
-env_path = Path(__file__).resolve().parent / ".env"
+# Resolve repository root (<root>/app/core/config.py -> parents[2])
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+# Find and load .env file from project root
+env_path = PROJECT_ROOT / ".env"
 if env_path.exists():
     load_dotenv(dotenv_path=env_path, override=True)
 else:

@@ -25,7 +25,7 @@ from qdrant_client.models import (
     VectorParams,
 )
 
-from config import settings
+from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 

@@ -10,13 +10,13 @@ import argparse
 import sys
 from pathlib import Path
 
-# Add project root to sys.path
-sys.path.insert(0, str(Path(__file__).parent))
+# Add project root to sys.path when invoked directly as a script
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from app.database import SessionLocal
-from app.models import KnowledgeBase, User
-from app.vector_store import get_client
-from config import settings
+from app.core.config import settings
+from app.db.models import KnowledgeBase, User
+from app.db.session import SessionLocal
+from app.rag.vector_store import get_client
 
 
 def migrate_collections(owner_email: str):

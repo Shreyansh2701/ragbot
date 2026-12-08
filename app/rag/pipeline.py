@@ -9,10 +9,10 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 from groq import Groq
-from config import settings
-from app.cache import get_cached_answer, set_cached_answer
-from app.embeddings import embed_text
-from app.vector_store import search, COMMON_QUERY_STOP_WORDS
+from app.core.config import settings
+from app.rag.embeddings import embed_text
+from app.rag.vector_store import COMMON_QUERY_STOP_WORDS, search
+from app.services.cache import get_cached_answer, set_cached_answer
 
 logger = logging.getLogger(__name__)
 

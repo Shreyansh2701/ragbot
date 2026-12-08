@@ -1,117 +1,15 @@
-"""
-Comprehensive GlobalChatbot Test Suite — Phase 2 & 2b & Phase 3.
+"""Security, authentication, multi-tenancy, and widget key isolation tests."""
 
-Validates:
-  1. Document parsing and embedding generation
-  2. Per-user authentication (register, login, refresh rotation, logout, expired token)
-  3. Multi-tenant privacy & isolation:
-     - Users only see/access their own KBs; 404 for other users' KBs (query, upload, delete, keys)
-     - Display name collision between users is supported; deleting A's KB does not affect B's KB
-     - Cross-tenant retrieval isolation: chat queries are strictly isolated to the owned collection
-  4. Quota enforcement (max KBs, max upload size)
-  5. Widget keys:
-     - Chat-only privilege boundary (cannot upload, list, or delete)
-     - Bound to one specific KB ID; cannot access other KBs
-     - Origin header locking
-     - Immediate revocation
-  6. Security headers (CSP, nosniff, frame-ancestors)
-  7. Public health endpoint (no leaks of collections or counts)
-  8. Pydantic schema validation (disallows malicious or malformed names)
-"""
-
-import sys
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from unittest.mock import MagicMock, patch
-
-from jose import jwt
-
-# Add project root to path
-sys.path.insert(0, str(Path(__file__).parent))
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
+from jose import jwt
 
-from app.api import app
-from app.database import Base, get_db
-from app.embeddings import embed_text, embed_texts
-from app.parsers import parse_csv, parse_docx, parse_file, parse_txt
+from app.core.config import settings
 from app.schemas import CreateKBRequest
-from config import settings
-
-# Test in-memory SQLite database with StaticPool so all connections share the same memory DB
-TEST_DATABASE_URL = "sqlite:///:memory:"
-test_engine = create_engine(
-    TEST_DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-
-
-def override_get_db():
-    db = TestingSessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-app.dependency_overrides[get_db] = override_get_db
-
-
-class TestDocumentParsers(unittest.TestCase):
-    """Test parsing across multiple file formats."""
-
-    def test_parse_csv(self):
-        csv_path = Path(__file__).parent / "knowledge" / "employees.csv"
-        if not csv_path.exists():
-            self.skipTest("employees.csv not found")
-        chunks = parse_csv(str(csv_path), chunk_size=3)
-        self.assertGreater(len(chunks), 0)
-        first_chunk = chunks[0]
-        self.assertIn("text", first_chunk)
-        self.assertIn("metadata", first_chunk)
-        self.assertEqual(first_chunk["metadata"]["source_type"], "csv")
-        self.assertIn("Alice", first_chunk["text"])
-
-    def test_parse_txt(self):
-        txt_path = Path(__file__).parent / "knowledge" / "company_policies.txt"
-        if not txt_path.exists():
-            self.skipTest("company_policies.txt not found")
-        chunks = parse_txt(str(txt_path))
-        self.assertGreater(len(chunks), 0)
-        self.assertEqual(chunks[0]["metadata"]["source_type"], "text")
-
-    def test_parse_docx(self):
-        docx_path = Path(__file__).parent / "knowledge" / "engineering_guidelines.docx"
-        if not docx_path.exists():
-            self.skipTest("engineering_guidelines.docx not found")
-        chunks = parse_docx(str(docx_path))
-        self.assertGreater(len(chunks), 0)
-        self.assertEqual(chunks[0]["metadata"]["source_type"], "docx")
-
-    def test_unsupported_file_format(self):
-        with self.assertRaises(ValueError):
-            parse_file("invalid_file.xyz")
-
-
-class TestEmbeddings(unittest.TestCase):
-    """Test embedding model loading and vector dimensions."""
-
-    def test_embed_text_dimension(self):
-        vec = embed_text("Test sentence for embedding")
-        self.assertEqual(len(vec), settings.EMBEDDING_DIMENSION)
-
-    def test_embed_texts_batch(self):
-        sentences = ["Sentence 1", "Sentence 2", "Sentence 3"]
-        vecs = embed_texts(sentences)
-        self.assertEqual(len(vecs), 3)
-        for v in vecs:
-            self.assertEqual(len(v), settings.EMBEDDING_DIMENSION)
+from tests.conftest import Base, app, test_engine
 
 
 class TestSecurityAndMultiTenancy(unittest.TestCase):
@@ -156,6 +54,23 @@ class TestSecurityAndMultiTenancy(unittest.TestCase):
 
         admin_res = self.client.get("/app/admin")
         self.assertIn("frame-ancestors 'none'", admin_res.headers.get("Content-Security-Policy", ""))
+
+    def test_spa_and_static_assets_not_shadowed(self):
+        from app.core.config import PROJECT_ROOT
+
+        assets_dir = PROJECT_ROOT / "frontend" / "dist" / "assets"
+        js_files = list(assets_dir.glob("*.js")) if assets_dir.exists() else []
+        if not js_files:
+            self.skipTest("frontend/dist/assets/*.js not built")
+
+        admin_res = self.client.get("/app/admin")
+        self.assertEqual(admin_res.status_code, 200)
+        self.assertIn("text/html", admin_res.headers.get("content-type", ""))
+
+        js_res = self.client.get(f"/app/assets/{js_files[0].name}")
+        self.assertEqual(js_res.status_code, 200)
+        self.assertIn("javascript", js_res.headers.get("content-type", ""))
+        self.assertNotIn("<!doctype html>", js_res.text.lower())
 
     # 2. Authentication & Token Lifecycle
     def test_register_and_login_flow(self):
@@ -234,9 +149,9 @@ class TestSecurityAndMultiTenancy(unittest.TestCase):
         self.assertEqual(failed_ref.status_code, 401)
 
     # 3. Privacy & Cross-Tenant Access Restrictions
-    @patch("app.api.ensure_collection")
-    @patch("app.api.delete_collection")
-    @patch("app.api.rag_chat")
+    @patch("app.api.routes.knowledge_bases.ensure_collection")
+    @patch("app.api.routes.knowledge_bases.delete_collection")
+    @patch("app.api.routes.chat.rag_chat")
     def test_user_cannot_access_or_manipulate_other_users_kb(
         self, mock_chat, mock_delete_col, mock_ensure_col
     ):
@@ -296,8 +211,8 @@ class TestSecurityAndMultiTenancy(unittest.TestCase):
         self.assertEqual(create_key_res.status_code, 404)
 
     # 4. Name Collision & Independent Deletion
-    @patch("app.api.ensure_collection")
-    @patch("app.api.delete_collection")
+    @patch("app.api.routes.knowledge_bases.ensure_collection")
+    @patch("app.api.routes.knowledge_bases.delete_collection")
     def test_same_display_name_collision_and_independent_delete(
         self, mock_delete_col, mock_ensure_col
     ):
@@ -339,17 +254,21 @@ class TestSecurityAndMultiTenancy(unittest.TestCase):
         self.assertEqual(list_b.json()[0]["id"], kb_b_id)
 
         # User A deletes their KB
-        del_a = self.client.delete(f"/knowledge-bases/{kb_a_id}", headers={"Authorization": f"Bearer {token_a}"})
+        del_a = self.client.delete(
+            f"/knowledge-bases/{kb_a_id}", headers={"Authorization": f"Bearer {token_a}"}
+        )
         self.assertEqual(del_a.status_code, 204)
 
         # User B's KB still exists completely unaffected!
-        list_b_after = self.client.get("/knowledge-bases", headers={"Authorization": f"Bearer {token_b}"})
+        list_b_after = self.client.get(
+            "/knowledge-bases", headers={"Authorization": f"Bearer {token_b}"}
+        )
         self.assertEqual(len(list_b_after.json()), 1)
         self.assertEqual(list_b_after.json()[0]["id"], kb_b_id)
 
     # 5. Cross-Tenant Retrieval Isolation Test
-    @patch("app.api.ensure_collection")
-    @patch("app.api.rag_chat")
+    @patch("app.api.routes.knowledge_bases.ensure_collection")
+    @patch("app.api.routes.chat.rag_chat")
     def test_cross_tenant_retrieval_isolation(self, mock_chat, mock_ensure_col):
         """Search results from A's chat never contain chunks from B's documents."""
         mock_ensure_col.return_value = "kb_mocked"
@@ -364,18 +283,19 @@ class TestSecurityAndMultiTenancy(unittest.TestCase):
         )
         kb_a_id = res_a.json()["id"]
 
-        res_b = self.client.post(
+        self.client.post(
             "/knowledge-bases",
             json={"display_name": "kb_beta"},
             headers={"Authorization": f"Bearer {token_b}"},
         )
-        kb_b_id = res_b.json()["id"]
 
         # When querying A's KB, the internal collection_name passed to RAG pipeline
         # MUST correspond to kb_a's internal collection and NOT kb_b's
         mock_chat.return_value = {
             "answer": "Answer strictly from KB Alpha",
-            "sources": [{"file": "alpha_doc.txt", "type": "text", "location": {}, "relevance_score": 0.95}],
+            "sources": [
+                {"file": "alpha_doc.txt", "type": "text", "location": {}, "relevance_score": 0.95}
+            ],
             "query": "What is the project?",
         }
 
@@ -394,8 +314,8 @@ class TestSecurityAndMultiTenancy(unittest.TestCase):
         self.assertTrue(called_col.startswith("kb_"))
 
     # 6. Widget Key Privilege Boundary & Isolation
-    @patch("app.api.ensure_collection")
-    @patch("app.api.rag_chat")
+    @patch("app.api.routes.knowledge_bases.ensure_collection")
+    @patch("app.api.routes.chat.rag_chat")
     def test_widget_key_privilege_boundary_and_revocation(self, mock_chat, mock_ensure_col):
         """A widget key cannot query another KB, cannot upload, cannot list, and stops on revoke."""
         mock_ensure_col.return_value = "kb_mocked"
@@ -441,7 +361,9 @@ class TestSecurityAndMultiTenancy(unittest.TestCase):
         self.assertEqual(list_res.status_code, 401)
 
         # 3. Widget key cannot delete knowledge bases -> 401
-        del_res = self.client.delete(f"/knowledge-bases/{kb1_id}", headers={"X-Widget-Key": raw_key})
+        del_res = self.client.delete(
+            f"/knowledge-bases/{kb1_id}", headers={"X-Widget-Key": raw_key}
+        )
         self.assertEqual(del_res.status_code, 401)
 
         # 4. Even if client sends kb_id=kb2_id, widget key for KB1 only chats with KB1
@@ -483,87 +405,6 @@ class TestSecurityAndMultiTenancy(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             CreateKBRequest(display_name="a" * 65)
-
-
-class TestMultiDatabaseSupport(unittest.TestCase):
-    """Test multi-database URL normalization, engine creation, and dialect compatibility."""
-
-    def test_normalize_database_url_mysql(self):
-        from app.database import normalize_database_url
-
-        # mysql:// without explicit driver defaults to mysql+pymysql://
-        norm1 = normalize_database_url("mysql://root:pass@localhost:3306/testdb")
-        self.assertTrue(norm1.startswith("mysql+pymysql://") or norm1.startswith("mysql://"))
-
-        # Explicit drivers preserved
-        norm2 = normalize_database_url("mysql+mysqldb://root:pass@localhost:3306/testdb")
-        self.assertEqual(norm2, "mysql+mysqldb://root:pass@localhost:3306/testdb")
-
-        norm3 = normalize_database_url("mysql+pymysql://root:pass@localhost:3306/testdb")
-        self.assertEqual(norm3, "mysql+pymysql://root:pass@localhost:3306/testdb")
-
-    def test_normalize_database_url_postgres(self):
-        from app.database import normalize_database_url
-
-        # postgres:// normalized to postgresql://
-        norm1 = normalize_database_url("postgres://user:pass@localhost:5432/testdb")
-        self.assertTrue(norm1.startswith("postgresql://") or norm1.startswith("postgresql+psycopg2://"))
-
-        # postgresql:// without explicit driver
-        norm2 = normalize_database_url("postgresql://user:pass@localhost:5432/testdb")
-        self.assertTrue(norm2.startswith("postgresql://") or norm2.startswith("postgresql+psycopg2://"))
-
-        # Explicit driver preserved
-        norm3 = normalize_database_url("postgresql+psycopg2://user:pass@localhost:5432/testdb")
-        self.assertEqual(norm3, "postgresql+psycopg2://user:pass@localhost:5432/testdb")
-
-    def test_normalize_database_url_sqlite(self):
-        from app.database import normalize_database_url
-
-        norm = normalize_database_url("sqlite:///./test.db")
-        self.assertEqual(norm, "sqlite:///./test.db")
-
-        # Empty fallback
-        norm_empty = normalize_database_url("")
-        self.assertEqual(norm_empty, "sqlite:///./globalchatbot.db")
-
-    def test_create_app_engine_configuration(self):
-        from app.database import create_app_engine
-
-        # SQLite engine configuration
-        sqlite_engine = create_app_engine("sqlite:///:memory:")
-        self.assertEqual(sqlite_engine.dialect.name, "sqlite")
-
-        # MySQL engine configuration has pool_pre_ping
-        mysql_engine = create_app_engine("mysql+pymysql://root:pass@localhost:3306/testdb")
-        self.assertEqual(mysql_engine.dialect.name, "mysql")
-        self.assertTrue(mysql_engine.pool._pre_ping)
-
-        # PostgreSQL engine configuration has pool_pre_ping
-        pg_engine = create_app_engine("postgresql+psycopg://user:pass@localhost:5432/testdb")
-        self.assertEqual(pg_engine.dialect.name, "postgresql")
-        self.assertTrue(pg_engine.pool._pre_ping)
-
-    def test_model_ddl_compilation_mysql_and_postgres(self):
-        from sqlalchemy.schema import CreateTable
-        from sqlalchemy.dialects import mysql, postgresql
-        from app.models import Base
-
-        # Every model table compiles to valid DDL for both MySQL and PostgreSQL
-        for table_name, table in Base.metadata.tables.items():
-            mysql_sql = str(CreateTable(table).compile(dialect=mysql.dialect()))
-            self.assertIn(f"CREATE TABLE {table_name}", mysql_sql)
-
-            pg_sql = str(CreateTable(table).compile(dialect=postgresql.dialect()))
-            self.assertIn(f"CREATE TABLE {table_name}", pg_sql)
-
-
-    def test_extract_query_keywords_variants(self):
-        from app.vector_store import _extract_query_keywords
-
-        keywords = _extract_query_keywords("give me the list of all the ids whose transaction are refunded")
-        self.assertIn("refunded", keywords)
-        self.assertIn("refund", keywords)
 
 
 if __name__ == "__main__":

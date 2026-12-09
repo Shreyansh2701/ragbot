@@ -47,6 +47,15 @@ async def chat_endpoint(
             raise HTTPException(status_code=400, detail="kb_id is required.")
         kb = get_owned_kb_or_404(body.kb_id, user, db)
 
+    history_payload = [
+        {
+            "role": "assistant" if item.role == "bot" else item.role,
+            "content": item.content,
+        }
+        for item in body.history
+        if item.content.strip()
+    ]
+
     try:
         result = rag_chat(
             query=body.query,
@@ -54,6 +63,7 @@ async def chat_endpoint(
             # source_filter is applied only within the resolved owned collection
             source_filter=body.source_filter if user else None,
             collection_name=kb.qdrant_col,   # internal name — never from client
+            history=history_payload,
         )
     except Exception as exc:
         logger.error("Chat error for KB %s: %s", kb.id, exc, exc_info=True)

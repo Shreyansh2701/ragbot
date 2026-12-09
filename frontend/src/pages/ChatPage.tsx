@@ -10,9 +10,12 @@ import {
   ChevronDown,
   ChevronUp,
   FileText,
+  Mic,
+  Square,
 } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
 import { ThemeToggle } from '../components/ThemeToggle';
+import { useVoiceInput } from '../hooks/useVoiceInput';
 
 export const ChatPage: React.FC = () => {
   const [kbs, setKbs] = useState<KnowledgeBase[]>([]);
@@ -30,6 +33,11 @@ export const ChatPage: React.FC = () => {
   const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({});
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const chatInputRef = useRef<HTMLTextAreaElement>(null);
+  const voice = useVoiceInput({
+    value: inputQuery,
+    onChange: setInputQuery,
+  });
 
   useEffect(() => {
     const loadKbs = async () => {
@@ -47,8 +55,15 @@ export const ChatPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    messagesEndRef.current?.scrollIntoView?.({ behavior: 'smooth' });
   }, [messages, sending]);
+
+  useEffect(() => {
+    const el = chatInputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
+  }, [inputQuery]);
 
   const handleSendMessage = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -59,7 +74,20 @@ export const ChatPage: React.FC = () => {
       return;
     }
 
+    if (voice.isListening) {
+      voice.stopListening({ abort: true });
+    }
+    voice.clearError();
+
     const queryText = inputQuery.trim();
+    const history = messages
+      .filter((m) => (m.role === 'user' || m.role === 'bot') && m.id !== 'welcome')
+      .slice(-6)
+      .map((m) => ({
+        role: (m.role === 'bot' ? 'assistant' : 'user') as 'user' | 'assistant',
+        content: m.content.slice(0, 4000),
+      }));
+
     setInputQuery('');
 
     const userMessage: ChatMessage = {
@@ -73,7 +101,10 @@ export const ChatPage: React.FC = () => {
     setSending(true);
 
     try {
-      const res = await chatApi.send(queryText, selectedKbId);
+      const res =
+        history.length > 0
+          ? await chatApi.send(queryText, selectedKbId, undefined, history)
+          : await chatApi.send(queryText, selectedKbId);
       const botMessage: ChatMessage = {
         id: String(Date.now() + 1),
         role: 'bot',
@@ -306,19 +337,44 @@ export const ChatPage: React.FC = () => {
 
         {/* Input Bar */}
         <form onSubmit={handleSendMessage} className="border-t border-[#d9d9dd] dark:border-[#2c2c35] bg-white dark:bg-[#1b1b22] p-4">
-          <div className="flex items-center gap-2">
+          {(voice.isListening || voice.error) && (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`mb-2.5 flex items-center gap-2 rounded-[8px] px-3 py-1.5 text-xs ${
+                voice.error
+                  ? 'border border-[#b30000]/30 bg-[#fff5f5] dark:bg-[#b30000]/15 text-[#b30000] dark:text-[#ffad9b]'
+                  : 'border border-[#003c33]/20 bg-[#edfce9] dark:bg-[#003c33] text-[#003c33] dark:text-[#edfce9]'
+              }`}
+            >
+              {voice.isListening && (
+                <span className="h-2 w-2 rounded-full bg-[#ff7759] animate-pulse flex-shrink-0" />
+              )}
+              <span>{voice.error || 'Listening... Speak your question'}</span>
+            </div>
+          )}
+          <div className="flex items-end gap-2">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
               title="Attach document to active knowledge base"
-              className="flex h-11 w-11 items-center justify-center rounded-[30px] border border-[#d9d9dd] dark:border-[#2c2c35] text-[#616161] dark:text-[#93939f] transition-colors hover:border-[#17171c] dark:hover:border-white/50 hover:text-[#17171c] dark:hover:text-white"
+              className="flex h-11 w-11 items-center justify-center rounded-[30px] border border-[#d9d9dd] dark:border-[#2c2c35] text-[#616161] dark:text-[#93939f] transition-colors hover:border-[#17171c] dark:hover:border-white/50 hover:text-[#17171c] dark:hover:text-white flex-shrink-0"
             >
               <Paperclip className="h-4 w-4" />
             </button>
             <textarea
+              ref={chatInputRef}
               rows={1}
               value={inputQuery}
-              onChange={(e) => setInputQuery(e.target.value)}
+              onChange={(e) => {
+                if (voice.isListening) {
+                  voice.stopListening();
+                }
+                if (voice.error) {
+                  voice.clearError();
+                }
+                setInputQuery(e.target.value);
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
@@ -326,12 +382,37 @@ export const ChatPage: React.FC = () => {
                 }
               }}
               placeholder={`Ask anything about ${activeKbName}...`}
-              className="flex-1 resize-none rounded-[4px] border border-[#d9d9dd] dark:border-[#2c2c35] bg-white dark:bg-[#111115] px-4 py-2.5 text-sm text-[#212121] dark:text-white placeholder-[#616161] dark:placeholder-[#93939f] outline-none transition-colors focus:border-[#9b60aa] focus:ring-2 focus:ring-[#4c6ee6]/20 min-h-[44px] max-h-32"
+              className="flex-1 resize-none rounded-[4px] border border-[#d9d9dd] dark:border-[#2c2c35] bg-white dark:bg-[#111115] px-4 py-2.5 text-sm text-[#212121] dark:text-white placeholder-[#616161] dark:placeholder-[#93939f] outline-none transition-colors focus:border-[#9b60aa] focus:ring-2 focus:ring-[#4c6ee6]/20 min-h-[44px] max-h-32 overflow-y-auto"
             />
+            <button
+              type="button"
+              onClick={voice.toggleListening}
+              disabled={sending}
+              aria-label={voice.isListening ? 'Stop voice input' : 'Start voice input'}
+              aria-pressed={voice.isListening}
+              title={
+                voice.isListening
+                  ? 'Stop listening'
+                  : voice.isSupported
+                  ? 'Speak your question'
+                  : 'Voice input is not supported in this browser'
+              }
+              className={`flex h-11 w-11 items-center justify-center rounded-full flex-shrink-0 transition-colors disabled:opacity-40 ${
+                voice.isListening
+                  ? 'bg-[#ff7759] text-white ring-2 ring-[#ff7759]/35 animate-pulse'
+                  : 'border border-[#d9d9dd] dark:border-[#2c2c35] text-[#616161] dark:text-[#93939f] hover:border-[#17171c] dark:hover:border-white/50 hover:text-[#17171c] dark:hover:text-white'
+              } ${!voice.isSupported ? 'opacity-60' : ''}`}
+            >
+              {voice.isListening ? (
+                <Square className="h-4 w-4 fill-current" />
+              ) : (
+                <Mic className="h-4 w-4" />
+              )}
+            </button>
             <button
               type="submit"
               disabled={sending || !inputQuery.trim()}
-              className="flex h-11 w-11 items-center justify-center rounded-full bg-[#17171c] dark:bg-white text-white dark:text-[#17171c] transition-colors hover:bg-[#003c33] dark:hover:bg-[#edfce9] disabled:opacity-40"
+              className="flex h-11 w-11 items-center justify-center rounded-full bg-[#17171c] dark:bg-white text-white dark:text-[#17171c] transition-colors hover:bg-[#003c33] dark:hover:bg-[#edfce9] disabled:opacity-40 flex-shrink-0"
               aria-label="Send message"
             >
               <Send className="h-4 w-4" />

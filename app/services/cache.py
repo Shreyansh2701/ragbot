@@ -41,7 +41,7 @@ _PREFIX = "semcache"
 # Version of the system prompt — bump this when you change SYSTEM_PROMPT in rag.py
 # to automatically invalidate all cached answers from the old prompt.
 _PROMPT_VERSION = hashlib.sha256(
-    os.getenv("PROMPT_VERSION", "v1").encode()
+    os.getenv("PROMPT_VERSION", "v2").encode()
 ).hexdigest()[:12]
 
 # Patterns indicating the answer should NOT be cached
@@ -214,11 +214,11 @@ def get_cached_answer(
         # Limit scan size to prevent latency spikes
         keys_to_scan = list(cached_keys)[: settings.SEMANTIC_CACHE_MAX_SCAN]
 
-        # Pipeline: fetch all embeddings in one round-trip
+        # Pipeline: fetch embeddings and version metadata in one round-trip
         pipe = r.pipeline(transaction=False)
         for k in keys_to_scan:
-            pipe.hget(k, "embedding")
-        raw_embeddings = pipe.execute()
+            pipe.hmget(k, ["embedding", "prompt_version", "model_version"])
+        raw_rows = pipe.execute()
 
         query_vec = np.array(query_embedding, dtype=np.float32)
         query_norm = np.linalg.norm(query_vec)
@@ -228,9 +228,16 @@ def get_cached_answer(
 
         best_score = -1.0
         best_key = None
+        expired_keys = []
+        expected_prompt_ver = _PROMPT_VERSION.encode("utf-8")
+        expected_model_ver = settings.GROQ_MODEL.encode("utf-8")
 
-        for key, raw_emb in zip(keys_to_scan, raw_embeddings):
+        for key, row in zip(keys_to_scan, raw_rows):
+            raw_emb, row_prompt_ver, row_model_ver = row if row else (None, None, None)
             if not raw_emb:
+                expired_keys.append(key)
+                continue
+            if row_prompt_ver != expected_prompt_ver or row_model_ver != expected_model_ver:
                 continue
             cached_vec = _bytes_to_embedding(raw_emb)
             cached_norm = np.linalg.norm(cached_vec)
@@ -240,6 +247,12 @@ def get_cached_answer(
             if score > best_score:
                 best_score = score
                 best_key = key
+
+        if expired_keys:
+            try:
+                r.srem(index_key, *expired_keys)
+            except redis.RedisError:
+                pass
 
         if best_score >= settings.SEMANTIC_CACHE_THRESHOLD and best_key is not None:
             data = r.hgetall(best_key)

@@ -415,6 +415,21 @@
     #gcb-doll-speech.show {
       display: inline-flex;
     }
+    #gcb-doll-speech.listening {
+      border-color: #003c33;
+      background: #003c33;
+    }
+    #gcb-doll-speech.listening::after {
+      border-top-color: #003c33;
+    }
+    #gcb-doll-speech.listening .gcb-speech-dot {
+      background: #ff7759;
+      animation: gcb-dot-pulse 1.2s ease-in-out infinite;
+    }
+    @keyframes gcb-dot-pulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.4); opacity: 0.65; }
+    }
     .gcb-speech-dot {
       width: 6px;
       height: 6px;
@@ -663,10 +678,40 @@
       40% { transform: scale(1); opacity: 1; }
     }
 
+    /* ========== VOICE STATUS ========== */
+    #gcb-voice-status {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 14px;
+      font-size: 12px;
+      line-height: 1.35;
+      border-top: 1px solid #d9d9dd;
+    }
+    #gcb-voice-status.show {
+      display: flex;
+    }
+    #gcb-voice-status.listening {
+      background: #edfce9;
+      color: #003c33;
+    }
+    #gcb-voice-status.error {
+      background: #fff5f5;
+      color: #b30000;
+    }
+    .gcb-voice-status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #ff7759;
+      flex-shrink: 0;
+      animation: gcb-dot-pulse 1.2s ease-in-out infinite;
+    }
+
     /* ========== INPUT ========== */
     #gcb-input-area {
       display: flex;
-      align-items: center;
+      align-items: flex-end;
       padding: 12px 14px;
       border-top: 1px solid #d9d9dd;
       background: #ffffff;
@@ -678,10 +723,12 @@
       border-radius: 8px;
       padding: 9px 14px;
       font-size: 14px;
+      line-height: 1.4;
       outline: none;
       resize: none;
       min-height: 40px;
-      max-height: 80px;
+      max-height: 112px;
+      overflow-y: auto;
       color: #212121;
       background: #ffffff;
       caret-color: #17171c;
@@ -690,6 +737,51 @@
     #gcb-input:focus {
       border-color: #9b60aa;
       box-shadow: 0 0 0 2px rgba(76, 110, 230, 0.16);
+    }
+    #gcb-mic-btn {
+      width: 40px;
+      height: 40px;
+      border-radius: 32px;
+      border: 1px solid #d9d9dd;
+      background: #ffffff;
+      color: #616161;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      transition: background 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s;
+    }
+    #gcb-mic-btn:hover:not(:disabled) {
+      border-color: #17171c;
+      color: #17171c;
+      background: #eeece7;
+    }
+    #gcb-mic-btn:focus-visible {
+      outline: 2px solid #4c6ee6;
+      outline-offset: 2px;
+    }
+    #gcb-mic-btn.listening {
+      background: #ff7759;
+      border-color: #ff7759;
+      color: #ffffff;
+      animation: gcb-mic-pulse 1.5s ease-in-out infinite;
+    }
+    #gcb-mic-btn.listening:hover:not(:disabled) {
+      background: #e55b3c;
+      border-color: #e55b3c;
+      color: #ffffff;
+    }
+    #gcb-mic-btn.unsupported {
+      opacity: 0.55;
+    }
+    #gcb-mic-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+    @keyframes gcb-mic-pulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(255, 119, 89, 0.45); }
+      50% { box-shadow: 0 0 0 6px rgba(255, 119, 89, 0); }
     }
     #gcb-send-btn {
       width: 40px;
@@ -799,6 +891,24 @@
     );
   }
 
+  function createMicIcon(listening) {
+    if (listening) {
+      return createSvgIcon(
+        [["rect", { x: "6", y: "6", width: "12", height: "12", rx: "2", fill: "currentColor" }]],
+        15
+      );
+    }
+    return createSvgIcon(
+      [
+        ["path", { d: "M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" }],
+        ["path", { d: "M19 10v2a7 7 0 0 1-14 0v-2" }],
+        ["line", { x1: "12", y1: "19", x2: "12", y2: "23" }],
+        ["line", { x1: "8", y1: "23", x2: "16", y2: "23" }],
+      ],
+      16
+    );
+  }
+
   function createBotAvatar() {
     const avatar = document.createElement("div");
     avatar.className = "gcb-avatar";
@@ -896,6 +1006,12 @@
   greetRow.appendChild(greetBubble);
   messagesDiv.appendChild(greetRow);
 
+  // Voice status banner (transient, never persisted)
+  const voiceStatusEl = document.createElement("div");
+  voiceStatusEl.id = "gcb-voice-status";
+  voiceStatusEl.setAttribute("role", "status");
+  voiceStatusEl.setAttribute("aria-live", "polite");
+
   // Input Area
   const inputArea = document.createElement("div");
   inputArea.id = "gcb-input-area";
@@ -904,6 +1020,14 @@
   inputEl.id = "gcb-input";
   inputEl.placeholder = "Ask a question...";
   inputEl.rows = 1;
+
+  const micBtn = document.createElement("button");
+  micBtn.id = "gcb-mic-btn";
+  micBtn.type = "button";
+  micBtn.setAttribute("aria-label", "Start voice input");
+  micBtn.setAttribute("aria-pressed", "false");
+  micBtn.title = "Speak your question";
+  micBtn.appendChild(createMicIcon(false));
 
   const sendBtn = document.createElement("button");
   sendBtn.id = "gcb-send-btn";
@@ -916,10 +1040,12 @@
   sendBtn.appendChild(sendSvg);
 
   inputArea.appendChild(inputEl);
+  inputArea.appendChild(micBtn);
   inputArea.appendChild(sendBtn);
 
   chatWindow.appendChild(header);
   chatWindow.appendChild(messagesDiv);
+  chatWindow.appendChild(voiceStatusEl);
   chatWindow.appendChild(inputArea);
 
   // Assemble open layout: doll on left, chat on right
@@ -1046,6 +1172,8 @@
     let idx = 0;
 
     dollContainer.classList.add("speaking");
+    dollSpeech.classList.remove("listening");
+    speechLabel.textContent = "Speaking...";
     dollSpeech.classList.add("show");
 
     function tick() {
@@ -1076,6 +1204,7 @@
     setMouthViseme("smile");
     dollContainer.classList.remove("speaking");
     dollSpeech.classList.remove("show");
+    dollSpeech.classList.remove("listening");
   }
 
   /**
@@ -1229,6 +1358,224 @@
   startBlinking();
 
   // =====================================================================
+  //  SPEECH-TO-TEXT (VOICE INPUT) ENGINE
+  // =====================================================================
+  const SpeechRecognitionCtor =
+    window.SpeechRecognition || window.webkitSpeechRecognition || null;
+
+  if (!SpeechRecognitionCtor) {
+    micBtn.classList.add("unsupported");
+    micBtn.title = "Voice input is not supported in this browser";
+  }
+
+  let recognition = null;
+  let isListening = false;
+  let voiceSessionId = 0;
+  let voiceBaseText = "";
+  let voiceFinalText = "";
+  let voiceStatusTimer = null;
+
+  function resizeInput() {
+    inputEl.style.height = "auto";
+    inputEl.style.height = `${Math.min(inputEl.scrollHeight, 112)}px`;
+  }
+
+  function joinTranscript(base, addition) {
+    if (!addition) return base;
+    if (!base) return addition.replace(/^\s+/, "");
+    if (/\s$/.test(base) || /^\s/.test(addition)) return base + addition;
+    return `${base} ${addition}`;
+  }
+
+  function clearVoiceStatus() {
+    if (voiceStatusTimer) {
+      clearTimeout(voiceStatusTimer);
+      voiceStatusTimer = null;
+    }
+    voiceStatusEl.classList.remove("show", "listening", "error");
+    voiceStatusEl.textContent = "";
+  }
+
+  function showVoiceStatus(message, type) {
+    if (voiceStatusTimer) {
+      clearTimeout(voiceStatusTimer);
+      voiceStatusTimer = null;
+    }
+    voiceStatusEl.textContent = "";
+    voiceStatusEl.classList.remove("listening", "error");
+
+    if (type === "listening") {
+      const pulseDot = document.createElement("span");
+      pulseDot.className = "gcb-voice-status-dot";
+      voiceStatusEl.appendChild(pulseDot);
+    }
+
+    const msgSpan = document.createElement("span");
+    msgSpan.textContent = message;
+    voiceStatusEl.appendChild(msgSpan);
+    voiceStatusEl.classList.add("show", type);
+
+    if (type === "error") {
+      voiceStatusTimer = setTimeout(() => {
+        clearVoiceStatus();
+      }, 4500);
+    }
+  }
+
+  function updateMicUI(listening) {
+    micBtn.classList.toggle("listening", listening);
+    micBtn.setAttribute("aria-pressed", listening ? "true" : "false");
+    micBtn.setAttribute("aria-label", listening ? "Stop voice input" : "Start voice input");
+    micBtn.title = listening ? "Stop listening" : SpeechRecognitionCtor
+      ? "Speak your question"
+      : "Voice input is not supported in this browser";
+    micBtn.textContent = "";
+    micBtn.appendChild(createMicIcon(listening));
+
+    if (listening) {
+      speechLabel.textContent = "Listening...";
+      dollSpeech.classList.add("show", "listening");
+      setMouthViseme("idle");
+    } else if (!currentUtterance) {
+      dollSpeech.classList.remove("show", "listening");
+      speechLabel.textContent = "Speaking...";
+      setMouthViseme("smile");
+    }
+  }
+
+  function stopVoiceInput(options) {
+    const abort = Boolean(options && options.abort);
+    voiceSessionId += 1;
+    isListening = false;
+
+    const activeRec = recognition;
+    recognition = null;
+    if (activeRec) {
+      try {
+        if (abort && typeof activeRec.abort === "function") {
+          activeRec.abort();
+        } else if (typeof activeRec.stop === "function") {
+          activeRec.stop();
+        }
+      } catch (_) {
+        /* ignore stop errors when already inactive */
+      }
+    }
+
+    updateMicUI(false);
+    if (voiceStatusEl.classList.contains("listening")) {
+      clearVoiceStatus();
+    }
+  }
+
+  function mapSpeechError(code) {
+    switch (code) {
+      case "not-allowed":
+      case "service-not-allowed":
+        return "Microphone permission denied. Allow mic access in your browser.";
+      case "audio-capture":
+        return "No microphone found. Check your audio input device.";
+      case "no-speech":
+        return "No speech detected. Please try again.";
+      case "network":
+        return "Speech recognition network error. Please try again.";
+      default:
+        return "Voice input failed. Please try again.";
+    }
+  }
+
+  function startVoiceInput() {
+    if (!SpeechRecognitionCtor) {
+      showVoiceStatus(
+        "Voice input is not supported in this browser. Try Chrome, Edge, or Safari.",
+        "error"
+      );
+      return;
+    }
+
+    stopSpeaking();
+    clearVoiceStatus();
+
+    const sessionId = ++voiceSessionId;
+    voiceBaseText = inputEl.value;
+    voiceFinalText = "";
+
+    const rec = new SpeechRecognitionCtor();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = navigator.language || "en-US";
+
+    rec.onresult = (event) => {
+      if (sessionId !== voiceSessionId) return;
+
+      let interimText = "";
+      const startIndex = typeof event.resultIndex === "number" ? event.resultIndex : 0;
+      for (let i = startIndex; i < event.results.length; i++) {
+        const result = event.results[i];
+        const transcript = result && result[0] ? result[0].transcript : "";
+        if (!transcript) continue;
+        if (result.isFinal) {
+          voiceFinalText = joinTranscript(voiceFinalText, transcript);
+        } else {
+          interimText = joinTranscript(interimText, transcript);
+        }
+      }
+
+      const spoken = joinTranscript(voiceFinalText, interimText);
+      inputEl.value = joinTranscript(voiceBaseText, spoken);
+      resizeInput();
+      inputEl.scrollTop = inputEl.scrollHeight;
+    };
+
+    rec.onerror = (event) => {
+      if (sessionId !== voiceSessionId) return;
+      const errCode = event && event.error ? event.error : "";
+      isListening = false;
+      recognition = null;
+      voiceSessionId += 1;
+      updateMicUI(false);
+      if (voiceStatusEl.classList.contains("listening")) {
+        clearVoiceStatus();
+      }
+      if (errCode !== "aborted") {
+        showVoiceStatus(mapSpeechError(errCode), "error");
+      }
+    };
+
+    rec.onend = () => {
+      if (sessionId !== voiceSessionId) return;
+      isListening = false;
+      recognition = null;
+      voiceSessionId += 1;
+      updateMicUI(false);
+      if (voiceStatusEl.classList.contains("listening")) {
+        clearVoiceStatus();
+      }
+      inputEl.focus();
+    };
+
+    recognition = rec;
+    isListening = true;
+    updateMicUI(true);
+    showVoiceStatus("Listening... Speak your question", "listening");
+
+    try {
+      rec.start();
+    } catch (_) {
+      stopVoiceInput({ abort: true });
+      showVoiceStatus("Could not start microphone. Please try again.", "error");
+    }
+  }
+
+  micBtn.addEventListener("click", () => {
+    if (isListening) {
+      stopVoiceInput();
+    } else {
+      startVoiceInput();
+    }
+  });
+
+  // =====================================================================
   //  SESSION STORAGE — persist chat messages across open/close & navigation
   // =====================================================================
   const STORAGE_KEY = "gcb_chat_messages";
@@ -1304,25 +1651,56 @@
       inputEl.focus();
       scrollToBottom();
     } else {
+      stopVoiceInput({ abort: true });
       stopSpeaking();
     }
   });
 
   closeBtn.addEventListener("click", () => {
     openLayout.classList.remove("open");
+    stopVoiceInput({ abort: true });
     stopSpeaking();
   });
 
   // =====================================================================
   //  SEND MESSAGE
   // =====================================================================
+  function getConversationHistory() {
+    const history = [];
+    const rows = messagesDiv.querySelectorAll(".gcb-msg-row");
+    rows.forEach((row) => {
+      if (row.id === "gcb-typing-indicator") return;
+      const bubble = row.querySelector(".gcb-msg");
+      if (!bubble) return;
+      const text = (bubble.textContent || "").trim();
+      if (!text) return;
+      const isUser = row.classList.contains("user");
+      if (!isUser && (text === "Hello! How can I help you today?" || text.startsWith("Error:"))) {
+        return;
+      }
+      history.push({
+        role: isUser ? "user" : "assistant",
+        content: text.slice(0, 4000),
+      });
+    });
+    return history.slice(-6);
+  }
+
   async function sendMessage() {
     const query = inputEl.value.trim();
     if (!query) return;
 
+    if (isListening) {
+      stopVoiceInput({ abort: true });
+    }
+    clearVoiceStatus();
+
+    const history = getConversationHistory();
     addMessage(query, "user");
     inputEl.value = "";
+    resizeInput();
     sendBtn.disabled = true;
+    micBtn.disabled = true;
 
     // Typing indicator
     const typingRow = document.createElement("div");
@@ -1343,6 +1721,7 @@
     setMouthViseme("idle");
 
     try {
+      const payload = history.length > 0 ? { query, history } : { query };
       const res = await fetch(`${API_URL}/chat`, {
         method: "POST",
         headers: {
@@ -1350,7 +1729,7 @@
           "X-Widget-Key": WIDGET_KEY,
           "X-API-Key": WIDGET_KEY,
         },
-        body: JSON.stringify({ query }),
+        body: JSON.stringify(payload),
       });
 
       const typingEl = shadow.getElementById("gcb-typing-indicator");
@@ -1373,6 +1752,7 @@
       setMouthViseme("smile");
     } finally {
       sendBtn.disabled = false;
+      micBtn.disabled = false;
       inputEl.focus();
     }
   }
@@ -1445,6 +1825,15 @@
   }
 
   sendBtn.addEventListener("click", sendMessage);
+  inputEl.addEventListener("input", () => {
+    if (isListening) {
+      stopVoiceInput();
+    }
+    resizeInput();
+    if (voiceStatusEl.classList.contains("error")) {
+      clearVoiceStatus();
+    }
+  });
   inputEl.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();

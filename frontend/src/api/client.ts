@@ -169,8 +169,18 @@ export const uploadApi = {
   },
 };
 
+export interface ChatHistoryTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
 export const chatApi = {
-  send: (query: string, kbId?: string, source_filter?: string) =>
+  send: (
+    query: string,
+    kbId?: string,
+    source_filter?: string,
+    history?: ChatHistoryTurn[]
+  ) =>
     api.post<{
       answer: string;
       sources: Array<{
@@ -181,6 +191,11 @@ export const chatApi = {
       }>;
       query: string;
       kb_id?: string;
-    }>('/chat', { query, kb_id: kbId, source_filter }),
+    }>('/chat', {
+      query,
+      kb_id: kbId,
+      source_filter,
+      ...(history && history.length > 0 ? { history } : {}),
+    }),
 };
 

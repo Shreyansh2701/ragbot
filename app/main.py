@@ -55,6 +55,14 @@ async def lifespan(app: FastAPI):
     finally:
         db.close()
 
+    # Load the embedding model now so the first user does not wait for it
+    try:
+        from app.rag.embeddings import embed_text
+
+        embed_text("warm up")
+    except Exception as exc:
+        logger.warning("Embedding warm-up failed: %s", exc)
+
     logger.info("Startup complete.")
     yield
 

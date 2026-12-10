@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from app.core.config import settings
@@ -340,19 +341,27 @@ def search(
         lexical_hits: List[Dict[str, Any]] = []
         # Scroll up to min(k, 15) matches per distinct keyword (focus on precision, not flooding)
         scroll_limit_per_kw = min(max(k, 5), 15)
-        for kw in keywords[:5]:  # limit to top 5 distinctive keywords/phrases
+        def _scroll(kw: str):
+            conditions = [FieldCondition(key="text", match=MatchText(text=kw))]
+            if source_filter:
+                conditions.append(
+                    FieldCondition(key="source_file", match=MatchValue(value=source_filter))
+                )
             try:
-                kw_filter_conditions = [FieldCondition(key="text", match=MatchText(text=kw))]
-                if source_filter:
-                    kw_filter_conditions.append(
-                        FieldCondition(key="source_file", match=MatchValue(value=source_filter))
-                    )
                 pts, _ = client.scroll(
                     collection_name=target,
-                    scroll_filter=Filter(must=kw_filter_conditions),
+                    scroll_filter=Filter(must=conditions),
                     limit=scroll_limit_per_kw,
                     with_payload=True,
                 )
+                return pts
+            except Exception as exc:
+                logger.debug(f"Lexical scroll for '{kw}' on '{target}' failed: {exc}")
+                return []
+
+        # Run the keyword lookups (top 5) in parallel; map() keeps keyword order
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            for pts in pool.map(_scroll, keywords[:5]):
                 for pt in pts:
                     p_payload = pt.payload or {}
                     lexical_hits.append({
@@ -362,9 +371,6 @@ def search(
                             key: val for key, val in p_payload.items() if key != "text"
                         },
                     })
-            except Exception as exc:
-                logger.debug(f"Lexical scroll for '{kw}' on '{target}' failed: {exc}")
-                break
 
         if lexical_hits:
             # Reciprocal Rank Fusion (RRF) between Dense Semantic and Lexical hits

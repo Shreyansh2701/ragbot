@@ -4,6 +4,7 @@ import logging
 from typing import Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 import app.db.crud as crud
@@ -56,25 +57,34 @@ async def chat_endpoint(
         if item.content.strip()
     ]
 
+    # Read what we need, then free the DB connection during the slow RAG call
+    kb_id, collection = kb.id, kb.qdrant_col
+    user_id = user.id if user else None
+    widget_key_id = widget_key.id if widget_key else None
+    source_filter = body.source_filter if user else None
+    db.close()
+
     try:
-        result = rag_chat(
+        # rag_chat is blocking, so run it in a worker thread
+        result = await run_in_threadpool(
+            rag_chat,
             query=body.query,
             top_k=body.top_k,
             # source_filter is applied only within the resolved owned collection
-            source_filter=body.source_filter if user else None,
-            collection_name=kb.qdrant_col,   # internal name — never from client
+            source_filter=source_filter,
+            collection_name=collection,   # internal name — never from client
             history=history_payload,
         )
     except Exception as exc:
-        logger.error("Chat error for KB %s: %s", kb.id, exc, exc_info=True)
+        logger.error("Chat error for KB %s: %s", kb_id, exc, exc_info=True)
         raise HTTPException(status_code=500, detail="Chat processing error.")
 
     crud.write_audit(
         db,
         "CHAT",
-        user_id=user.id if user else None,
-        widget_key_id=widget_key.id if widget_key else None,
-        kb_id=kb.id,
+        user_id=user_id,
+        widget_key_id=widget_key_id,
+        kb_id=kb_id,
         ip_addr=get_client_ip(request),
     )
 
@@ -82,5 +92,5 @@ async def chat_endpoint(
         answer=result["answer"],
         sources=[SourceInfo(**s) for s in result.get("sources", [])],
         query=body.query,
-        kb_id=kb.id,
+        kb_id=kb_id,
     )

@@ -219,8 +219,8 @@ def chat(
     """
     # Conservative token budget: Groq free tier allows 8,000 TPM.
     # We reserve 500 for the system prompt and 400 for the answer, leaving
-    # ~7,000 characters for context + any conversation history.
-    _BASE_MAX_CONTEXT_CHARS = 7_000
+    # ~4,500 characters for context + any conversation history.
+    _BASE_MAX_CONTEXT_CHARS = 4_500
 
     active_kb = collection_name or settings.QDRANT_COLLECTION
     recent_history = _normalize_history(history)

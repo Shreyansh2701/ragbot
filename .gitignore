@@ -231,3 +231,5 @@ frontend/dist/
 # GitHub Workflows & Config (local only)
 .github/
 graphify-out/
+test/
+examples/

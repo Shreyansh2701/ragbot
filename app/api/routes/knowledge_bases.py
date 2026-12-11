@@ -97,7 +97,7 @@ async def list_knowledge_bases(
                 kb.id,
                 kb.qdrant_col,
             )
-            invalidate_kb_cache(kb.id)
+            invalidate_kb_cache(kb.qdrant_col)
             crud.delete_kb(db, kb)
             continue
         result.append(
@@ -160,7 +160,7 @@ async def delete_knowledge_base(
     display_name = kb.display_name
 
     # Invalidate semantic cache before deleting the KB
-    invalidate_kb_cache(kb_id)
+    invalidate_kb_cache(qdrant_col)
 
     # Delete DB row first — if Qdrant fails the row is gone and we log the orphan
     crud.delete_kb(db, kb)
@@ -295,7 +295,7 @@ async def upload_file(
 
     # Invalidate semantic cache first — new documents change retrieval context
     if chunk_count:
-        invalidate_kb_cache(kb.id)
+        invalidate_kb_cache(kb.qdrant_col)
 
     size_label = (
         f"{total / (1024 * 1024):.1f} MB"
@@ -417,9 +417,6 @@ async def delete_kb_document(
     """
     kb = get_owned_kb_or_404(kb_id, current_user, db)
 
-    # Invalidate semantic cache for this KB
-    invalidate_kb_cache(kb.id)
-
     # 1. Delete points / chunks from Qdrant collection
     success = delete_file_chunks(kb.qdrant_col, filename)
     if not success:
@@ -429,10 +426,13 @@ async def delete_kb_document(
             detail=f"Failed to delete chunks for '{filename}' from vector store.",
         )
 
-    # 2. Delete audit log entries for this file
+    # 2. Invalidate semantic cache for this KB after Qdrant deletion succeeds
+    invalidate_kb_cache(kb.qdrant_col)
+
+    # 3. Delete audit log entries for this file
     crud.delete_file_audit_logs(db, kb.id, filename)
 
-    # 3. Log document deletion audit
+    # 4. Log document deletion audit
     crud.write_audit(
         db,
         "DOCUMENT_DELETE",

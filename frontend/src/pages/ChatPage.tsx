@@ -16,6 +16,7 @@ import {
 import { BrandMark } from '../components/BrandMark';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { useVoiceInput } from '../hooks/useVoiceInput';
+import { buildChatHistory } from '../utils/chatHistory';
 
 export const ChatPage: React.FC = () => {
   const [kbs, setKbs] = useState<KnowledgeBase[]>([]);
@@ -80,13 +81,7 @@ export const ChatPage: React.FC = () => {
     voice.clearError();
 
     const queryText = inputQuery.trim();
-    const history = messages
-      .filter((m) => (m.role === 'user' || m.role === 'bot') && m.id !== 'welcome')
-      .slice(-6)
-      .map((m) => ({
-        role: (m.role === 'bot' ? 'assistant' : 'user') as 'user' | 'assistant',
-        content: m.content.slice(0, 4000),
-      }));
+    const history = buildChatHistory(messages);
 
     setInputQuery('');
 

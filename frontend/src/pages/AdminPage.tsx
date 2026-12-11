@@ -3,6 +3,7 @@ import { kbApi, uploadApi, widgetKeyApi, chatApi } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { KnowledgeBase, WidgetKey, WidgetKeyCreated, DocItem, ChatMessage } from '../types';
 import { copyToClipboard } from '../utils/clipboard';
+import { buildChatHistory } from '../utils/chatHistory';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { BrandMark } from '../components/BrandMark';
 import { useTheme } from '../context/ThemeContext';
@@ -305,19 +306,7 @@ export const AdminPage: React.FC = () => {
     voice.clearError();
 
     const queryText = inputQuery.trim();
-    const history = chatMessages
-      .filter(
-        (m) =>
-          (m.role === 'user' || m.role === 'bot') &&
-          m.id !== 'welcome' &&
-          !m.content.startsWith('Chat refreshed.') &&
-          !m.content.startsWith('Indexed ')
-      )
-      .slice(-6)
-      .map((m) => ({
-        role: (m.role === 'bot' ? 'assistant' : 'user') as 'user' | 'assistant',
-        content: m.content.slice(0, 4000),
-      }));
+    const history = buildChatHistory(chatMessages);
 
     setInputQuery('');
 

@@ -13,6 +13,7 @@ from app.core.config import settings
 from app.rag.embeddings import embed_texts
 from app.rag.parsers import parse_file
 from app.rag.vector_store import ensure_collection, upsert_chunks
+from app.services.cache import invalidate_kb_cache
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,9 @@ def ingest_file(
 
     # Upsert into Qdrant target collection
     count = upsert_chunks(chunks, embeddings, collection_name=target)
+
+    if count > 0:
+        invalidate_kb_cache(target)
 
     result = {
         "file": display_name,

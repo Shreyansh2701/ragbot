@@ -41,8 +41,48 @@ _PREFIX = "semcache"
 # Version of the system prompt — bump this when you change SYSTEM_PROMPT in rag.py
 # to automatically invalidate all cached answers from the old prompt.
 _PROMPT_VERSION = hashlib.sha256(
-    os.getenv("PROMPT_VERSION", "v2").encode()
+    os.getenv("PROMPT_VERSION", "v4").encode()
 ).hexdigest()[:12]
+
+# Intent/facet groups used to prevent Level 2 semantic cache collisions between
+# distinct intents on the same entity (e.g., "details about Zifi 200" vs
+# "want to buy Zifi 200").
+_INTENT_GROUPS: Dict[str, set] = {
+    "purchase": {
+        "buy", "buying", "purchase", "purchasing", "order", "ordering",
+        "link", "links", "url", "urls", "website", "shop", "store",
+        "cart", "checkout", "available", "availability",
+    },
+    "pricing": {
+        "price", "cost", "mrp", "discount", "rate", "fee", "cheap", "expensive",
+    },
+    "safety": {
+        "side", "effect", "effects", "adverse", "warning", "warnings",
+        "precaution", "precautions", "contraindication", "interaction",
+        "interactions", "allergy", "safe", "safety", "pregnant", "pregnancy",
+        "alcohol", "overdose",
+    },
+    "dosage": {
+        "dose", "dosage", "usage", "use", "uses", "take", "taking", "timing",
+        "frequency", "schedule", "duration", "missed",
+    },
+    "composition": {
+        "composition", "ingredient", "ingredients", "salt", "generic",
+    },
+    "substitutes": {
+        "substitute", "substitutes", "alternative", "alternatives",
+    },
+    "manufacturer": {
+        "manufacturer", "maker", "company", "brand",
+    },
+    "pack": {
+        "pack", "size", "quantity", "strip",
+    },
+    "overview": {
+        "detail", "details", "overview", "info", "information", "about",
+        "describe", "explain",
+    },
+}
 
 # Patterns indicating the answer should NOT be cached
 _REFUSAL_PATTERNS = [
@@ -107,6 +147,30 @@ def normalize_query(query: str) -> str:
     text = re.sub(r"\s+", " ", text)
     text = text.rstrip("?!.")
     return text
+
+
+def _extract_query_intents(normalized_query: str) -> set:
+    """Return the set of explicit intent/facet categories present in a query."""
+    tokens = set(re.findall(r"[a-z]+", normalized_query.lower()))
+    matched = {
+        intent
+        for intent, keywords in _INTENT_GROUPS.items()
+        if tokens & keywords
+    }
+    return matched or {"overview"}
+
+
+def _is_semantically_compatible(query_a: str, query_b: str) -> bool:
+    """
+    Ensure two queries with high embedding similarity do not collide across
+    different user intents (e.g. 'details' vs 'buy') or different numeric specs
+    (e.g. 'Zifi 200' vs 'Zifi 500').
+    """
+    nums_a = set(re.findall(r"\b\d+(?:\.\d+)?\b", query_a))
+    nums_b = set(re.findall(r"\b\d+(?:\.\d+)?\b", query_b))
+    if nums_a != nums_b:
+        return False
+    return _extract_query_intents(query_a) == _extract_query_intents(query_b)
 
 
 def _cache_key(normalized_query: str, kb_id: str) -> str:
@@ -214,10 +278,10 @@ def get_cached_answer(
         # Limit scan size to prevent latency spikes
         keys_to_scan = list(cached_keys)[: settings.SEMANTIC_CACHE_MAX_SCAN]
 
-        # Pipeline: fetch embeddings and version metadata in one round-trip
+        # Pipeline: fetch embeddings, version metadata, and normalized query in one round-trip
         pipe = r.pipeline(transaction=False)
         for k in keys_to_scan:
-            pipe.hmget(k, ["embedding", "prompt_version", "model_version"])
+            pipe.hmget(k, ["embedding", "prompt_version", "model_version", "query_normalized"])
         raw_rows = pipe.execute()
 
         query_vec = np.array(query_embedding, dtype=np.float32)
@@ -233,12 +297,22 @@ def get_cached_answer(
         expected_model_ver = settings.GROQ_MODEL.encode("utf-8")
 
         for key, row in zip(keys_to_scan, raw_rows):
-            raw_emb, row_prompt_ver, row_model_ver = row if row else (None, None, None)
+            if not row:
+                expired_keys.append(key)
+                continue
+            raw_emb = row[0] if len(row) > 0 else None
+            row_prompt_ver = row[1] if len(row) > 1 else None
+            row_model_ver = row[2] if len(row) > 2 else None
+            raw_cached_query = row[3] if len(row) > 3 else None
             if not raw_emb:
                 expired_keys.append(key)
                 continue
             if row_prompt_ver != expected_prompt_ver or row_model_ver != expected_model_ver:
                 continue
+            if raw_cached_query:
+                cached_query = raw_cached_query.decode("utf-8", "ignore")
+                if not _is_semantically_compatible(norm, cached_query):
+                    continue
             cached_vec = _bytes_to_embedding(raw_emb)
             cached_norm = np.linalg.norm(cached_vec)
             if cached_norm == 0:

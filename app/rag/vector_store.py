@@ -12,7 +12,8 @@ import logging
 import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from difflib import SequenceMatcher
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from app.core.config import settings
 
@@ -383,12 +384,13 @@ def search(
             },
         })
 
-    # 2. Hybrid Lexical Search: if query_text has distinct keywords, fetch exact text matches
+    # 2. Hybrid Lexical Search + Fuzzy Keyword Reranking
     if query_text:
         keywords = _extract_query_keywords(query_text)
+        alpha_kws_present = any(re.search(r"[a-zA-Z]", kw) for kw in keywords)
         lexical_hits: List[Dict[str, Any]] = []
-        # Scroll up to min(k, 15) matches per distinct keyword (focus on precision, not flooding)
-        scroll_limit_per_kw = min(max(k, 5), 15)
+        scroll_limit_per_kw = min(max(k * 4, 20), 40)
+
         def _scroll(kw: str):
             conditions = [FieldCondition(key="text", match=MatchText(text=kw))]
             if source_filter:

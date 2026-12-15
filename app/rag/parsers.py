@@ -15,10 +15,27 @@ Each parser returns a list of chunk dictionaries:
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+_CSV_JS_NOISE_RE = re.compile(
+    r"\b(?:var\s+\w+\s*=|document\.getElementById|window\.Sentry|sentryScript)\b"
+)
+_CSV_EMPTY_VALUES = {"", "n/a", "na", "none", "null", "nan"}
+
+
+def _clean_csv_cell(val: Any, drop_noise: bool = False) -> Optional[str]:
+    """Normalize a CSV cell value and optionally filter empty/JS-boilerplate cells."""
+    text = re.sub(r"\s+", " ", str(val)).strip()
+    text = re.sub(r",+\s*$", "", text).strip()
+    if not text:
+        return None
+    if drop_noise and (text.lower() in _CSV_EMPTY_VALUES or _CSV_JS_NOISE_RE.search(text)):
+        return None
+    return text
 
 
 def parse_csv(file_path: str, chunk_size: int = 5) -> List[Dict[str, Any]]:
@@ -26,7 +43,9 @@ def parse_csv(file_path: str, chunk_size: int = 5) -> List[Dict[str, Any]]:
     Parse a CSV file into text chunks.
     
     Each row is converted into key-value text pairs.
-    Rows are grouped into batches of `chunk_size` for semantic coherence.
+    Detailed/wide rows are emitted one row per chunk with one ``Column: Value``
+    pair per line so line-level context compaction and embeddings stay clean.
+    Small/sparse tables are grouped into batches of `chunk_size` rows.
     
     Args:
         file_path: Path to the CSV file.
@@ -56,15 +75,33 @@ def parse_csv(file_path: str, chunk_size: int = 5) -> List[Dict[str, Any]]:
         end_row = min(start_row + effective_chunk_size, len(df))
         batch = df.iloc[start_row:end_row]
         
-        row_texts = []
-        for _, row in batch.iterrows():
-            row_text = " | ".join(
-                f"{col}: {val}" for col, val in row.items()
-                if pd.notna(val)
-            )
-            row_texts.append(row_text)
-        
-        chunk_text = "\n".join(row_texts)
+        if effective_chunk_size == 1:
+            row = batch.iloc[0]
+            field_lines = []
+            for col, val in row.items():
+                if pd.isna(val):
+                    continue
+                cleaned = _clean_csv_cell(val, drop_noise=True)
+                if cleaned is not None:
+                    field_lines.append(f"{col}: {cleaned}")
+            chunk_text = "\n".join(field_lines)
+        else:
+            row_texts = []
+            for _, row in batch.iterrows():
+                pairs = []
+                for col, val in row.items():
+                    if pd.isna(val):
+                        continue
+                    cleaned = _clean_csv_cell(val, drop_noise=False)
+                    if cleaned is not None:
+                        pairs.append(f"{col}: {cleaned}")
+                if pairs:
+                    row_texts.append(" | ".join(pairs))
+            chunk_text = "\n".join(row_texts)
+
+        if not chunk_text.strip():
+            continue
+
         chunk_index = start_row // effective_chunk_size
         
         chunks.append({

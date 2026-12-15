@@ -81,17 +81,18 @@ def parse_csv(file_path: str, chunk_size: int = 5) -> List[Dict[str, Any]]:
     return chunks
 
 
-def parse_pdf(file_path: str, chunk_size: int = 500) -> List[Dict[str, Any]]:
+def parse_pdf(file_path: str, chunk_size: int = 200) -> List[Dict[str, Any]]:
     """
-    Parse a PDF file into text chunks.
-    
-    Supports `pdfplumber` or `pypdf`/`PyPDF2` depending on which is available.
-    Text is extracted page-by-page and chunked into windowed segments.
-    
+    Parse a PDF file into line-preserving text chunks.
+
+    Supports `pdfplumber`, `PyPDF2`, or `pypdf` depending on which is available.
+    Text is extracted page-by-page and grouped by lines up to `chunk_size` words
+    so headings, bullet items, and section boundaries remain intact.
+
     Args:
         file_path: Path to the PDF file.
-        chunk_size: Approximate number of words per chunk.
-        
+        chunk_size: Approximate maximum number of words per chunk.
+
     Returns:
         List of chunk dicts with 'text' and 'metadata'.
     """
@@ -130,22 +131,47 @@ def parse_pdf(file_path: str, chunk_size: int = 500) -> List[Dict[str, Any]]:
                     "No supported PDF library found. Please install 'pdfplumber' or 'pypdf'."
                 )
 
+    def _emit_pdf_chunk(page_num: int, chunk_lines: List[str]) -> None:
+        nonlocal chunk_index
+        chunk_text = "\n".join(chunk_lines).strip()
+        if chunk_text:
+            chunks.append({
+                "text": chunk_text,
+                "metadata": {
+                    "source_file": source_name,
+                    "source_type": "pdf",
+                    "page": page_num,
+                    "chunk_index": chunk_index,
+                },
+            })
+            chunk_index += 1
+
     for page_num, text in pages_text:
-        words = text.split()
-        for start in range(0, len(words), chunk_size):
-            chunk_words = words[start : start + chunk_size]
-            chunk_text = " ".join(chunk_words)
-            if chunk_text.strip():
-                chunks.append({
-                    "text": chunk_text,
-                    "metadata": {
-                        "source_file": source_name,
-                        "source_type": "pdf",
-                        "page": page_num,
-                        "chunk_index": chunk_index,
-                    },
-                })
-                chunk_index += 1
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        current_lines: List[str] = []
+        current_words = 0
+
+        for line in lines:
+            line_words = line.split()
+            if len(line_words) > chunk_size:
+                if current_lines:
+                    _emit_pdf_chunk(page_num, current_lines)
+                    current_lines = []
+                    current_words = 0
+                for start in range(0, len(line_words), chunk_size):
+                    _emit_pdf_chunk(page_num, [" ".join(line_words[start : start + chunk_size])])
+                continue
+
+            if current_lines and current_words + len(line_words) > chunk_size:
+                _emit_pdf_chunk(page_num, current_lines)
+                current_lines = []
+                current_words = 0
+
+            current_lines.append(line)
+            current_words += len(line_words)
+
+        if current_lines:
+            _emit_pdf_chunk(page_num, current_lines)
 
     logger.info(f"PDF parsed: {len(chunks)} chunks from {len(pages_text)} pages")
     return chunks

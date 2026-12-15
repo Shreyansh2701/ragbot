@@ -10,7 +10,11 @@ import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from app.core.config import settings
 from app.rag.embeddings import embed_text
-from app.rag.vector_store import COMMON_QUERY_STOP_WORDS, search
+from app.rag.vector_store import (
+    COMMON_QUERY_STOP_WORDS,
+    _find_fuzzy_keyword_matches,
+    search,
+)
 from app.services.cache import get_cached_answer, set_cached_answer
 
 if TYPE_CHECKING:
@@ -43,6 +47,7 @@ RULES:
 4. Be concise, accurate, and professional.
 5. Do NOT make up information or use external knowledge.
 6. Use prior conversation messages only to understand what product, item, or topic a follow-up question refers to. When answering about a specific item (directly or via a follow-up like "this" or "it"), include details and links ONLY for that item and do NOT mix in unrelated items from other context chunks.
+7. If a product, medication, or entity name in the question has a minor spelling variation or typo (e.g., "ziffi" for "Zifi") that clearly matches an item in the provided context, answer using that matching item from the context and note the exact name from the context.
 """
 
 _QUERY_REWRITE_PROMPT = """Rewrite the user's latest question into a standalone search query for retrieving relevant documents.
@@ -156,6 +161,108 @@ def _contextualize_query(
     return fallback
 
 
+_TABULAR_SOURCE_TYPES = {"csv", "docx_table"}
+
+
+def _format_source_block(index: int, result: Dict[str, Any]) -> str:
+    """Format a single retrieved chunk with its source location header."""
+    metadata = result.get("metadata", {})
+    source = metadata.get("source_file", "unknown")
+
+    location_parts = []
+    if "page" in metadata:
+        location_parts.append(f"page {metadata['page']}")
+    if "rows" in metadata:
+        location_parts.append(f"rows {metadata['rows']}")
+    if "chunk_index" in metadata:
+        location_parts.append(f"chunk {metadata['chunk_index']}")
+
+    location = ", ".join(location_parts) if location_parts else "N/A"
+    return f"[Source {index}: {source} ({location})]\n{result['text']}\n"
+
+
+def _compact_context_by_keywords(
+    results: List[Dict[str, Any]],
+    retrieval_query: str,
+) -> Optional[str]:
+    """
+    Compact oversized contexts by filtering row-level lines in tabular sources
+    while keeping prose chunks intact so multi-line sections are never stripped.
+    """
+    stop_words = COMMON_QUERY_STOP_WORDS | {
+        "transaction", "transactions", "id", "record", "records", "row", "rows",
+        "column", "columns", "data", "file", "item", "items", "me", "out",
+        "approx", "amount", "approximate",
+    }
+    kw_candidates = [
+        w.lower()
+        for w in re.findall(r"\b[a-zA-Z0-9_\-]{3,}\b", retrieval_query)
+        if w.lower() not in stop_words
+    ]
+    expanded_kws: List[str] = []
+    for kw in kw_candidates:
+        expanded_kws.append(kw)
+        if kw.endswith("ed") and len(kw) > 4:
+            expanded_kws.append(kw[:-2])
+            expanded_kws.append(kw[:-1])
+        elif kw.endswith("ing") and len(kw) > 5:
+            expanded_kws.append(kw[:-3])
+        elif kw.endswith("s") and len(kw) > 3:
+            expanded_kws.append(kw[:-1])
+
+    tabular_texts = [
+        res["text"] for res in results
+        if res.get("metadata", {}).get("source_type", "") in _TABULAR_SOURCE_TYPES
+    ]
+    if tabular_texts:
+        joined_tabular = "\n".join(tabular_texts).lower()
+        missing_tabular_kws = [kw for kw in kw_candidates if kw not in joined_tabular]
+        if missing_tabular_kws:
+            expanded_kws.extend(
+                _find_fuzzy_keyword_matches(missing_tabular_kws, tabular_texts)
+            )
+
+    expanded_kws = list(dict.fromkeys(expanded_kws))
+    if not expanded_kws:
+        return None
+
+    kw_regex = re.compile("|".join(re.escape(k) for k in expanded_kws), re.I)
+    compacted_parts: List[str] = []
+    for i, res in enumerate(results, 1):
+        source_type = res.get("metadata", {}).get("source_type", "")
+        if source_type in _TABULAR_SOURCE_TYPES:
+            lines = res["text"].split("\n")
+            matching_lines = [
+                line for line in lines
+                if line.startswith("[Table]") or kw_regex.search(line)
+            ]
+            if matching_lines:
+                compacted_parts.append(f"[Source {i}]\n" + "\n".join(matching_lines))
+        else:
+            compacted_parts.append(_format_source_block(i, res).rstrip())
+
+    return "\n\n".join(compacted_parts) if compacted_parts else None
+
+
+def _truncate_context_to_budget(context: str, max_chars: int) -> str:
+    """Truncate context to `max_chars` at a clean line or word boundary."""
+    if len(context) <= max_chars:
+        return context
+
+    truncated = context[:max_chars]
+    last_nl = truncated.rfind("\n")
+    last_space = truncated.rfind(" ")
+
+    # Prefer a newline near the budget limit; avoid dropping large single-line chunks
+    if last_nl >= max_chars - 400 and last_nl > 0:
+        truncated = truncated[:last_nl]
+    elif last_space > max_chars // 2:
+        truncated = truncated[:last_space]
+
+    # Never leave a dangling [Source N: ...] header with no body text
+    return re.sub(r"\n*\[Source [^\]]+\]\s*$", "", truncated).rstrip()
+
+
 def build_context_prompt(results: List[Dict[str, Any]]) -> str:
     """
     Build a formatted context string from search results.
@@ -166,27 +273,7 @@ def build_context_prompt(results: List[Dict[str, Any]]) -> str:
     Returns:
         Formatted context string with source annotations.
     """
-    context_parts = []
-    for i, result in enumerate(results, 1):
-        metadata = result.get("metadata", {})
-        source = metadata.get("source_file", "unknown")
-        
-        # Build location string based on source type
-        location_parts = []
-        if "page" in metadata:
-            location_parts.append(f"page {metadata['page']}")
-        if "rows" in metadata:
-            location_parts.append(f"rows {metadata['rows']}")
-        if "chunk_index" in metadata:
-            location_parts.append(f"chunk {metadata['chunk_index']}")
-        
-        location = ", ".join(location_parts) if location_parts else "N/A"
-        
-        context_parts.append(
-            f"[Source {i}: {source} ({location})]\n{result['text']}\n"
-        )
-    
-    return "\n".join(context_parts)
+    return "\n".join(_format_source_block(i, result) for i, result in enumerate(results, 1))
 
 
 def chat(
@@ -217,15 +304,14 @@ def chat(
     Returns:
         Dict with keys: answer, sources, query, knowledge_base.
     """
-    # Conservative token budget: Groq free tier allows 8,000 TPM.
-    # We reserve 500 for the system prompt and 400 for the answer, leaving
-    # ~4,500 characters for context + any conversation history.
-    _BASE_MAX_CONTEXT_CHARS = 4_500
+    # Conservative token budget: leave headroom for system prompt, history, and answer,
+    # while fitting multi-page documents (~2,000 tokens). Layer 3 halves on 413 if needed.
+    _BASE_MAX_CONTEXT_CHARS = 8_000
 
     active_kb = collection_name or settings.QDRANT_COLLECTION
     recent_history = _normalize_history(history)
     history_chars = sum(len(m["content"]) for m in recent_history)
-    max_context_chars = max(3_500, _BASE_MAX_CONTEXT_CHARS - min(history_chars, 2_500))
+    max_context_chars = max(5_000, _BASE_MAX_CONTEXT_CHARS - min(history_chars, 2_500))
 
     logger.info(
         "Processing query on knowledge base '%s' (history_turns=%d): %s...",
@@ -291,55 +377,19 @@ def chat(
 
     # -------------------------------------------------------------------------
     # Layer 1 — Keyword compaction (for large contexts from wide CSV/tabular data).
-    # Extracts only lines that contain query-relevant keywords.
+    # Keeps prose chunks intact and filters row-level lines only in tabular data.
     # -------------------------------------------------------------------------
     if len(context) > max_context_chars:
-        stop_words = COMMON_QUERY_STOP_WORDS | {
-            "transaction", "transactions", "id", "record", "records", "row", "rows",
-            "column", "columns", "data", "file", "item", "items", "me", "out",
-            "approx", "amount", "approximate",
-        }
-        kw_candidates = [
-            w.lower()
-            for w in re.findall(r"\b[a-zA-Z0-9_\-]{3,}\b", retrieval_query)
-            if w.lower() not in stop_words
-        ]
-        # Include morphological stem variants
-        expanded_kws = []
-        for kw in kw_candidates:
-            expanded_kws.append(kw)
-            if kw.endswith("ed") and len(kw) > 4:
-                expanded_kws.append(kw[:-2])
-                expanded_kws.append(kw[:-1])
-            elif kw.endswith("ing") and len(kw) > 5:
-                expanded_kws.append(kw[:-3])
-            elif kw.endswith("s") and len(kw) > 3:
-                expanded_kws.append(kw[:-1])
-        expanded_kws = list(dict.fromkeys(expanded_kws))
-
-        if expanded_kws:
-            kw_regex = re.compile("|".join(re.escape(k) for k in expanded_kws), re.I)
-            compacted_parts = []
-            for i, res in enumerate(results, 1):
-                lines = res["text"].split("\n")
-                matching_lines = [line for line in lines if kw_regex.search(line)]
-                if matching_lines:
-                    compacted_parts.append(f"[Source {i}]\n" + "\n".join(matching_lines))
-            if compacted_parts:
-                context = "\n\n".join(compacted_parts)
+        compacted = _compact_context_by_keywords(results, retrieval_query)
+        if compacted:
+            context = compacted
 
     # -------------------------------------------------------------------------
     # Layer 2 — Hard character cap.
-    # Regardless of content type, never send more than max_context_chars to
-    # the LLM.  Truncate at a newline boundary to avoid cutting mid-row.
+    # Never send more than max_context_chars to the LLM.
     # -------------------------------------------------------------------------
     if len(context) > max_context_chars:
-        truncated = context[:max_context_chars]
-        # Walk back to the last newline so we don't cut mid-sentence/mid-row
-        last_nl = truncated.rfind("\n")
-        if last_nl > max_context_chars // 2:
-            truncated = truncated[:last_nl]
-        context = truncated
+        context = _truncate_context_to_budget(context, max_context_chars)
         logger.warning(
             "Context truncated to %d chars to stay within token budget", len(context)
         )
@@ -378,9 +428,7 @@ def chat(
                 "Groq 413 on first attempt — retrying with halved context. Error: %s",
                 exc_str[:200],
             )
-            half = len(context) // 2
-            last_nl = context[:half].rfind("\n")
-            short_ctx = context[: last_nl if last_nl > half // 2 else half]
+            short_ctx = _truncate_context_to_budget(context, max(1, len(context) // 2))
             short_msg = f"Context:\n{short_ctx}\n\nQuestion: {query}"
             answer = _call_groq(short_msg)  # let this bubble up if it fails again
         else:

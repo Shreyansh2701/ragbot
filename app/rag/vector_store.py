@@ -7,6 +7,7 @@ Supports dynamic, user-selected knowledge bases / collections.
 
 from __future__ import annotations
 
+import difflib
 import logging
 import re
 import uuid
@@ -248,54 +249,50 @@ def _extract_query_keywords(query: str) -> List[str]:
     return list(dict.fromkeys(cleaned_phrases + variants))
 
 
-def _score_text_against_keywords(text: str, keywords: List[str]) -> Tuple[float, int, int]:
+def _find_fuzzy_keyword_matches(
+    missing_keywords: List[str],
+    candidate_texts: List[str],
+    max_matches_per_kw: int = 2,
+) -> List[str]:
     """
-    Score how well a chunk matches extracted query keywords, supporting fuzzy
-    matching for misspelled alphabetic terms and weighting alphabetic entity
-    matches higher than bare numeric tokens.
-
-    Returns:
-        Tuple of (total_score, alpha_matches, numeric_matches).
+    Find close spelling matches in `candidate_texts` for query keywords that had
+    zero exact lexical hits (e.g. 'ziffi' -> 'zifi', 'paracetmol' -> 'paracetamol').
     """
-    if not text or not keywords:
-        return 0.0, 0, 0
+    if not missing_keywords or not candidate_texts:
+        return []
 
-    t_lower = text.lower()
-    text_tokens = set(re.findall(r"[a-z0-9]{2,}", t_lower))
+    vocab: set[str] = set()
+    for txt in candidate_texts:
+        for tok in re.findall(r"\b[a-zA-Z][a-zA-Z0-9_\-]{2,}\b", txt):
+            low = tok.lower()
+            if low not in COMMON_QUERY_STOP_WORDS:
+                vocab.add(low)
 
-    alpha_kws = [kw for kw in keywords if re.search(r"[a-zA-Z]", kw)]
-    num_kws = [kw for kw in keywords if not re.search(r"[a-zA-Z]", kw)]
+    if not vocab:
+        return []
 
-    total_score = 0.0
-    alpha_matches = 0
-    num_matches = 0
-
-    for kw in alpha_kws:
+    discovered: List[str] = []
+    for kw in missing_keywords:
         kw_low = kw.lower()
-        if kw_low in t_lower:
-            total_score += 1.0
-            alpha_matches += 1
-        elif len(kw_low) >= 4:
-            # Fuzzy fallback for minor spelling variations (e.g., "ziffi" vs "zifi")
-            best_ratio = 0.0
-            for tok in text_tokens:
-                if abs(len(tok) - len(kw_low)) > 2:
-                    continue
-                if tok[0] != kw_low[0] and len(kw_low) >= 5:
-                    continue
-                ratio = SequenceMatcher(None, kw_low, tok).ratio()
-                if ratio > best_ratio:
-                    best_ratio = ratio
-            if best_ratio >= 0.78:
-                total_score += 0.75 * best_ratio
-                alpha_matches += 1
+        if not any(ch.isalpha() for ch in kw_low) or len(kw_low) < 4:
+            continue
+        scored: List[tuple[float, str]] = []
 
-    for kw in num_kws:
-        if re.search(rf"\b{re.escape(kw)}\b", t_lower):
-            total_score += 0.35
-            num_matches += 1
+        for cand in vocab:
+            if cand == kw_low or abs(len(cand) - len(kw_low)) > 2:
+                continue
+            if len(kw_low) <= 5 and cand[0] != kw_low[0]:
+                continue
+            ratio = difflib.SequenceMatcher(None, kw_low, cand).ratio()
+            if ratio >= 0.80:
+                scored.append((ratio, cand))
 
-    return total_score, alpha_matches, num_matches
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        for _, cand in scored[:max_matches_per_kw]:
+            if cand not in discovered:
+                discovered.append(cand)
+
+    return discovered
 
 
 def search(
@@ -339,8 +336,7 @@ def search(
         logger.warning(f"Error checking existence for collection '{target}': {e}")
 
     k = top_k or settings.TOP_K
-    # Widen dense candidate pool so relevant semantic hits aren't edged out before fusion
-    candidate_k = min(max(k * 3, 15), 50)
+    dense_limit = max(k * 3, 30)
     
     # Build optional metadata filter
     query_filter = None
@@ -356,13 +352,13 @@ def search(
     
     parsed = []
     hits = []
-    # 1. Semantic vector search
+    # 1. Semantic vector search (fetch a wider pool before RRF fusion)
     try:
         if hasattr(client, "query_points"):
             res = client.query_points(
                 collection_name=target,
                 query=query_embedding,
-                limit=candidate_k,
+                limit=dense_limit,
                 query_filter=query_filter,
                 with_payload=True,
             )
@@ -371,7 +367,7 @@ def search(
             hits = client.search(
                 collection_name=target,
                 query_vector=query_embedding,
-                limit=candidate_k,
+                limit=dense_limit,
                 query_filter=query_filter,
             )
     except Exception as e:
@@ -413,27 +409,72 @@ def search(
                 logger.debug(f"Lexical scroll for '{kw}' on '{target}' failed: {exc}")
                 return []
 
-        if keywords:
-            # Run the keyword lookups (top 5) in parallel; map() keeps keyword order
-            with ThreadPoolExecutor(max_workers=5) as pool:
-                for pts in pool.map(_scroll, keywords[:5]):
-                    for pt in pts:
-                        p_payload = pt.payload or {}
-                        lexical_hits.append({
-                            "text": p_payload.get("text", ""),
-                            "score": 1.0,
-                            "metadata": {
-                                key: val for key, val in p_payload.items() if key != "text"
-                            },
-                        })
+        # Run the keyword lookups (top 5) in parallel; map() keeps keyword order
+        target_keywords = keywords[:5]
+        missing_keywords: List[str] = []
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            for kw, pts in zip(target_keywords, pool.map(_scroll, target_keywords)):
+                if not pts:
+                    missing_keywords.append(kw)
+                    continue
+                for pt in pts:
+                    p_payload = pt.payload or {}
+                    lexical_hits.append({
+                        "text": p_payload.get("text", ""),
+                        "score": 1.0,
+                        "metadata": {
+                            key: val for key, val in p_payload.items() if key != "text"
+                        },
+                    })
 
-        if not keywords:
-            return parsed[:k]
+        # Typo / spelling recovery: if an alphabetic keyword had 0 exact matches
+        # (e.g. 'ziffi' instead of 'zifi'), find close spelling matches in the
+        # dense/lexical candidate pool (or a bounded sample) and scroll for them.
+        effective_keywords = list(keywords)
+        if missing_keywords:
+            candidate_texts = [item["text"] for item in parsed] + [
+                item["text"] for item in lexical_hits
+            ]
+            fuzzy_keywords = _find_fuzzy_keyword_matches(missing_keywords, candidate_texts)
+            if not fuzzy_keywords:
+                try:
+                    sample_pts, _ = client.scroll(
+                        collection_name=target,
+                        scroll_filter=query_filter,
+                        limit=150,
+                        with_payload=True,
+                    )
+                    sample_texts = [
+                        (pt.payload or {}).get("text", "") for pt in sample_pts
+                    ]
+                    fuzzy_keywords = _find_fuzzy_keyword_matches(
+                        missing_keywords, sample_texts
+                    )
+                except Exception as exc:
+                    logger.debug(f"Bounded fuzzy sample scroll failed on '{target}': {exc}")
 
-        if lexical_hits or parsed:
-            # Reciprocal Rank Fusion (RRF) between Dense Semantic and Ranked Lexical hits.
-            # Sorting lexical hits by keyword match strength prevents arbitrary Qdrant scroll()
-            # order on common tokens (e.g. "200") from burying actual entity matches.
+            if fuzzy_keywords:
+                logger.info(
+                    "Fuzzy keyword recovery for %s -> %s",
+                    missing_keywords,
+                    fuzzy_keywords,
+                )
+                with ThreadPoolExecutor(max_workers=min(len(fuzzy_keywords), 5)) as pool:
+                    for pts in pool.map(_scroll, fuzzy_keywords):
+                        for pt in pts:
+                            p_payload = pt.payload or {}
+                            lexical_hits.append({
+                                "text": p_payload.get("text", ""),
+                                "score": 1.0,
+                                "metadata": {
+                                    key: val for key, val in p_payload.items() if key != "text"
+                                },
+                            })
+                effective_keywords = list(dict.fromkeys(effective_keywords + fuzzy_keywords))
+
+        if lexical_hits:
+            # Reciprocal Rank Fusion (RRF) between Dense Semantic and Lexical hits
+            # This ensures vector relevance is preserved while rewarding exact/fuzzy entity matches
             rrf_scores: Dict[str, float] = {}
             docs_by_text: Dict[str, Dict[str, Any]] = {}
 
@@ -445,32 +486,24 @@ def search(
                 docs_by_text[t] = item
                 rrf_scores[t] = rrf_scores.get(t, 0.0) + (1.0 / (60.0 + rank))
 
-            # Deduplicate and rank lexical hits by keyword match strength before RRF
-            if lexical_hits:
-                unique_lexical: Dict[str, Dict[str, Any]] = {}
-                for item in lexical_hits:
-                    t = item["text"].strip()
-                    if t and t not in unique_lexical:
-                        unique_lexical[t] = item
+            # Score lexical keyword hits
+            for rank, item in enumerate(lexical_hits, 1):
+                t = item["text"].strip()
+                if not t:
+                    continue
+                if t not in docs_by_text:
+                    docs_by_text[t] = item
+                rrf_scores[t] = rrf_scores.get(t, 0.0) + (1.0 / (60.0 + rank))
 
-                scored_lexical = []
-                for t, item in unique_lexical.items():
-                    kw_score, alpha_m, num_m = _score_text_against_keywords(t, keywords)
-                    scored_lexical.append((kw_score, alpha_m, num_m, t, item))
-                scored_lexical.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-
-                for rank, (kw_score, alpha_m, _num_m, t, item) in enumerate(scored_lexical, 1):
-                    if t not in docs_by_text:
-                        docs_by_text[t] = item
-                    # Reduce RRF boost if query has alphabetic terms and hit only matched numbers
-                    weight = 0.4 if (alpha_kws_present and alpha_m == 0) else 1.2
-                    rrf_scores[t] = rrf_scores.get(t, 0.0) + (weight / (60.0 + rank))
-
-            # Bonus for exact/fuzzy keyword matches across all candidates
-            for t in docs_by_text:
-                kw_score, _alpha_m, _num_m = _score_text_against_keywords(t, keywords)
-                if kw_score > 0:
-                    rrf_scores[t] += 0.08 * kw_score
+            # Bonus for matching keywords, weighting alphabetic entity terms higher
+            # than pure numeric qualifiers (e.g. 'zifi' > '200') so generic numbers
+            # never crowd out the target entity.
+            for t, doc in docs_by_text.items():
+                t_lower = t.lower()
+                for kw in effective_keywords:
+                    if kw.lower() in t_lower:
+                        bonus = 0.06 if any(ch.isalpha() for ch in kw) else 0.02
+                        rrf_scores[t] += bonus
 
             # Sort strictly by fused RRF score descending
             sorted_texts = sorted(rrf_scores.keys(), key=lambda txt: rrf_scores[txt], reverse=True)
@@ -481,10 +514,8 @@ def search(
                 fused.append(doc)
 
             parsed = fused
-    else:
-        parsed = parsed[:k]
-    
-    return parsed
+
+    return parsed[:k]
 
 
 def get_collection_info(collection_name: Optional[str] = None) -> Dict[str, Any]:

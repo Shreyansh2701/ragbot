@@ -12,8 +12,7 @@ import logging
 import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from difflib import SequenceMatcher
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from app.core.config import settings
 
@@ -64,6 +63,30 @@ def sanitize_collection_name(name: Optional[str]) -> str:
     return cleaned if cleaned else settings.QDRANT_COLLECTION
 
 
+def _collection_exists(client: QdrantClient, target: str) -> bool:
+    """Check whether `target` exists using modern or legacy Qdrant client APIs."""
+    if hasattr(client, "collection_exists"):
+        return client.collection_exists(target)
+    collections = [c.name for c in client.get_collections().collections]
+    return target in collections
+
+
+def _points_to_docs(
+    points: Any,
+    fixed_score: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Convert Qdrant scored points or scrolled records into standard search dicts."""
+    docs: List[Dict[str, Any]] = []
+    for pt in points:
+        payload = pt.payload or {}
+        docs.append({
+            "text": payload.get("text", ""),
+            "score": fixed_score if fixed_score is not None else pt.score,
+            "metadata": {k: v for k, v in payload.items() if k != "text"},
+        })
+    return docs
+
+
 def ensure_collection(collection_name: Optional[str] = None) -> str:
     """
     Create the Qdrant collection if it doesn't already exist.
@@ -87,11 +110,7 @@ def ensure_collection(collection_name: Optional[str] = None) -> str:
     client = get_client()
     exists = False
     try:
-        if hasattr(client, "collection_exists"):
-            exists = client.collection_exists(target)
-        else:
-            collections = [c.name for c in client.get_collections().collections]
-            exists = target in collections
+        exists = _collection_exists(client, target)
     except Exception as e:
         logger.warning(f"Error checking if collection '{target}' exists: {e}")
         exists = False
@@ -323,13 +342,7 @@ def search(
     
     # Check if collection exists first to prevent 404 errors on fresh/empty KBs
     try:
-        exists = False
-        if hasattr(client, "collection_exists"):
-            exists = client.collection_exists(target)
-        else:
-            collections = [c.name for c in client.get_collections().collections]
-            exists = target in collections
-        if not exists:
+        if not _collection_exists(client, target):
             logger.warning(f"Collection '{target}' does not exist in vector store.")
             return []
     except Exception as e:
@@ -374,23 +387,17 @@ def search(
         logger.error(f"Search failed in collection '{target}': {e}")
         return []
         
-    for hit in hits:
-        payload = hit.payload or {}
-        parsed.append({
-            "text": payload.get("text", ""),
-            "score": hit.score,
-            "metadata": {
-                key: val for key, val in payload.items() if key != "text"
-            },
-        })
+    parsed = _points_to_docs(hits)
 
-    # 2. Hybrid Lexical Search + Fuzzy Keyword Reranking
+    # 2. Hybrid Lexical Search: if query_text has distinct keywords, fetch exact text matches
     if query_text:
         keywords = _extract_query_keywords(query_text)
-        alpha_kws_present = any(re.search(r"[a-zA-Z]", kw) for kw in keywords)
-        lexical_hits: List[Dict[str, Any]] = []
-        scroll_limit_per_kw = min(max(k * 4, 20), 40)
+        if not keywords:
+            return parsed[:k]
 
+        lexical_hits: List[Dict[str, Any]] = []
+        # Scroll up to min(k, 15) matches per distinct keyword (focus on precision, not flooding)
+        scroll_limit_per_kw = min(max(k, 5), 15)
         def _scroll(kw: str):
             conditions = [FieldCondition(key="text", match=MatchText(text=kw))]
             if source_filter:
@@ -417,15 +424,7 @@ def search(
                 if not pts:
                     missing_keywords.append(kw)
                     continue
-                for pt in pts:
-                    p_payload = pt.payload or {}
-                    lexical_hits.append({
-                        "text": p_payload.get("text", ""),
-                        "score": 1.0,
-                        "metadata": {
-                            key: val for key, val in p_payload.items() if key != "text"
-                        },
-                    })
+                lexical_hits.extend(_points_to_docs(pts, fixed_score=1.0))
 
         # Typo / spelling recovery: if an alphabetic keyword had 0 exact matches
         # (e.g. 'ziffi' instead of 'zifi'), find close spelling matches in the
@@ -461,15 +460,7 @@ def search(
                 )
                 with ThreadPoolExecutor(max_workers=min(len(fuzzy_keywords), 5)) as pool:
                     for pts in pool.map(_scroll, fuzzy_keywords):
-                        for pt in pts:
-                            p_payload = pt.payload or {}
-                            lexical_hits.append({
-                                "text": p_payload.get("text", ""),
-                                "score": 1.0,
-                                "metadata": {
-                                    key: val for key, val in p_payload.items() if key != "text"
-                                },
-                            })
+                        lexical_hits.extend(_points_to_docs(pts, fixed_score=1.0))
                 effective_keywords = list(dict.fromkeys(effective_keywords + fuzzy_keywords))
 
         if lexical_hits:
@@ -498,7 +489,7 @@ def search(
             # Bonus for matching keywords, weighting alphabetic entity terms higher
             # than pure numeric qualifiers (e.g. 'zifi' > '200') so generic numbers
             # never crowd out the target entity.
-            for t, doc in docs_by_text.items():
+            for t in docs_by_text:
                 t_lower = t.lower()
                 for kw in effective_keywords:
                     if kw.lower() in t_lower:
@@ -542,36 +533,6 @@ def get_collection_info(collection_name: Optional[str] = None) -> Dict[str, Any]
         return {"name": target, "error": str(e)}
 
 
-def list_collections() -> List[Dict[str, Any]]:
-    """
-    List all available collections/knowledge bases in Qdrant with basic statistics.
-    
-    Returns:
-        List of dictionaries with name and points_count for each collection.
-    """
-    client = get_client()
-    try:
-        collections_resp = client.get_collections()
-        result = []
-        for c in collections_resp.collections:
-            info = None
-            try:
-                info = client.get_collection(c.name)
-            except Exception:
-                pass
-            points_count = 0
-            if info:
-                points_count = getattr(info, "points_count", getattr(info, "vectors_count", 0)) or 0
-            result.append({
-                "name": c.name,
-                "points_count": points_count,
-            })
-        return result
-    except Exception as e:
-        logger.error(f"Error listing collections: {e}")
-        return [{"name": settings.QDRANT_COLLECTION, "points_count": 0, "error": str(e)}]
-
-
 def collection_exists(collection_name: str) -> bool:
     """
     Check whether a Qdrant collection exists.
@@ -585,10 +546,7 @@ def collection_exists(collection_name: str) -> bool:
     target = sanitize_collection_name(collection_name)
     client = get_client()
     try:
-        if hasattr(client, "collection_exists"):
-            return client.collection_exists(target)
-        collections = [c.name for c in client.get_collections().collections]
-        return target in collections
+        return _collection_exists(client, target)
     except Exception as e:
         logger.error(f"Error checking if collection '{target}' exists: {e}")
         return False

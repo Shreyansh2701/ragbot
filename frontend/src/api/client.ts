@@ -140,15 +140,15 @@ export const kbApi = {
   create: (display_name: string) =>
     api.post<KnowledgeBase>('/knowledge-bases', { display_name }),
   delete: (id: string) => api.delete(`/knowledge-bases/${id}`),
-  listDocuments: (kbId: string) =>
-    api.get<DocItem[]>(`/knowledge-bases/${kbId}/documents`),
+  listDocuments: (kbId: string, signal?: AbortSignal) =>
+    api.get<DocItem[]>(`/knowledge-bases/${kbId}/documents`, { signal }),
   deleteDocument: (kbId: string, filename: string) =>
     api.delete(`/knowledge-bases/${kbId}/documents/${encodeURIComponent(filename)}`),
 };
 
 export const widgetKeyApi = {
-  list: (kbId: string) =>
-    api.get<WidgetKey[]>(`/knowledge-bases/${kbId}/widget-keys`),
+  list: (kbId: string, signal?: AbortSignal) =>
+    api.get<WidgetKey[]>(`/knowledge-bases/${kbId}/widget-keys`, { signal }),
   create: (kbId: string, label?: string, allowed_origins?: string[]) =>
     api.post<WidgetKeyCreated>(`/knowledge-bases/${kbId}/widget-keys`, {
       label,

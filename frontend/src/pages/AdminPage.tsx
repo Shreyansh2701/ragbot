@@ -55,10 +55,13 @@ export const AdminPage: React.FC = () => {
 
   // Documents state
   const [documents, setDocuments] = useState<DocItem[]>([]);
+  const [loadingDocs, setLoadingDocs] = useState(false);
   const [deletingDoc, setDeletingDoc] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const docsAbortRef = useRef<AbortController | null>(null);
+  const keysAbortRef = useRef<AbortController | null>(null);
 
   // Widget keys state
   const [widgetKeys, setWidgetKeys] = useState<WidgetKey[]>([]);
@@ -109,21 +112,44 @@ export const AdminPage: React.FC = () => {
 
   // Fetch Documents for selected KB
   const fetchDocuments = async (kbId: string) => {
+    docsAbortRef.current?.abort();
+    const controller = new AbortController();
+    docsAbortRef.current = controller;
+    setLoadingDocs(true);
     try {
-      const res = await kbApi.listDocuments(kbId);
-      setDocuments(res.data || []);
-    } catch {
-      setDocuments([]);
+      const res = await kbApi.listDocuments(kbId, controller.signal);
+      if (docsAbortRef.current === controller) {
+        setDocuments(res.data || []);
+      }
+    } catch (err: unknown) {
+      const e = err as { name?: string; code?: string };
+      if (e?.name === 'CanceledError' || e?.code === 'ERR_CANCELED') return;
+      if (docsAbortRef.current === controller) {
+        setDocuments([]);
+      }
+    } finally {
+      if (docsAbortRef.current === controller) {
+        setLoadingDocs(false);
+      }
     }
   };
 
   // Fetch Widget Keys
   const fetchWidgetKeys = async (kbId: string) => {
+    keysAbortRef.current?.abort();
+    const controller = new AbortController();
+    keysAbortRef.current = controller;
     try {
-      const res = await widgetKeyApi.list(kbId);
-      setWidgetKeys(res.data);
-    } catch {
-      setWidgetKeys([]);
+      const res = await widgetKeyApi.list(kbId, controller.signal);
+      if (keysAbortRef.current === controller) {
+        setWidgetKeys(res.data);
+      }
+    } catch (err: unknown) {
+      const e = err as { name?: string; code?: string };
+      if (e?.name === 'CanceledError' || e?.code === 'ERR_CANCELED') return;
+      if (keysAbortRef.current === controller) {
+        setWidgetKeys([]);
+      }
     }
   };
 
@@ -134,6 +160,8 @@ export const AdminPage: React.FC = () => {
   useEffect(() => {
     setCreatedRawKey(null);
     if (selectedKb) {
+      setDocuments([]);
+      setWidgetKeys([]);
       fetchDocuments(selectedKb.id);
       fetchWidgetKeys(selectedKb.id);
       setChatMessages([
@@ -144,9 +172,14 @@ export const AdminPage: React.FC = () => {
           timestamp: 'Just now',
         },
       ]);
+      return () => {
+        docsAbortRef.current?.abort();
+        keysAbortRef.current?.abort();
+      };
     } else {
       setDocuments([]);
       setWidgetKeys([]);
+      setLoadingDocs(false);
     }
   }, [selectedKb?.id]);
 
@@ -818,7 +851,11 @@ console.log(data.answer);`;
               </div>
 
               <div className="divide-y divide-[#e5e7eb] dark:divide-[#2c2c35] max-h-64 sm:max-h-72 overflow-y-auto">
-                {documents.length === 0 ? (
+                {loadingDocs ? (
+                  <div className="p-8 text-center text-sm text-[#616161] dark:text-[#93939f] animate-pulse">
+                    Loading documents...
+                  </div>
+                ) : documents.length === 0 ? (
                   <div className="p-8 text-center text-sm text-[#616161] dark:text-[#93939f]">
                     No documents uploaded yet. Drag and drop a file above to index chunks into this knowledge base.
                   </div>

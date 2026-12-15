@@ -6,7 +6,7 @@ import logging
 import re
 import tempfile
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -319,6 +319,106 @@ async def upload_file(
     )
 
 
+def _get_qdrant_file_counts(
+    collection_name: str,
+    expected_files: Optional[Dict[str, int]] = None,
+) -> Dict[str, int]:
+    """
+    Return per-file chunk counts for a collection without downloading chunk text.
+
+    Uses collection metadata (`points_count == 0`), server-side `facet` on
+    `source_file`, or `count` verification against `expected_files` before
+    falling back to a metadata-only scroll (`with_payload=["source_file", "source"]`).
+    """
+    from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+    client = get_client()
+
+    total_points: Optional[int] = None
+    try:
+        info = client.get_collection(collection_name)
+        raw_total = getattr(info, "points_count", getattr(info, "vectors_count", None))
+        if isinstance(raw_total, int):
+            total_points = raw_total
+            if total_points == 0:
+                return {}
+    except Exception as exc:
+        logger.debug("get_collection failed for '%s': %s", collection_name, exc)
+
+    # Fast path 1: 1-RPC server-side facet on keyword-indexed 'source_file'
+    if hasattr(client, "facet"):
+        try:
+            facet_res = client.facet(
+                collection_name=collection_name,
+                key="source_file",
+                limit=1000,
+                exact=True,
+            )
+            counts = {
+                hit.value: int(hit.count)
+                for hit in getattr(facet_res, "hits", [])
+                if isinstance(getattr(hit, "value", None), str)
+                and isinstance(getattr(hit, "count", None), int)
+                and hit.count > 0
+            }
+            if counts and len(counts) < 1000 and (
+                total_points is None or sum(counts.values()) == total_points
+            ):
+                return counts
+        except Exception as exc:
+            logger.debug("Facet file-count failed for '%s': %s", collection_name, exc)
+
+    # Fast path 2: verify audit-logged filenames with lightweight exact count queries
+    if (
+        expected_files
+        and total_points is not None
+        and len(expected_files) <= 10
+        and sum(expected_files.values()) == total_points
+    ):
+        try:
+            verified: Dict[str, int] = {}
+            for fn in expected_files:
+                cnt_res = client.count(
+                    collection_name=collection_name,
+                    count_filter=Filter(
+                        should=[
+                            FieldCondition(key="source_file", match=MatchValue(value=fn)),
+                            FieldCondition(key="source", match=MatchValue(value=fn)),
+                        ]
+                    ),
+                    exact=True,
+                )
+                raw_cnt = getattr(cnt_res, "count", 0)
+                cnt = int(raw_cnt) if isinstance(raw_cnt, int) else 0
+                if cnt > 0:
+                    verified[fn] = cnt
+            if sum(verified.values()) == total_points:
+                return verified
+        except Exception as exc:
+            logger.debug("Count verification failed for '%s': %s", collection_name, exc)
+
+    # Fallback: scroll only filename fields in large batches (never chunk 'text')
+    counts: Dict[str, int] = {}
+    offset = None
+    while True:
+        records, next_offset = client.scroll(
+            collection_name=collection_name,
+            limit=1000,
+            offset=offset,
+            with_payload=["source_file", "source"],
+            with_vectors=False,
+        )
+        for rec in records:
+            payload = rec.payload or {}
+            fn = payload.get("source_file") or payload.get("source")
+            if fn:
+                counts[fn] = counts.get(fn, 0) + 1
+        if next_offset is None or not records:
+            break
+        offset = next_offset
+    return counts
+
+
 @router.get("/knowledge-bases/{kb_id}/documents", tags=["Knowledge Base"])
 async def list_kb_documents(
     kb_id: str,
@@ -335,6 +435,7 @@ async def list_kb_documents(
     )
     docs = []
     seen = set()
+    expected_files: Dict[str, int] = {}
     for log in logs:
         if log.extra:
             try:
@@ -342,41 +443,34 @@ async def list_kb_documents(
                 fn = data.get("filename")
                 if fn and fn not in seen:
                     seen.add(fn)
+                    chunks = int(data.get("chunks", 1) or 0)
+                    expected_files[fn] = chunks
                     docs.append(
                         {
                             "filename": fn,
                             "status": "Indexed",
                             "added": log.created_at.strftime("%b %d, %Y"),
                             "size": data.get("size", "1.2 MB"),
-                            "chunks": data.get("chunks", 1),
+                            "chunks": chunks,
                         }
                     )
             except Exception:
                 pass
 
-    # Discover distinct files and real chunk counts directly from Qdrant
-    qdrant_file_counts = {}
+    kb_log_id = kb.id
+    qdrant_col = kb.qdrant_col
+    db.close()
+
+    # Discover distinct files and real chunk counts without transferring chunk text
+    qdrant_file_counts: Dict[str, int] = {}
     try:
-        client = get_client()
-        offset = None
-        while True:
-            records, next_offset = client.scroll(
-                collection_name=kb.qdrant_col,
-                limit=100,
-                offset=offset,
-                with_payload=True,
-                with_vectors=False,
-            )
-            for rec in records:
-                p = rec.payload or {}
-                fn = p.get("source_file") or p.get("source")
-                if fn:
-                    qdrant_file_counts[fn] = qdrant_file_counts.get(fn, 0) + 1
-            if next_offset is None or not records:
-                break
-            offset = next_offset
+        qdrant_file_counts = await run_in_threadpool(
+            _get_qdrant_file_counts,
+            qdrant_col,
+            expected_files or None,
+        )
     except Exception as exc:
-        logger.debug("Could not scroll Qdrant points for KB %s: %s", kb.id, exc)
+        logger.debug("Could not count Qdrant files for KB %s: %s", kb_log_id, exc)
 
     # Sync chunk counts for audit-logged docs with real points in Qdrant
     for doc in docs:

@@ -13,7 +13,6 @@ from pathlib import Path
 # Add project root to sys.path when invoked directly as a script
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from app.core.config import settings
 from app.db.models import KnowledgeBase, User
 from app.db.session import SessionLocal
 from app.rag.vector_store import get_client

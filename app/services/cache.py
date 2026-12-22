@@ -87,6 +87,7 @@ _INTENT_GROUPS: Dict[str, set] = {
 # Patterns indicating the answer should NOT be cached
 _REFUSAL_PATTERNS = [
     "i don't have enough information",
+    "i couldn't find this in your documents",
     "i cannot answer",
     "chat processing error",
 ]
@@ -173,18 +174,23 @@ def _is_semantically_compatible(query_a: str, query_b: str) -> bool:
     return _extract_query_intents(query_a) == _extract_query_intents(query_b)
 
 
-def _cache_key(normalized_query: str, kb_id: str) -> str:
+def _cache_key(normalized_query: str, kb_id: str, tenant_id: Optional[str] = None) -> str:
     """
-    SHA-256 hash scoped to (query, kb_id, prompt_version, model_version).
+    SHA-256 hash scoped to (tenant_id, query, kb_id, prompt_version, model_version).
     Returns the full Redis key string.
     """
-    composite = f"{kb_id}:{_PROMPT_VERSION}:{settings.GROQ_MODEL}:{normalized_query}"
+    scope = f"{tenant_id}:{kb_id}" if tenant_id else kb_id
+    composite = f"{scope}:{_PROMPT_VERSION}:{settings.GROQ_MODEL}:{normalized_query}"
     h = hashlib.sha256(composite.encode("utf-8")).hexdigest()
+    if tenant_id:
+        return f"{_PREFIX}:exact:{tenant_id}:{kb_id}:{h}"
     return f"{_PREFIX}:exact:{kb_id}:{h}"
 
 
-def _index_key(kb_id: str) -> str:
-    """Redis Set key that tracks all cache entry keys for a given KB."""
+def _index_key(kb_id: str, tenant_id: Optional[str] = None) -> str:
+    """Redis Set key that tracks all cache entry keys for a given (tenant, KB)."""
+    if tenant_id:
+        return f"{_PREFIX}:index:{tenant_id}:{kb_id}"
     return f"{_PREFIX}:index:{kb_id}"
 
 
@@ -242,12 +248,13 @@ def get_cached_answer(
     query: str,
     query_embedding: List[float],
     kb_id: str,
+    tenant_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Look up a cached answer using the two-level strategy.
 
     Level 1: Exact SHA-256 match on normalized query.
-    Level 2: Cosine similarity scan over cached embeddings for this KB.
+    Level 2: Cosine similarity scan over cached embeddings for this (tenant, KB).
 
     Returns:
         Dict with keys (answer, sources, query, knowledge_base, cache_hit_type)
@@ -259,7 +266,7 @@ def get_cached_answer(
     try:
         r = _get_client()
         norm = normalize_query(query)
-        exact_key = _cache_key(norm, kb_id)
+        exact_key = _cache_key(norm, kb_id, tenant_id=tenant_id)
 
         # --- Level 1: Exact Match ---
         data = r.hgetall(exact_key)
@@ -269,7 +276,7 @@ def get_cached_answer(
             return _deserialize_entry(data, hit_type="exact")
 
         # --- Level 2: Semantic Similarity Scan ---
-        index_key = _index_key(kb_id)
+        index_key = _index_key(kb_id, tenant_id=tenant_id)
         cached_keys = r.smembers(index_key)
         if not cached_keys:
             r.incr(_misses_key())
@@ -357,6 +364,7 @@ def set_cached_answer(
     answer: str,
     sources: List[Dict[str, Any]],
     doc_version: Optional[str] = None,
+    tenant_id: Optional[str] = None,
 ) -> bool:
     """
     Write a new answer to the cache.
@@ -374,8 +382,8 @@ def set_cached_answer(
     try:
         r = _get_client()
         norm = normalize_query(query)
-        exact_key = _cache_key(norm, kb_id)
-        index_key = _index_key(kb_id)
+        exact_key = _cache_key(norm, kb_id, tenant_id=tenant_id)
+        index_key = _index_key(kb_id, tenant_id=tenant_id)
 
         entry: Dict[str, bytes] = {
             "answer": answer.encode("utf-8"),
@@ -387,6 +395,8 @@ def set_cached_answer(
             "prompt_version": _PROMPT_VERSION.encode("utf-8"),
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ").encode("utf-8"),
         }
+        if tenant_id:
+            entry["tenant_id"] = tenant_id.encode("utf-8")
         if doc_version:
             entry["doc_version"] = doc_version.encode("utf-8")
 
@@ -408,7 +418,7 @@ def set_cached_answer(
         return False
 
 
-def invalidate_kb_cache(kb_id: str) -> int:
+def invalidate_kb_cache(kb_id: str, tenant_id: Optional[str] = None) -> int:
     """
     Delete ALL cached entries for a knowledge base.
     Call this when documents in the KB are added, updated, or deleted.
@@ -419,18 +429,29 @@ def invalidate_kb_cache(kb_id: str) -> int:
         return 0
     try:
         r = _get_client()
-        index_key = _index_key(kb_id)
-        cached_keys = r.smembers(index_key)
-        if not cached_keys:
-            return 0
-        pipe = r.pipeline(transaction=False)
-        for k in cached_keys:
-            pipe.delete(k)
-        pipe.delete(index_key)
-        pipe.execute()
-        count = len(cached_keys)
-        logger.info("Invalidated %d cache entries for kb=%s", count, kb_id)
-        return count
+        index_keys = [_index_key(kb_id, tenant_id=tenant_id)]
+        if tenant_id is None and hasattr(r, "scan_iter"):
+            try:
+                for extra_idx in r.scan_iter(match=f"{_PREFIX}:index:*:{kb_id}"):
+                    index_keys.append(extra_idx)
+            except Exception:
+                pass
+
+        total_deleted = 0
+        for index_key in index_keys:
+            cached_keys = r.smembers(index_key)
+            if not cached_keys:
+                continue
+            pipe = r.pipeline(transaction=False)
+            for k in cached_keys:
+                pipe.delete(k)
+            pipe.delete(index_key)
+            pipe.execute()
+            total_deleted += len(cached_keys)
+
+        if total_deleted:
+            logger.info("Invalidated %d cache entries for kb=%s", total_deleted, kb_id)
+        return total_deleted
     except redis.RedisError as exc:
         logger.warning("Cache invalidation failed for kb=%s: %s", kb_id, exc)
         return 0

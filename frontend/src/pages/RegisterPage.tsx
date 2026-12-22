@@ -1,11 +1,16 @@
-import React, { useState } from 'react';
-import { Link, Navigate, useNavigate } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
+import { authApi } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { InvitePreview } from '../types';
 import { Lock, Mail, ArrowRight, AlertCircle, ShieldCheck, Key } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
 import { ThemeToggle } from '../components/ThemeToggle';
 
 export const RegisterPage: React.FC = () => {
+  const [searchParams] = useSearchParams();
+  const inviteToken = searchParams.get('invite') || '';
+  const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -13,6 +18,20 @@ export const RegisterPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const { register, user, loading: authLoading } = useAuth();
   const navigate = useNavigate();
+
+  useEffect(() => {
+    if (!inviteToken) return;
+    authApi
+      .getInvite(inviteToken)
+      .then((res) => {
+        setInvitePreview(res.data);
+        setEmail(res.data.email);
+      })
+      .catch((err: unknown) => {
+        const axiosErr = err as { response?: { data?: { detail?: string } } };
+        setError(axiosErr.response?.data?.detail || 'Invite link is invalid or has expired.');
+      });
+  }, [inviteToken]);
 
   if (!authLoading && user) {
     return <Navigate to="/admin" replace />;
@@ -35,7 +54,7 @@ export const RegisterPage: React.FC = () => {
     setLoading(true);
 
     try {
-      await register(email, password);
+      await register(email, password, undefined, inviteToken || undefined);
       navigate('/admin');
     } catch (err: unknown) {
       const axiosErr = err as { response?: { data?: { detail?: string } } };
@@ -104,10 +123,12 @@ export const RegisterPage: React.FC = () => {
         <div className="w-full max-w-md rounded-[22px] bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] p-8 sm:p-10 transition-colors">
           <div>
             <h2 className="font-display text-[32px] font-normal leading-[1.2] tracking-[-0.01em] text-[#17171c] dark:text-white">
-              Create an account
+              {invitePreview ? `Join ${invitePreview.workspace_name}` : 'Create an account'}
             </h2>
             <p className="mt-2 text-sm text-[#616161] dark:text-[#93939f]">
-              Start managing isolated knowledge bases with GlobalChatbot.
+              {invitePreview
+                ? `You have been invited as a workspace ${invitePreview.role}.`
+                : 'Start managing isolated knowledge bases with GlobalChatbot.'}
             </p>
           </div>
 
@@ -138,9 +159,10 @@ export const RegisterPage: React.FC = () => {
                   type="email"
                   required
                   value={email}
+                  readOnly={Boolean(invitePreview)}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="name@company.com"
-                  className="block w-full rounded-[4px] border border-[#d9d9dd] dark:border-[#2c2c35] bg-white dark:bg-[#111115] py-2.5 pl-10 pr-3.5 text-sm text-[#212121] dark:text-white placeholder-[#616161] dark:placeholder-[#93939f] outline-none transition-colors focus:border-[#9b60aa] focus:ring-2 focus:ring-[#4c6ee6]/20"
+                  className="block w-full rounded-[4px] border border-[#d9d9dd] dark:border-[#2c2c35] bg-white dark:bg-[#111115] py-2.5 pl-10 pr-3.5 text-sm text-[#212121] dark:text-white placeholder-[#616161] dark:placeholder-[#93939f] outline-none transition-colors focus:border-[#9b60aa] focus:ring-2 focus:ring-[#4c6ee6]/20 read-only:opacity-70"
                 />
               </div>
             </div>

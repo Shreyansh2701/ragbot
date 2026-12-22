@@ -281,6 +281,8 @@ def chat(
     source_filter: Optional[str] = None,
     collection_name: Optional[str] = None,
     history: Optional[List[Dict[str, Any]]] = None,
+    tenant_id: Optional[str] = None,
+    exclude_sources: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Process a user query through the full RAG pipeline against a target knowledge base.
@@ -336,10 +338,12 @@ def chat(
         and _ANAPHORIC_RE.search(query)
     )
     if not is_ambiguous_unresolved:
+        cache_kwargs = {"tenant_id": tenant_id} if tenant_id else {}
         cached = get_cached_answer(
             query=retrieval_query,
             query_embedding=query_embedding,
             kb_id=active_kb,
+            **cache_kwargs,
         )
         if cached is not None:
             logger.info("Returning cached answer for kb=%s", active_kb)
@@ -363,12 +367,20 @@ def chat(
         query_text=retrieval_query,
     )
 
+    if exclude_sources:
+        excluded = set(exclude_sources)
+        results = [
+            r for r in results
+            if r.get("metadata", {}).get("source_file") not in excluded
+        ]
+
     if not results:
         return {
-            "answer": "I don't have enough information in my knowledge base to answer this question.",
+            "answer": "I couldn't find this in your documents.",
             "sources": [],
             "query": query,
             "knowledge_base": active_kb,
+            "grounded": False,
         }
 
     # Step 4: Build context-augmented prompt
@@ -438,26 +450,35 @@ def chat(
     # Clean up double spaces or dangling punctuation from stripped tags
     answer = re.sub(r"\s+", " ", answer).strip()
 
-    # Step 6: Extract source citations
+    # Step 6: Extract source citations with chunk reference and excerpt
     sources = []
-    for result in results:
+    for idx, result in enumerate(results):
         meta = result.get("metadata", {})
+        chunk_idx = meta.get("chunk_index", idx)
+        src_file = meta.get("source_file", "unknown")
+        excerpt = (result.get("text") or "").strip()
+        if len(excerpt) > 400:
+            excerpt = excerpt[:400].rstrip() + "..."
         sources.append({
-            "file": meta.get("source_file", "unknown"),
+            "chunk_id": f"{src_file}#chunk-{chunk_idx}",
+            "file": src_file,
             "type": meta.get("source_type", ""),
             "location": {k: v for k, v in meta.items()
                         if k not in ("source_file", "source_type")},
             "relevance_score": round(result.get("score", 0), 4),
+            "excerpt": excerpt,
         })
 
     # ----- Write to Semantic Cache -----
     if not is_ambiguous_unresolved:
+        set_kwargs = {"tenant_id": tenant_id} if tenant_id else {}
         set_cached_answer(
             query=retrieval_query,
             query_embedding=query_embedding,
             kb_id=active_kb,
             answer=answer,
             sources=sources,
+            **set_kwargs,
         )
     # -----------------------------------
 
@@ -466,4 +487,5 @@ def chat(
         "sources": sources,
         "query": query,
         "knowledge_base": active_kb,
+        "grounded": True,
     }

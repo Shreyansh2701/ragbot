@@ -101,22 +101,22 @@
 }
 
 html.dark ::-webkit-scrollbar-thumb,
-.console-scroll::-webkit-scrollbar-thumb {
+html.dark .console-scroll::-webkit-scrollbar-thumb {
   background: #363640;
 }
 
 html.dark ::-webkit-scrollbar-thumb:hover,
-.console-scroll::-webkit-scrollbar-thumb:hover {
+html.dark .console-scroll::-webkit-scrollbar-thumb:hover {
   background: #555563;
 }
 
 html.dark *,
-.console-scroll {
+html.dark .console-scroll {
   scrollbar-color: #363640 transparent;
   caret-color: #ffffff;
 }
 
-.console-scroll ::selection {
+html.dark .console-scroll ::selection {
   background-color: var(--rag-pale-green);
   color: var(--rag-primary);
 }

@@ -183,7 +183,7 @@ def upsert_chunks(
     client = get_client()
     
     points = []
-    for i, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
+    for chunk, embedding in zip(chunks, embeddings):
         point_id = str(uuid.uuid4())
         payload = {
             "text": chunk["text"],

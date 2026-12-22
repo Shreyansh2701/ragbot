@@ -6,13 +6,17 @@ Responsibilities:
   - JWT access-token and refresh-token creation / verification
   - FastAPI dependencies: get_current_user, get_current_user_or_widget
   - Refresh-token cookie helpers
-  - Widget-key generation and verification
+  - Environment-prefixed widget-key generation (wk_test_ / wk_live_),
+    origin verification, scope checking, expiry/grace/rate-limit enforcement
 """
 
 import logging
 import secrets
+import threading
+import time
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Tuple
+from typing import Deque, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 from fastapi import Depends, Header, HTTPException, Request, status
@@ -21,7 +25,7 @@ from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.db.models import User, WidgetKey
+from app.db.models import User, WidgetKey, _now
 from app.db.session import get_db
 
 logger = logging.getLogger(__name__)
@@ -70,7 +74,7 @@ def create_refresh_jwt(user_id: str, jti: str) -> str:
 
 def decode_token(token: str, *, expected_type: str) -> dict:
     """
-    Decode and validate a JWT.  Raises HTTPException 401 on any failure.
+    Decode and validate a JWT. Raises HTTPException 401 on any failure.
     *expected_type* must be "access" or "refresh".
     """
     credentials_exc = HTTPException(
@@ -81,17 +85,21 @@ def decode_token(token: str, *, expected_type: str) -> dict:
     try:
         payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[_ALGORITHM])
     except ExpiredSignatureError:
+        logger.warning("JWT rejected: expired %s token", expected_type)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token has expired.",
             headers={"WWW-Authenticate": "Bearer"},
         )
     except JWTError:
+        logger.warning("JWT rejected: invalid %s token", expected_type)
         raise credentials_exc
 
     if payload.get("type") != expected_type:
+        logger.warning("JWT rejected: unexpected token type for %s", expected_type)
         raise credentials_exc
     if not payload.get("sub"):
+        logger.warning("JWT rejected: missing subject in %s token", expected_type)
         raise credentials_exc
     return payload
 
@@ -109,10 +117,10 @@ def set_refresh_cookie(response, token: str) -> None:
         key=REFRESH_COOKIE_NAME,
         value=token,
         httponly=True,
-        secure=settings.COOKIE_SECURE,   # False in dev, True in prod
+        secure=settings.effective_cookie_secure,
         samesite="strict",
         max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 86_400,
-        path="/auth/refresh",            # cookie only sent to refresh endpoint
+        path="/auth/refresh",
     )
 
 
@@ -122,31 +130,73 @@ def clear_refresh_cookie(response) -> None:
         key=REFRESH_COOKIE_NAME,
         path="/auth/refresh",
         httponly=True,
-        secure=settings.COOKIE_SECURE,
+        secure=settings.effective_cookie_secure,
         samesite="strict",
     )
 
 
 # ---------------------------------------------------------------------------
-# Widget key generation
+# Widget key generation & per-key rate limiting
 # ---------------------------------------------------------------------------
 
-_WIDGET_KEY_PREFIX = "wk_"
-_KEY_PREFIX_LEN = 8   # chars after "wk_" stored plain for UI identification
+_LEGACY_PREFIX = "wk_"
+_LEGACY_RAND_PREFIX_LEN = 8
+_ENV_PREFIX_MAP = {"test": "wk_test_", "live": "wk_live_"}
+_ENV_RAND_PREFIX_LEN = 8  # "wk_test_" (8) + 8 = 16 chars stored as key_prefix
+
+_rate_lock = threading.Lock()
+_key_request_windows: Dict[str, Deque[float]] = defaultdict(deque)
 
 
-def generate_widget_key() -> Tuple[str, str, str]:
+def _check_widget_key_rate_limit(wk: WidgetKey, db: Session) -> None:
+    """Enforce per-key sliding-window RPM and optional monthly query cap."""
+    if wk.monthly_query_cap is not None and wk.monthly_queries_used >= wk.monthly_query_cap:
+        logger.warning(
+            "Widget key monthly cap exceeded: key_id=%s prefix=%s",
+            wk.id,
+            wk.key_prefix,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Widget key monthly query cap exceeded.",
+        )
+
+    limit = max(1, int(wk.rate_limit or 60))
+    now_ts = time.monotonic()
+    cutoff = now_ts - 60.0
+
+    with _rate_lock:
+        dq = _key_request_windows[wk.id]
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            logger.warning(
+                "Widget key RPM rate limit exceeded (%d/min): key_id=%s prefix=%s",
+                limit,
+                wk.id,
+                wk.key_prefix,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Widget key rate limit exceeded ({limit}/min).",
+            )
+        dq.append(now_ts)
+
+
+def generate_widget_key(environment: str = "test") -> Tuple[str, str, str]:
     """
-    Generate a new widget key.
+    Generate a new environment-prefixed widget key.
     Returns:
         (raw_key, key_prefix, hashed_key)
         raw_key    – shown ONCE to the user, never stored plain
-        key_prefix – first _KEY_PREFIX_LEN chars of the random part (stored plain)
+        key_prefix – e.g. 'wk_test_AbCd1234' (stored plain for UI & lookup)
         hashed_key – Argon2id hash of raw_key (stored in DB)
     """
+    env = "live" if environment == "live" else "test"
+    env_prefix = _ENV_PREFIX_MAP[env]
     random_part = secrets.token_urlsafe(32)
-    raw_key = _WIDGET_KEY_PREFIX + random_part
-    key_prefix = random_part[:_KEY_PREFIX_LEN]
+    raw_key = env_prefix + random_part
+    key_prefix = raw_key[: len(env_prefix) + _ENV_RAND_PREFIX_LEN]
     hashed_key = _pwd_ctx.hash(raw_key)
     return raw_key, key_prefix, hashed_key
 
@@ -184,7 +234,16 @@ async def get_current_user(
     payload = decode_token(token, expected_type="access")
     user = db.query(User).filter_by(id=payload["sub"], is_active=True).first()
     if not user:
+        logger.warning("Access denied: user not found or inactive (sub=%s)", payload.get("sub"))
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive.")
+    if user.workspace_owner_id:
+        owner = db.query(User).filter_by(id=user.workspace_owner_id, is_active=True).first()
+        if not owner:
+            logger.warning("Access denied: workspace owner inactive for user_id=%s", user.id)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Workspace owner is inactive.",
+            )
     return user
 
 
@@ -192,7 +251,6 @@ async def get_current_user_or_widget(
     request: Request,
     authorization: Optional[str] = Header(None, alias="Authorization"),
     x_widget_key: Optional[str] = Header(None, alias="X-Widget-Key"),
-    # Legacy header — still accepted during deprecation window, widget keys only
     x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     db: Session = Depends(get_db),
 ) -> Tuple[Optional[User], Optional[WidgetKey]]:
@@ -201,19 +259,23 @@ async def get_current_user_or_widget(
     Returns (user, None) for authenticated users, or (None, widget_key) for widget keys.
     Raises 401 if neither is valid.
     """
-    # --- User path ---
     bearer = _extract_bearer(authorization)
     if bearer:
         payload = decode_token(bearer, expected_type="access")
         user = db.query(User).filter_by(id=payload["sub"], is_active=True).first()
         if not user:
+            logger.warning("Chat access denied: user not found or inactive (sub=%s)", payload.get("sub"))
             raise HTTPException(status_code=401, detail="User not found or inactive.")
+        if user.workspace_owner_id:
+            owner = db.query(User).filter_by(id=user.workspace_owner_id, is_active=True).first()
+            if not owner:
+                logger.warning("Chat access denied: workspace owner inactive for user_id=%s", user.id)
+                raise HTTPException(status_code=401, detail="Workspace owner is inactive.")
         return user, None
 
-    # --- Widget key path (X-Widget-Key or legacy X-API-Key) ---
     raw_key = x_widget_key or x_api_key
     if raw_key:
-        wk = _resolve_widget_key(raw_key, request, db)
+        wk = resolve_widget_key(raw_key, request, db)
         return None, wk
 
     raise HTTPException(
@@ -228,32 +290,83 @@ def normalize_origin(val: str) -> str:
     if not val:
         return ""
     val = val.strip().lower()
-    if not (val.startswith("http://") or val.startswith("https://")):
+    if any(ch.isspace() for ch in val):
+        return ""
+    if "://" in val:
+        if not (val.startswith("http://") or val.startswith("https://")):
+            return ""
+    else:
         val = "https://" + val
     parsed = urlparse(val)
-    if not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or "*" in parsed.netloc:
         return ""
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-def _resolve_widget_key(raw_key: str, request: Request, db: Session) -> WidgetKey:
+def verify_widget_key_origin(matched: WidgetKey, request: Request) -> None:
+    """Enforce allowed_origins restriction on a widget key if configured."""
+    origins = matched.get_allowed_origins()
+    if origins is None or len(origins) == 0:
+        return
+
+    raw_origin = request.headers.get("origin", "").strip()
+    if not raw_origin:
+        referer = request.headers.get("referer", "").strip()
+        if referer:
+            raw_origin = normalize_origin(referer)
+
+    req_origin = normalize_origin(raw_origin)
+    normalized_allowed = {normalize_origin(o) for o in origins if o}
+
+    if not req_origin or req_origin not in normalized_allowed:
+        logger.warning(
+            "Widget key rejected: origin '%s' (raw: '%s') not in allowed origins %s",
+            req_origin,
+            raw_origin,
+            normalized_allowed,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Widget key not authorised for origin '{raw_origin or 'unknown'}'.",
+        )
+
+
+def _extract_lookup_prefixes(raw_key: str) -> list[str]:
+    prefixes = []
+    if raw_key.startswith("wk_test_") or raw_key.startswith("wk_live_"):
+        prefixes.append(raw_key[: 8 + _ENV_RAND_PREFIX_LEN])
+    elif raw_key.startswith(_LEGACY_PREFIX):
+        prefixes.append(raw_key[len(_LEGACY_PREFIX):][:_LEGACY_RAND_PREFIX_LEN])
+        prefixes.append(raw_key[: len(_LEGACY_PREFIX) + _LEGACY_RAND_PREFIX_LEN])
+    else:
+        prefixes.append(raw_key[:_LEGACY_RAND_PREFIX_LEN])
+    return list(dict.fromkeys(p for p in prefixes if p))
+
+
+def resolve_widget_key(
+    raw_key: str,
+    request: Request,
+    db: Session,
+    *,
+    required_scope: str = "query:read",
+    enforce_rate_limit: bool = True,
+) -> WidgetKey:
     """
     Validate a raw widget key:
-    1. Extract prefix.
-    2. Load candidate rows by prefix.
-    3. Verify Argon2id hash.
-    4. Check not revoked.
+    1. Lookup by key_prefix.
+    2. Verify Argon2id hash.
+    3. Check not revoked, not expired, and within grace period if rotated.
+    4. Check required scope.
     5. Check allowed_origins against request Origin (or Referer fallback).
+    6. Enforce per-key rate limit and monthly cap, update last_used_at.
     """
-    if raw_key.startswith(_WIDGET_KEY_PREFIX):
-        prefix = raw_key[len(_WIDGET_KEY_PREFIX):][:_KEY_PREFIX_LEN]
-    else:
-        prefix = raw_key[:_KEY_PREFIX_LEN]
-
+    prefixes = _extract_lookup_prefixes(raw_key)
     candidates = (
         db.query(WidgetKey)
-        .filter(WidgetKey.key_prefix == prefix, WidgetKey.revoked_at.is_(None))
+        .filter(WidgetKey.key_prefix.in_(prefixes), WidgetKey.revoked_at.is_(None))
         .all()
+        if prefixes
+        else []
     )
     matched: Optional[WidgetKey] = None
     for candidate in candidates:
@@ -261,32 +374,24 @@ def _resolve_widget_key(raw_key: str, request: Request, db: Session) -> WidgetKe
             matched = candidate
             break
 
-    if not matched:
+    if not matched or not matched.is_active:
+        logger.warning("Rejected invalid or revoked widget key (prefixes=%s)", prefixes)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or revoked widget key.")
 
-    # Enforce origin restriction
-    origins = matched.get_allowed_origins()
-    if origins is not None:
-        raw_origin = request.headers.get("origin", "").strip()
-        if not raw_origin:
-            # Fallback to Referer header if Origin header was omitted
-            referer = request.headers.get("referer", "").strip()
-            if referer:
-                raw_origin = normalize_origin(referer)
+    scopes = matched.get_scopes()
+    if required_scope and required_scope not in scopes:
+        logger.warning("Widget key %s lacks required scope %s", matched.id, required_scope)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Widget key lacks required scope.")
 
-        req_origin = normalize_origin(raw_origin)
-        normalized_allowed = {normalize_origin(o) for o in origins if o}
+    verify_widget_key_origin(matched, request)
 
-        if req_origin not in normalized_allowed:
-            logger.warning(
-                "Widget key rejected: origin '%s' (raw: '%s') not in allowed origins %s",
-                req_origin,
-                raw_origin,
-                normalized_allowed,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Widget key not authorised for origin '{raw_origin or 'unknown'}'.",
-            )
+    if enforce_rate_limit:
+        _check_widget_key_rate_limit(matched, db)
+        matched.last_used_at = _now()
+        matched.monthly_queries_used = (matched.monthly_queries_used or 0) + 1
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
 
     return matched

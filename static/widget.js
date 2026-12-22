@@ -26,12 +26,13 @@
     ""
   ).replace(/\/+$/, "");
 
-  // Public, chat-only widget key (prefixed with wk_)
+  // Public, chat-only widget key (prefixed with wk_test_ or wk_live_)
   const WIDGET_KEY =
     scriptTag?.getAttribute("data-api-key") ||
     scriptTag?.getAttribute("data-widget-key") ||
     "";
 
+  const KB_ID = scriptTag?.getAttribute("data-kb-id") || "";
   const POSITION = scriptTag?.getAttribute("data-position") || "bottom-right";
   const TITLE = scriptTag?.getAttribute("data-title") || "Chat with us";
 
@@ -1128,12 +1129,6 @@
     };
     blinkInterval = setTimeout(doBlink, 1500);
   }
-  function stopBlinking() {
-    if (blinkInterval) {
-      clearTimeout(blinkInterval);
-      blinkInterval = null;
-    }
-  }
 
   // =====================================================================
   //  TEXT-TO-SPEECH + LIP-SYNC ENGINE
@@ -1580,7 +1575,7 @@
   // =====================================================================
   const STORAGE_KEY = "gcb_chat_messages";
 
-  /** Save current messages to sessionStorage */
+  /** Save current messages to sessionStorage as plain text (never raw HTML) */
   function saveMessages() {
     try {
       const rows = messagesDiv.querySelectorAll(".gcb-msg-row");
@@ -1589,11 +1584,9 @@
         const bubble = row.querySelector(".gcb-msg");
         if (!bubble) return;
         const role = row.classList.contains("user") ? "user" : "bot";
-        // For bot messages, store the innerHTML (already sanitised);
-        // for user messages, store textContent.
         msgs.push({
           role,
-          text: role === "bot" ? bubble.innerHTML : bubble.textContent,
+          text: bubble.dataset.rawText ?? bubble.textContent ?? "",
         });
       });
       sessionStorage.setItem(STORAGE_KEY, JSON.stringify(msgs));
@@ -1611,22 +1604,25 @@
       if (!Array.isArray(msgs) || msgs.length === 0) return;
 
       // Clear the default greeting since saved history replaces it
-      messagesDiv.innerHTML = "";
+      messagesDiv.replaceChildren();
 
-      msgs.forEach(({ role, text }) => {
+      msgs.forEach((item) => {
+        if (!item || typeof item.text !== "string") return;
+        const role = item.role === "user" ? "user" : "bot";
         const row = document.createElement("div");
         row.className = `gcb-msg-row ${role}`;
 
         const bubble = document.createElement("div");
         bubble.className = `gcb-msg ${role}`;
+        bubble.dataset.rawText = item.text;
 
         if (role === "bot") {
-          bubble.innerHTML = text; // already sanitised when originally saved
+          renderBotMessageContent(bubble, item.text);
           const avatar = createBotAvatar();
           row.appendChild(avatar);
           row.appendChild(bubble);
         } else {
-          bubble.textContent = text;
+          bubble.textContent = item.text;
           row.appendChild(bubble);
         }
 
@@ -1721,13 +1717,16 @@
     setMouthViseme("idle");
 
     try {
-      const payload = history.length > 0 ? { query, history } : { query };
+      const payload = {
+        query,
+        ...(KB_ID ? { kb_id: KB_ID } : {}),
+        ...(history.length > 0 ? { history } : {}),
+      };
       const res = await fetch(`${API_URL}/chat`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "X-Widget-Key": WIDGET_KEY,
-          "X-API-Key": WIDGET_KEY,
         },
         body: JSON.stringify(payload),
       });
@@ -1757,54 +1756,88 @@
     }
   }
 
+  function isSafeHttpUrl(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      return parsed.protocol === "http:" || parsed.protocol === "https:";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function appendFormattedInline(parent, text) {
+    const tokenRe = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<,)]+)|\*\*([^*]+?)\*\*|__([^_]+?)__|(?<!\w)\*([^*]+?)\*(?!\w)|(?<!\w)_([^_]+?)_(?!\w)/g;
+    let lastIndex = 0;
+    let match;
+    while ((match = tokenRe.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+      }
+      if (match[1] !== undefined && match[2] !== undefined) {
+        if (isSafeHttpUrl(match[2])) {
+          const a = document.createElement("a");
+          a.href = match[2];
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = match[1];
+          parent.appendChild(a);
+        } else {
+          parent.appendChild(document.createTextNode(match[0]));
+        }
+      } else if (match[3] !== undefined) {
+        if (isSafeHttpUrl(match[3])) {
+          const a = document.createElement("a");
+          a.href = match[3];
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = match[3];
+          parent.appendChild(a);
+        } else {
+          parent.appendChild(document.createTextNode(match[0]));
+        }
+      } else if (match[4] !== undefined || match[5] !== undefined) {
+        const strong = document.createElement("strong");
+        strong.textContent = match[4] !== undefined ? match[4] : match[5];
+        parent.appendChild(strong);
+      } else if (match[6] !== undefined || match[7] !== undefined) {
+        const em = document.createElement("em");
+        em.textContent = match[6] !== undefined ? match[6] : match[7];
+        parent.appendChild(em);
+      }
+      lastIndex = tokenRe.lastIndex;
+    }
+    if (lastIndex < text.length) {
+      parent.appendChild(document.createTextNode(text.slice(lastIndex)));
+    }
+  }
+
   /**
-   * Render light markdown (bold, italic, links) safely for bot messages.
+   * Render light markdown (bold, italic, links) using safe DOM nodes only (zero innerHTML).
    * User messages stay as plain textContent for XSS safety.
    */
-  function renderBotMarkdown(text) {
-    // 1. Escape HTML entities first to prevent XSS
-    let html = text
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-
-    // 2. Bold: **text** or __text__  (BEFORE URL linking so ** isn't captured in URLs)
-    html = html.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
-    html = html.replace(/__(.+?)__/g, "<strong>$1</strong>");
-
-    // 3. Italic: *text* or _text_
-    html = html.replace(/(?<!\w)\*([^*]+?)\*(?!\w)/g, "<em>$1</em>");
-    html = html.replace(/(?<!\w)_([^_]+?)_(?!\w)/g, "<em>$1</em>");
-
-    // 4. Convert markdown links: [text](url)
-    html = html.replace(
-      /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
-    );
-
-    // 5. Auto-link bare URLs (not already inside an href or anchor tag)
-    html = html.replace(
-      /(?<!href="|">)(https?:\/\/[^\s<,)]+)/g,
-      '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>'
-    );
-
-    // 6. Line breaks
-    html = html.replace(/\n/g, "<br>");
-
-    return html;
+  function renderBotMessageContent(container, text) {
+    container.replaceChildren();
+    const lines = String(text ?? "").split("\n");
+    lines.forEach((line, idx) => {
+      if (idx > 0) {
+        container.appendChild(document.createElement("br"));
+      }
+      appendFormattedInline(container, line);
+    });
   }
 
   function addMessage(text, role) {
+    const safeRole = role === "user" ? "user" : "bot";
     const row = document.createElement("div");
-    row.className = `gcb-msg-row ${role}`;
+    row.className = `gcb-msg-row ${safeRole}`;
 
     const bubble = document.createElement("div");
-    bubble.className = `gcb-msg ${role}`;
+    bubble.className = `gcb-msg ${safeRole}`;
+    bubble.dataset.rawText = String(text ?? "");
 
-    if (role === "bot") {
-      // Render markdown for bot messages (HTML-escaped first for safety)
-      bubble.innerHTML = renderBotMarkdown(text);
+    if (safeRole === "bot") {
+      // Render markdown for bot messages via safe DOM nodes (zero innerHTML)
+      renderBotMessageContent(bubble, text);
 
       const avatar = createBotAvatar();
       row.appendChild(avatar);

@@ -16,6 +16,7 @@ Multi-tenant isolation:
 from __future__ import annotations
 
 import logging
+import threading
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Optional
 
@@ -34,11 +35,12 @@ async def lifespan(app: FastAPI):
     """Initialize schema and optional seed admin account on startup."""
     import app.db.crud as crud
     from app.db.models import User
-    from app.db.session import Base, engine, get_db
+    from app.db.session import Base, engine, ensure_schema_compatible, get_db
 
     logger.info("GlobalChatbot API starting…")
     try:
         Base.metadata.create_all(bind=engine)
+        ensure_schema_compatible(engine)
     except Exception as exc:
         logger.warning("Base.metadata.create_all: %s", exc)
 
@@ -55,13 +57,20 @@ async def lifespan(app: FastAPI):
     finally:
         db.close()
 
-    # Load the embedding model now so the first user does not wait for it
-    try:
-        from app.rag.embeddings import embed_text
+    # Warm up the embedding model in a background thread so startup is non-blocking
+    def _warm_up_embeddings() -> None:
+        try:
+            from app.rag.embeddings import embed_text
 
-        embed_text("warm up")
-    except Exception as exc:
-        logger.warning("Embedding warm-up failed: %s", exc)
+            embed_text("warm up")
+        except Exception as exc:
+            logger.warning("Embedding warm-up failed: %s", exc)
+
+    threading.Thread(
+        target=_warm_up_embeddings,
+        name="embedding-warmup",
+        daemon=True,
+    ).start()
 
     logger.info("Startup complete.")
     yield
@@ -69,26 +78,37 @@ async def lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application instance."""
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Request
     from slowapi import _rate_limit_exceeded_handler
     from slowapi.errors import RateLimitExceeded
 
+    from app.api.dependencies import get_client_ip
     from app.api.middleware import configure_middleware
     from app.api.routes import api_router
     from app.api.routes.system import mount_static_assets
     from app.core.rate_limit import limiter
 
+    async def rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded):
+        logger.warning(
+            "Rate limit exceeded on %s %s from %s (%s)",
+            request.method,
+            request.url.path,
+            get_client_ip(request),
+            exc.detail,
+        )
+        return _rate_limit_exceeded_handler(request, exc)
+
     application = FastAPI(
         title=settings.APP_TITLE,
         version=settings.APP_VERSION,
         description="Production-ready multi-tenant RAG Chatbot.",
-        docs_url="/api/docs",
-        redoc_url="/api/redoc",
-        openapi_url="/api/openapi.json",
+        docs_url=None if settings.is_production else "/api/docs",
+        redoc_url=None if settings.is_production else "/api/redoc",
+        openapi_url=None if settings.is_production else "/api/openapi.json",
         lifespan=lifespan,
     )
     application.state.limiter = limiter
-    application.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+    application.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
 
     configure_middleware(application)
     mount_static_assets(application)
@@ -123,8 +143,8 @@ def main() -> None:
         "app.main:app",
         host=settings.HOST,
         port=settings.PORT,
-        reload=True,
-        reload_dirs=[str(PROJECT_ROOT / "app")],
+        reload=not settings.is_production,
+        reload_dirs=[str(PROJECT_ROOT / "app")] if not settings.is_production else None,
         log_level="info",
     )
 

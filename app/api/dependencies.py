@@ -1,6 +1,8 @@
 """Shared FastAPI route dependencies and request helpers."""
 
+import ipaddress
 import logging
+import os
 from typing import AbstractSet
 
 from fastapi import HTTPException, Request
@@ -12,12 +14,39 @@ from app.db.models import KnowledgeBase, User, UserRole
 logger = logging.getLogger(__name__)
 
 
+def _ip_in_trusted(ip_str: str, trusted: list[str]) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    for entry in trusted:
+        try:
+            if "/" in entry:
+                if ip_obj in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif ip_obj == ipaddress.ip_address(entry):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def get_client_ip(request: Request) -> str:
-    """Extract the client IP address, honoring X-Forwarded-For only when behind a proxy."""
+    """Extract client IP safely, honoring X-Forwarded-For only from TRUSTED_PROXIES."""
+    peer_ip = request.client.host if request.client else "unknown"
+    raw_trusted = os.getenv("TRUSTED_PROXIES", "")
+    trusted = [x.strip() for x in raw_trusted.split(",") if x.strip()]
     xff = request.headers.get("x-forwarded-for")
-    if xff and request.client and request.client.host in {"127.0.0.1", "::1"}:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    if xff and trusted and _ip_in_trusted(peer_ip, trusted):
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        for hop in reversed(hops):
+            if not _ip_in_trusted(hop, trusted):
+                try:
+                    ipaddress.ip_address(hop)
+                    return hop
+                except ValueError:
+                    continue
+    return peer_ip
 
 
 def get_workspace_owner_id(user: User) -> str:

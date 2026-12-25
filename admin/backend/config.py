@@ -87,8 +87,23 @@ class AdminSettings:
     DEFAULT_DELETION_GRACE_DAYS: int = int(os.getenv("ADMIN_DEFAULT_DELETION_GRACE_DAYS", "30"))
     # Total persons required for critical-action quorum (2 = requester + 1 peer; 0/1 = single-person immediate; 3 = requester + 2 peers)
     REQUIRED_APPROVAL_PERSONS: int = max(0, int(os.getenv("ADMIN_REQUIRED_APPROVAL_PERSONS", "2")))
-    # Owners bypass peer approval and execute critical actions immediately (with step-up + audit)
-    OWNER_BYPASS_APPROVAL: bool = os.getenv("ADMIN_OWNER_BYPASS_APPROVAL", "true").lower() == "true"
+    # Owners must follow two-person approval by default unless explicitly opted out
+    OWNER_BYPASS_APPROVAL: bool = os.getenv("ADMIN_OWNER_BYPASS_APPROVAL", "false").lower() == "true"
+
+    # Trusted reverse proxies (comma-separated IPs/CIDRs). Empty = never trust X-Forwarded-For.
+    TRUSTED_PROXIES: str = os.getenv("ADMIN_TRUSTED_PROXIES", "")
+
+    # Auth brute-force lockout policy
+    AUTH_MAX_FAILED_ATTEMPTS: int = max(1, int(os.getenv("ADMIN_AUTH_MAX_FAILED_ATTEMPTS", "5")))
+    AUTH_LOCKOUT_MINUTES: int = max(1, int(os.getenv("ADMIN_AUTH_LOCKOUT_MINUTES", "15")))
+
+    # External KMS & export artifact storage
+    KMS_ENDPOINT: str = os.getenv("ADMIN_KMS_ENDPOINT", "").strip()
+    KMS_API_KEY: str = os.getenv("ADMIN_KMS_API_KEY", "").strip()
+    EXPORT_DIR: str = os.getenv(
+        "ADMIN_EXPORT_DIR",
+        str(REPO_ROOT / "data" / "admin_exports"),
+    )
 
     # Bootstrap Owner staff account (optional in dev; password never hardcoded in prod)
     OWNER_EMAIL: str = os.getenv("ADMIN_OWNER_EMAIL", "superadmin@globalchatbot.com")
@@ -133,6 +148,9 @@ class AdminSettings:
 
     def ip_allowlist_entries(self) -> list[str]:
         return [x.strip() for x in self.IP_ALLOWLIST.split(",") if x.strip()]
+
+    def trusted_proxy_entries(self) -> list[str]:
+        return [x.strip() for x in self.TRUSTED_PROXIES.split(",") if x.strip()]
 
     def fernet_key_bytes(self) -> bytes:
         if self.ENCRYPTION_KEY.strip():

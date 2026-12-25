@@ -12,11 +12,11 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from slowapi.util import get_remote_address
 
 from admin.backend.config import ADMIN_ROOT, admin_settings
+from admin.backend.rate_limit import admin_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +44,6 @@ def create_admin_app() -> FastAPI:
         yield
         logger.info("GlobalChatbot Super Admin API shutting down.")
 
-    limiter = Limiter(key_func=get_remote_address)
-
     application = FastAPI(
         title=admin_settings.APP_TITLE,
         version=admin_settings.APP_VERSION,
@@ -55,7 +53,7 @@ def create_admin_app() -> FastAPI:
         openapi_url=None if admin_settings.is_production else "/admin/openapi.json",
         lifespan=admin_lifespan,
     )
-    application.state.limiter = limiter
+    application.state.limiter = admin_limiter
     application.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
     configure_admin_middleware(application)

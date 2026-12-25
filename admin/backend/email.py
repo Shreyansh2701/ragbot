@@ -21,6 +21,52 @@ def is_smtp_configured() -> bool:
     return bool(admin_settings.SMTP_HOST and (admin_settings.SMTP_FROM_EMAIL or admin_settings.SMTP_USERNAME))
 
 
+def _send_smtp_email(*, to_email: str, subject: str, plain_body: str, html_body: str, kind: str) -> Dict[str, Any]:
+    if not is_smtp_configured():
+        logger.warning(
+            "%s skipped for %s because SMTP is not configured (set SMTP_HOST and SMTP_FROM_EMAIL).",
+            kind,
+            to_email,
+        )
+        return {
+            "sent": False,
+            "provider": "none",
+            "error": "SMTP is not configured. Set SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, and SMTP_FROM_EMAIL in admin/.env (or .env).",
+        }
+
+    from_addr = admin_settings.SMTP_FROM_EMAIL or admin_settings.SMTP_USERNAME
+    from_header = f"{admin_settings.SMTP_FROM_NAME} <{from_addr}>" if admin_settings.SMTP_FROM_NAME else from_addr
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = from_header
+    msg["To"] = to_email
+    msg.set_content(plain_body)
+    msg.add_alternative(html_body, subtype="html")
+
+    try:
+        context = ssl.create_default_context()
+        if admin_settings.SMTP_USE_SSL:
+            with smtplib.SMTP_SSL(admin_settings.SMTP_HOST, admin_settings.SMTP_PORT, timeout=15, context=context) as server:
+                if admin_settings.SMTP_USERNAME:
+                    server.login(admin_settings.SMTP_USERNAME, admin_settings.SMTP_PASSWORD)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(admin_settings.SMTP_HOST, admin_settings.SMTP_PORT, timeout=15) as server:
+                server.ehlo()
+                if admin_settings.SMTP_USE_TLS:
+                    server.starttls(context=context)
+                    server.ehlo()
+                if admin_settings.SMTP_USERNAME:
+                    server.login(admin_settings.SMTP_USERNAME, admin_settings.SMTP_PASSWORD)
+                server.send_message(msg)
+        logger.info("Sent %s to %s via SMTP (%s).", kind.lower(), to_email, admin_settings.SMTP_HOST)
+        return {"sent": True, "provider": "smtp", "error": None}
+    except Exception as exc:
+        logger.error("Failed to send %s to %s: %s", kind.lower(), to_email, exc)
+        return {"sent": False, "provider": "smtp", "error": str(exc)}
+
+
 def send_staff_invite_email(
     *,
     to_email: str,
@@ -32,19 +78,6 @@ def send_staff_invite_email(
     is_resend: bool = False,
 ) -> Dict[str, Any]:
     """Send a staff invitation / password-setup email via configured SMTP server."""
-    if not is_smtp_configured():
-        logger.warning(
-            "Staff invite email skipped for %s because SMTP is not configured (set SMTP_HOST and SMTP_FROM_EMAIL).",
-            to_email,
-        )
-        return {
-            "sent": False,
-            "provider": "none",
-            "error": "SMTP is not configured. Set SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, and SMTP_FROM_EMAIL in admin/.env (or .env).",
-        }
-
-    from_addr = admin_settings.SMTP_FROM_EMAIL or admin_settings.SMTP_USERNAME
-    from_header = f"{admin_settings.SMTP_FROM_NAME} <{from_addr}>" if admin_settings.SMTP_FROM_NAME else from_addr
     role_label = role_id.replace("_", " ").title()
     action_text = "reset your password and finish setting up" if is_resend else "set your password and activate"
     subject = (
@@ -100,31 +133,10 @@ def send_staff_invite_email(
 </html>
 """
 
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = from_header
-    msg["To"] = to_email
-    msg.set_content(plain_body)
-    msg.add_alternative(html_body, subtype="html")
-
-    try:
-        context = ssl.create_default_context()
-        if admin_settings.SMTP_USE_SSL:
-            with smtplib.SMTP_SSL(admin_settings.SMTP_HOST, admin_settings.SMTP_PORT, timeout=15, context=context) as server:
-                if admin_settings.SMTP_USERNAME:
-                    server.login(admin_settings.SMTP_USERNAME, admin_settings.SMTP_PASSWORD)
-                server.send_message(msg)
-        else:
-            with smtplib.SMTP(admin_settings.SMTP_HOST, admin_settings.SMTP_PORT, timeout=15) as server:
-                server.ehlo()
-                if admin_settings.SMTP_USE_TLS:
-                    server.starttls(context=context)
-                    server.ehlo()
-                if admin_settings.SMTP_USERNAME:
-                    server.login(admin_settings.SMTP_USERNAME, admin_settings.SMTP_PASSWORD)
-                server.send_message(msg)
-        logger.info("Sent staff invite email to %s via SMTP (%s).", to_email, admin_settings.SMTP_HOST)
-        return {"sent": True, "provider": "smtp", "error": None}
-    except Exception as exc:
-        logger.error("Failed to send staff invite email to %s: %s", to_email, exc)
-        return {"sent": False, "provider": "smtp", "error": str(exc)}
+    return _send_smtp_email(
+        to_email=to_email,
+        subject=subject,
+        plain_body=plain_body,
+        html_body=html_body,
+        kind="Staff invite email",
+    )

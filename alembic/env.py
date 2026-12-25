@@ -5,15 +5,19 @@ from sqlalchemy import pool
 
 from alembic import context
 from app.core.config import settings
-from app.db.models import Base
-from app.db.session import normalize_database_url
+import app.db.models  # noqa: F401
+import admin.backend.models  # noqa: F401
+from app.db.session import Base as AppBase, normalize_database_url
+from admin.backend.database import AdminBase
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
 
-# Overwrite sqlalchemy.url with the app setting (normalized for driver compatibility)
-config.set_main_option("sqlalchemy.url", normalize_database_url(settings.DATABASE_URL))
+# Overwrite sqlalchemy.url only if not already passed programmatically via alembic Config
+_existing_url = config.get_main_option("sqlalchemy.url") or ""
+if not _existing_url or _existing_url.startswith("driver://"):
+    config.set_main_option("sqlalchemy.url", normalize_database_url(settings.DATABASE_URL))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
@@ -22,7 +26,7 @@ if config.config_file_name is not None:
 
 # add your model's MetaData object here
 # for 'autogenerate' support
-target_metadata = Base.metadata
+target_metadata = [AppBase.metadata, AdminBase.metadata]
 
 # other values from the config, defined by the needs of env.py,
 # can be acquired:

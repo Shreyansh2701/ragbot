@@ -18,7 +18,6 @@ from admin.backend.database import get_admin_db
 from admin.backend.dependencies import StaffContext, enforce_tenant_scope, require_permission
 from admin.backend.models import (
     CostEvent,
-    ProviderInvoice,
     Tenant,
     TenantBudget,
     UsageEvent,
@@ -41,7 +40,11 @@ async def get_usage_explorer(
     sync_tenants_from_users(db)
     include_cogs = has_permission(ctx.role, "usage_cogs", "R")
 
-    tenants = db.query(Tenant).all()
+    assigned = ctx.staff.get_assigned_tenants()
+    t_q = db.query(Tenant)
+    if assigned is not None:
+        t_q = t_q.filter(Tenant.id.in_(assigned))
+    tenants = t_q.all()
     if tenant_id:
         enforce_tenant_scope(ctx, tenant_id)
         tenants = [t for t in tenants if t.id == tenant_id]
@@ -63,6 +66,8 @@ async def get_usage_explorer(
         )
 
     events_q = db.query(UsageEvent)
+    if assigned is not None:
+        events_q = events_q.filter(UsageEvent.tenant_id.in_(assigned))
     if tenant_id:
         events_q = events_q.filter(UsageEvent.tenant_id == tenant_id)
     events = events_q.order_by(UsageEvent.occurred_at.desc()).limit(100).all()
@@ -105,26 +110,18 @@ async def get_cogs_breakdown(
     db: Session = Depends(get_admin_db),
 ):
     """COGS by component and provider invoice reconciliation (strictly forbidden for Support/CS)."""
-    costs = db.query(CostEvent).all()
+    assigned = ctx.staff.get_assigned_tenants()
+    cost_q = db.query(CostEvent)
+    if assigned is not None:
+        cost_q = cost_q.filter(CostEvent.tenant_id.in_(assigned))
+    costs = cost_q.all()
     by_comp: Dict[str, float] = {c: 0.0 for c in ("llm", "embedding", "rerank", "vector_db", "storage", "compute", "egress")}
     for ev in costs:
         by_comp[ev.component] = round(by_comp.get(ev.component, 0.0) + ev.total_cost_usd, 4)
-    prov_invoices = db.query(ProviderInvoice).order_by(ProviderInvoice.created_at.desc()).limit(24).all()
     return {
         "total_cogs_usd": round(sum(by_comp.values()), 2),
         "by_component": by_comp,
-        "provider_invoices": [
-            {
-                "id": pi.id,
-                "provider": pi.provider,
-                "period_month": pi.period_month,
-                "billed_amount_usd": pi.billed_amount_usd,
-                "computed_cogs_usd": pi.computed_cogs_usd,
-                "variance_usd": round(pi.billed_amount_usd - pi.computed_cogs_usd, 2),
-                "status": pi.status,
-            }
-            for pi in prov_invoices
-        ],
+        "provider_invoices": [],
     }
 
 
@@ -134,9 +131,17 @@ async def get_tenant_margins(
     db: Session = Depends(get_admin_db),
 ):
     sync_tenants_from_users(db)
-    tenants = db.query(Tenant).all()
-    costs = db.query(CostEvent).all()
-    rollups = db.query(UsageRollup).filter(UsageRollup.period_type == "month").all()
+    assigned = ctx.staff.get_assigned_tenants()
+    t_q = db.query(Tenant)
+    cost_q = db.query(CostEvent)
+    roll_q = db.query(UsageRollup).filter(UsageRollup.period_type == "month")
+    if assigned is not None:
+        t_q = t_q.filter(Tenant.id.in_(assigned))
+        cost_q = cost_q.filter(CostEvent.tenant_id.in_(assigned))
+        roll_q = roll_q.filter(UsageRollup.tenant_id.in_(assigned))
+    tenants = t_q.all()
+    costs = cost_q.all()
+    rollups = roll_q.all()
 
     rows = []
     for t in tenants:
@@ -167,6 +172,7 @@ async def update_tenant_budget(
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found.")
+    enforce_tenant_scope(ctx, tenant.id)
     budget = db.query(TenantBudget).filter(TenantBudget.tenant_id == tenant.id).first()
     if budget:
         budget.monthly_cap_usd = body.monthly_cap_usd
@@ -210,7 +216,11 @@ async def export_usage_csv(
     db: Session = Depends(get_admin_db),
 ):
     include_cogs = has_permission(ctx.role, "usage_cogs", "R")
-    rollups = db.query(UsageRollup).order_by(UsageRollup.period_key.desc()).limit(500).all()
+    roll_q = db.query(UsageRollup)
+    assigned = ctx.staff.get_assigned_tenants()
+    if assigned is not None:
+        roll_q = roll_q.filter(UsageRollup.tenant_id.in_(assigned))
+    rollups = roll_q.order_by(UsageRollup.period_key.desc()).limit(500).all()
     buf = io.StringIO()
     writer = csv.writer(buf)
     header = ["tenant_id", "period_type", "period_key", "queries_count", "llm_input_tokens", "llm_output_tokens", "storage_gb"]

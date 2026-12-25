@@ -14,9 +14,8 @@ from sqlalchemy.orm import Session
 
 from admin.backend.audit import record_audit_event
 from admin.backend.database import get_admin_db, iso_or_none, safe_json_loads
-from admin.backend.dependencies import StaffContext, require_permission
+from admin.backend.dependencies import StaffContext, enforce_tenant_scope, require_permission
 from admin.backend.models import (
-    ServiceTrace,
     StaffUser,
     Tenant,
     TenantNote,
@@ -63,14 +62,19 @@ async def global_support_search(
         kb_q = kb_q.filter(KnowledgeBase.owner_id.in_(assigned))
     kbs = kb_q.limit(10).all()
 
-    keys = db.query(WidgetKey).filter(WidgetKey.key_prefix.ilike(like)).limit(10).all()
-    traces = db.query(ChatTrace).filter(ChatTrace.id.ilike(like)).limit(10).all()
+    allowed_owners = _allowed_owner_ids_for_staff(ctx, db)
+    wk_q = db.query(WidgetKey).join(KnowledgeBase, WidgetKey.kb_id == KnowledgeBase.id).filter(WidgetKey.key_prefix.ilike(like))
+    tr_q = db.query(ChatTrace).filter(ChatTrace.id.ilike(like))
+    if allowed_owners is not None:
+        wk_q = wk_q.filter(KnowledgeBase.owner_id.in_(allowed_owners))
+        tr_q = tr_q.filter(ChatTrace.owner_id.in_(allowed_owners))
+    keys = wk_q.limit(10).all()
+    traces = tr_q.limit(10).all()
     tk_q = db.query(SupportTicket).filter(
         (SupportTicket.ticket_number.ilike(like))
         | (SupportTicket.subject.ilike(like))
         | (SupportTicket.created_by_email.ilike(like))
     )
-    allowed_owners = _allowed_owner_ids_for_staff(ctx, db)
     if allowed_owners is not None:
         tk_q = tk_q.filter(SupportTicket.workspace_owner_id.in_(allowed_owners))
     tickets = tk_q.order_by(SupportTicket.created_at.desc()).limit(10).all()
@@ -104,34 +108,10 @@ async def lookup_trace_metadata(
     db: Session = Depends(get_admin_db),
 ):
     """Metadata-only trace inspection (never reveals query or answer text)."""
-    svc = (
-        db.query(ServiceTrace)
-        .filter((ServiceTrace.trace_id == trace_or_request_id) | (ServiceTrace.request_id == trace_or_request_id))
-        .first()
-    )
-    if svc:
-        return {
-            "trace_id": svc.trace_id,
-            "request_id": svc.request_id,
-            "tenant_id": svc.tenant_id,
-            "kb_id": svc.kb_id,
-            "model_id": svc.model_id,
-            "stage_timings_ms": {
-                "embed": svc.embed_ms,
-                "retrieval": svc.retrieval_ms,
-                "rerank": svc.rerank_ms,
-                "llm_ttft": svc.llm_ttft_ms,
-                "total": svc.total_ms,
-            },
-            "retrieval_count": svc.retrieval_count,
-            "error_code": svc.error_code,
-            "content_redacted": True,
-            "created_at": svc.created_at.isoformat(),
-        }
-
     ct = db.query(ChatTrace).filter(ChatTrace.id == trace_or_request_id).first()
     if not ct:
         raise HTTPException(status_code=404, detail="Trace or request ID not found.")
+    enforce_tenant_scope(ctx, ct.owner_id)
     chunks = safe_json_loads(ct.retrieved_chunk_ids, [])
     return {
         "trace_id": ct.id,
@@ -149,14 +129,14 @@ async def list_stuck_jobs(
     ctx: StaffContext = Depends(require_permission("support_tools", "R")),
     db: Session = Depends(get_admin_db),
 ):
-    stuck_docs = (
-        db.query(DocumentRecord)
-        .filter(DocumentRecord.stage.in_(["queued", "uploading", "parsing", "chunking", "embedding", "failed"]))
-        .order_by(DocumentRecord.updated_at.asc())
-        .limit(50)
-        .all()
-    )
-    notes = db.query(TenantNote).order_by(TenantNote.created_at.desc()).limit(30).all()
+    assigned = ctx.staff.get_assigned_tenants()
+    stuck_q = db.query(DocumentRecord).filter(DocumentRecord.stage.in_(["queued", "uploading", "parsing", "chunking", "embedding", "failed"]))
+    note_q = db.query(TenantNote)
+    if assigned is not None:
+        stuck_q = stuck_q.filter(DocumentRecord.owner_id.in_(assigned))
+        note_q = note_q.filter(TenantNote.tenant_id.in_(assigned))
+    stuck_docs = stuck_q.order_by(DocumentRecord.updated_at.asc()).limit(50).all()
+    notes = note_q.order_by(TenantNote.created_at.desc()).limit(30).all()
     return {
         "stuck_documents": [
             {

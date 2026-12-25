@@ -25,6 +25,7 @@ from app.core.security import (
 from app.db.models import User, _now
 from app.db.session import get_db
 from app.schemas import InvitePreviewResponse, LoginRequest, RegisterRequest, TokenResponse, UserResponse
+from app.services.admin_controls import check_blocklists, check_maintenance_mode, check_tenant_access
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,10 @@ async def register(
     db: Session = Depends(get_db),
 ):
     """Register a new account (or accept a workspace invite). Returns access token; sets refresh cookie."""
+    client_ip = get_client_ip(request)
+    check_maintenance_mode(db, is_write=True)
+    check_blocklists(db, email=body.email, ip=client_ip, is_signup=not bool(body.invite_token))
+
     invite = None
     if body.invite_token:
         invite = crud.get_valid_workspace_invite(db, body.invite_token)
@@ -142,9 +147,11 @@ async def login(
     db: Session = Depends(get_db),
 ):
     """Authenticate and return an access token; sets refresh cookie."""
+    ip = get_client_ip(request)
+    check_blocklists(db, email=body.email, ip=ip)
+
     user = crud.get_user_by_email(db, body.email)
     if not user or not user.is_active or not verify_password(body.password, user.hashed_pw):
-        ip = get_client_ip(request)
         logger.warning("Failed login attempt for email=%s from ip=%s", body.email.lower().strip(), ip)
         crud.write_audit(
             db,
@@ -154,6 +161,8 @@ async def login(
             extra={"email": body.email.lower().strip()},
         )
         raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    check_tenant_access(db, user.get_workspace_owner_id(), allow_soft_suspended=True)
 
     jti = str(uuid.uuid4())
     crud.create_refresh_token_row(db, jti, user.id)
@@ -197,6 +206,7 @@ async def refresh_token(
     if not user:
         logger.warning("Refresh rejected: user not found/inactive (user_id=%s)", rt.user_id)
         raise HTTPException(status_code=401, detail="User not found.")
+    check_tenant_access(db, user.get_workspace_owner_id(), allow_soft_suspended=True)
 
     # Rotate: revoke old, issue new
     crud.revoke_refresh_token(db, jti)

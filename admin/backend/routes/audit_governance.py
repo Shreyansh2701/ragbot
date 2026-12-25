@@ -22,6 +22,7 @@ from admin.backend.dependencies import (
     StaffContext,
     enforce_tenant_scope,
     get_current_staff_ctx,
+    require_fleet_wide_staff,
     require_permission,
     require_step_up,
     require_typed_confirmation,
@@ -30,7 +31,9 @@ from admin.backend.models import (
     AdminAuditEvent,
     ApprovalRequest,
     BreakGlassSession,
+    DeletionVerification,
     EncryptionRecord,
+    LegalHold,
     ProviderCredentialRef,
     StaffRole,
     StaffUser,
@@ -39,7 +42,18 @@ from admin.backend.models import (
     _now,
 )
 from admin.backend.schemas import ApprovalDecisionRequest, BreakGlassRequest
-from app.db.models import ChatTrace, DocumentRecord, KnowledgeBase, RefreshToken, User, WidgetKey
+from app.db.models import (
+    ChatFeedback,
+    ChatTrace,
+    DocumentRecord,
+    KnowledgeBase,
+    RefreshToken,
+    SupportTicket,
+    SupportTicketMessage,
+    User,
+    WidgetKey,
+    WorkspaceInvite,
+)
 from app.rag.vector_store import delete_collection
 from app.services.cache import invalidate_kb_cache
 
@@ -227,6 +241,149 @@ def create_approval_request(
 # ---------------------------------------------------------------------------
 
 
+def _validate_break_glass_scope(scope: str) -> tuple[str, str]:
+    clean = (scope or "").strip()
+    if clean == "tenant:all":
+        return "tenant", "all"
+    for prefix in ("trace:", "doc:", "document:", "kb:"):
+        if clean.startswith(prefix):
+            target_id = clean.split(":", 1)[1].strip()
+            if not target_id:
+                break
+            norm_kind = "doc" if prefix in ("doc:", "document:") else prefix.rstrip(":")
+            return norm_kind, target_id
+    raise HTTPException(
+        status_code=400,
+        detail="Invalid break-glass scope. Use 'trace:<id>', 'doc:<id>', 'kb:<id>', or 'tenant:all'.",
+    )
+
+
+def _destroy_kms_key(kms_key_id: str) -> tuple[bool, str]:
+    """Attempt real key destruction via ADMIN_KMS_ENDPOINT. Never fakes destruction."""
+    endpoint = admin_settings.KMS_ENDPOINT
+    if not endpoint:
+        return False, "pending_external_kms"
+    try:
+        import httpx
+
+        headers = {}
+        if admin_settings.KMS_API_KEY:
+            headers["Authorization"] = f"Bearer {admin_settings.KMS_API_KEY}"
+        url = f"{endpoint.rstrip('/')}/keys/{kms_key_id}"
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.delete(url, headers=headers)
+        if 200 <= resp.status_code < 300:
+            return True, "destroyed"
+        return False, f"kms_error_http_{resp.status_code}"
+    except Exception as exc:
+        return False, f"kms_unreachable:{str(exc)[:80]}"
+
+
+def execute_kb_reindex(
+    db: Session,
+    kb: KnowledgeBase,
+    *,
+    estimated_cost_usd: float,
+) -> Dict[str, Any]:
+    """Execute a real KB reindex when staged raw files exist; never fake completion."""
+    from pathlib import Path
+    from admin.backend.models import IndexVersion, IngestionJob
+    from app.rag.ingestion import ingest_file
+
+    now = _now()
+    docs = db.query(DocumentRecord).filter(DocumentRecord.kb_id == kb.id, DocumentRecord.stage != "purged").all()
+    existing_vers = db.query(IndexVersion).filter(IndexVersion.kb_id == kb.id).count()
+    version_label = f"v{existing_vers + 1}"
+
+    iv = IndexVersion(
+        kb_id=kb.id,
+        tenant_id=kb.owner_id,
+        version_label=version_label,
+        embedding_model=kb.get_pipeline_settings().get("embedding_model", "all-MiniLM-L6-v2"),
+        chunk_config_hash="reindex_pending",
+        vector_count=0,
+        status="building",
+        swap_mode="blue_green",
+    )
+    job = IngestionJob(
+        tenant_id=kb.owner_id,
+        kb_id=kb.id,
+        job_type="reindex",
+        status="running",
+        stage="queued",
+        estimated_cost_usd=estimated_cost_usd,
+        actual_cost_usd=0.0,
+        started_at=now,
+    )
+    db.add(iv)
+    db.add(job)
+    db.flush()
+
+    reindexed_docs = 0
+    missing_source_docs = 0
+    total_chunks = 0
+    errors: list[str] = []
+
+    for doc in docs:
+        if doc.storage_path and Path(doc.storage_path).exists():
+            try:
+                res = ingest_file(doc.storage_path, collection_name=kb.qdrant_col, source_name=doc.filename)
+                chunks_n = int(res.get("chunks", 0) or 0)
+                doc.chunks_count = chunks_n
+                doc.stage = "indexed"
+                total_chunks += chunks_n
+                reindexed_docs += 1
+            except Exception as exc:
+                errors.append(f"{doc.filename}: {exc}")
+        else:
+            missing_source_docs += 1
+
+    invalidate_kb_cache(kb.qdrant_col)
+
+    if reindexed_docs == 0 and missing_source_docs > 0:
+        job.status = "failed"
+        job.stage = "failed"
+        job.error_code = "source_files_purged"
+        job.error_message = (
+            f"Zero-retention purged raw files for {missing_source_docs} document(s); "
+            "re-upload source documents to rebuild vectors."
+        )
+        iv.status = "failed"
+    elif errors:
+        job.status = "failed"
+        job.stage = "failed"
+        job.error_code = "reindex_partial_failure"
+        job.error_message = "; ".join(errors)[:500]
+        iv.status = "failed"
+        iv.vector_count = total_chunks
+    else:
+        db.query(IndexVersion).filter(
+            IndexVersion.kb_id == kb.id,
+            IndexVersion.id != iv.id,
+            IndexVersion.status == "active",
+        ).update({"status": "retired"}, synchronize_session=False)
+        job.status = "completed"
+        job.stage = "indexed"
+        job.actual_cost_usd = estimated_cost_usd
+        iv.status = "active"
+        iv.vector_count = total_chunks
+        iv.chunk_config_hash = "bg_swap_ok"
+
+    job.finished_at = _now()
+    db.commit()
+    return {
+        "kb_id": kb.id,
+        "index_version": iv.version_label,
+        "index_status": iv.status,
+        "job_id": job.job_id,
+        "job_status": job.status,
+        "reindexed_documents": reindexed_docs,
+        "missing_source_documents": missing_source_docs,
+        "error_code": job.error_code,
+        "error_message": job.error_message,
+    }
+
+
 @router.get("/admin/audit")
 async def list_audit_events(
     tenant_id: Optional[str] = None,
@@ -240,7 +397,11 @@ async def list_audit_events(
     db: Session = Depends(get_admin_db),
 ):
     q = db.query(AdminAuditEvent)
+    assigned = ctx.staff.get_assigned_tenants()
+    if assigned is not None:
+        q = q.filter(AdminAuditEvent.tenant_id.in_(assigned))
     if tenant_id:
+        enforce_tenant_scope(ctx, tenant_id)
         q = q.filter(AdminAuditEvent.tenant_id == tenant_id)
     if actor_id:
         q = q.filter(AdminAuditEvent.actor_id == actor_id)
@@ -307,7 +468,11 @@ async def export_audit_events(
     db: Session = Depends(get_admin_db),
 ):
     q = db.query(AdminAuditEvent)
+    assigned = ctx.staff.get_assigned_tenants()
+    if assigned is not None:
+        q = q.filter(AdminAuditEvent.tenant_id.in_(assigned))
     if tenant_id:
+        enforce_tenant_scope(ctx, tenant_id)
         q = q.filter(AdminAuditEvent.tenant_id == tenant_id)
     rows = q.order_by(AdminAuditEvent.sequence_number.desc()).limit(1000).all()
 
@@ -383,7 +548,11 @@ async def list_break_glass_sessions(
     ctx: StaffContext = Depends(require_permission("tenant_content", "B")),
     db: Session = Depends(get_admin_db),
 ):
-    rows = db.query(BreakGlassSession).order_by(BreakGlassSession.created_at.desc()).limit(100).all()
+    q = db.query(BreakGlassSession)
+    assigned = ctx.staff.get_assigned_tenants()
+    if assigned is not None:
+        q = q.filter(BreakGlassSession.tenant_id.in_(assigned))
+    rows = q.order_by(BreakGlassSession.created_at.desc()).limit(100).all()
     return {"items": [_serialize_bg(r) for r in rows]}
 
 
@@ -394,6 +563,7 @@ async def request_break_glass(
     db: Session = Depends(get_admin_db),
 ):
     enforce_tenant_scope(ctx, body.tenant_id)
+    _validate_break_glass_scope(body.scope)
     tenant = db.query(Tenant).filter(Tenant.id == body.tenant_id).first()
     if not tenant:
         from admin.backend.seed import sync_tenants_from_users
@@ -490,6 +660,7 @@ async def inspect_scoped_content_with_break_glass(
     bg = db.query(BreakGlassSession).filter(BreakGlassSession.session_id == session_id).first()
     if not bg:
         raise HTTPException(status_code=404, detail="Break-glass session not found.")
+    enforce_tenant_scope(ctx, bg.tenant_id)
     if bg.requested_by != ctx.staff.id and ctx.role not in {StaffRole.OWNER.value, StaffRole.SECURITY.value}:
         raise HTTPException(status_code=403, detail="Only the session requester or Owner/Security can inspect.")
 
@@ -501,32 +672,69 @@ async def inspect_scoped_content_with_break_glass(
         db.commit()
         raise HTTPException(status_code=403, detail="Break-glass session has expired.")
 
+    scope_kind, scope_target = _validate_break_glass_scope(bg.scope)
     tenant = db.query(Tenant).filter(Tenant.id == bg.tenant_id).first()
     owner_id = tenant.owner_user_id if tenant else bg.tenant_id
 
-    traces = (
-        db.query(ChatTrace)
-        .filter(ChatTrace.owner_id == owner_id)
-        .order_by(ChatTrace.created_at.desc())
-        .limit(10)
-        .all()
-    )
-    docs = (
-        db.query(DocumentRecord)
-        .filter(DocumentRecord.owner_id == owner_id, DocumentRecord.stage != "purged")
-        .order_by(DocumentRecord.created_at.desc())
-        .limit(20)
-        .all()
-    )
-
-    # Filter if scope narrows to trace:<id> or kb:<id>
-    if bg.scope.startswith("trace:"):
-        target_id = bg.scope.split(":", 1)[1]
-        traces = [t for t in traces if t.id == target_id]
-    elif bg.scope.startswith("kb:"):
-        target_kb = bg.scope.split(":", 1)[1]
-        traces = [t for t in traces if t.kb_id == target_kb]
-        docs = [d for d in docs if d.kb_id == target_kb]
+    traces = []
+    docs = []
+    if scope_kind == "trace":
+        traces = (
+            db.query(ChatTrace)
+            .filter(ChatTrace.owner_id == owner_id, ChatTrace.id == scope_target)
+            .all()
+        )
+    elif scope_kind == "doc":
+        docs = (
+            db.query(DocumentRecord)
+            .filter(
+                DocumentRecord.owner_id == owner_id,
+                DocumentRecord.id == scope_target,
+                DocumentRecord.stage != "purged",
+            )
+            .all()
+        )
+    elif scope_kind == "kb":
+        kb_match = (
+            db.query(KnowledgeBase)
+            .filter(KnowledgeBase.id == scope_target, KnowledgeBase.owner_id == owner_id)
+            .first()
+        )
+        if not kb_match:
+            raise HTTPException(status_code=404, detail="Scoped knowledge base not found for this tenant.")
+        traces = (
+            db.query(ChatTrace)
+            .filter(ChatTrace.owner_id == owner_id, ChatTrace.kb_id == kb_match.id)
+            .order_by(ChatTrace.created_at.desc())
+            .limit(10)
+            .all()
+        )
+        docs = (
+            db.query(DocumentRecord)
+            .filter(
+                DocumentRecord.owner_id == owner_id,
+                DocumentRecord.kb_id == kb_match.id,
+                DocumentRecord.stage != "purged",
+            )
+            .order_by(DocumentRecord.created_at.desc())
+            .limit(20)
+            .all()
+        )
+    elif scope_kind == "tenant":
+        traces = (
+            db.query(ChatTrace)
+            .filter(ChatTrace.owner_id == owner_id)
+            .order_by(ChatTrace.created_at.desc())
+            .limit(10)
+            .all()
+        )
+        docs = (
+            db.query(DocumentRecord)
+            .filter(DocumentRecord.owner_id == owner_id, DocumentRecord.stage != "purged")
+            .order_by(DocumentRecord.created_at.desc())
+            .limit(20)
+            .all()
+        )
 
     actions = json.loads(bg.actions_taken_json or "[]")
     actions.append({"at": now.isoformat(), "actor_id": ctx.staff.id, "scope": bg.scope, "traces_viewed": len(traces)})
@@ -581,6 +789,7 @@ async def revoke_break_glass(
     bg = db.query(BreakGlassSession).filter(BreakGlassSession.session_id == session_id).first()
     if not bg:
         raise HTTPException(status_code=404, detail="Break-glass session not found.")
+    enforce_tenant_scope(ctx, bg.tenant_id)
     bg.status = "revoked"
     bg.expires_at = _now()
     db.commit()
@@ -612,6 +821,9 @@ async def list_approvals(
     db: Session = Depends(get_admin_db),
 ):
     q = db.query(ApprovalRequest)
+    assigned = ctx.staff.get_assigned_tenants()
+    if assigned is not None:
+        q = q.filter(ApprovalRequest.tenant_id.in_(assigned))
     if status_filter:
         q = q.filter(ApprovalRequest.status == status_filter)
     rows = q.order_by(ApprovalRequest.created_at.desc()).limit(100).all()
@@ -642,62 +854,201 @@ def _execute_approved_action(db: Session, req: ApprovalRequest, ctx: StaffContex
             return {"break_glass_status": "active", "expires_at": bg.expires_at.isoformat()}
 
     if action == "tenant.permanent_delete":
+        import shutil
+        from pathlib import Path
+        from app.core.config import settings as app_settings
+
         tenant = db.query(Tenant).filter(Tenant.id == req.resource_id).first()
-        if tenant:
-            # Crypto-shred KMS key + purge KBs/Qdrant + create deletion certificate + tombstone
-            enc = db.query(EncryptionRecord).filter(EncryptionRecord.tenant_id == tenant.id).first()
-            if enc:
-                enc.status = "destroyed"
-            owner_id = tenant.owner_user_id or tenant.id
-            kbs = db.query(KnowledgeBase).filter(KnowledgeBase.owner_id == owner_id).all()
-            for kb in kbs:
-                invalidate_kb_cache(kb.qdrant_col)
-                try:
-                    delete_collection(kb.qdrant_col)
-                except Exception:
-                    pass
-            db.query(WidgetKey).filter(WidgetKey.kb_id.in_([k.id for k in kbs])).update({"revoked_at": now}, synchronize_session=False) if kbs else None
-            db.query(User).filter((User.id == owner_id) | (User.workspace_owner_id == owner_id)).update({"is_active": False}, synchronize_session=False)
-            cert_id = f"delcert_{hashlib.sha256(f'{tenant.id}:{now.isoformat()}'.encode()).hexdigest()[:16]}"
-            tenant.tombstone_name_hash = hashlib.sha256(tenant.name.encode("utf-8")).hexdigest()
-            tenant.status = "deleted"
-            tenant.kms_key_status = "destroyed"
-            tenant.deletion_completed_at = now
-            tenant.deletion_certificate_id = cert_id
-            tenant.status_reason = req.reason
-            tenant.status_changed_at = now
-            tenant.status_changed_by = ctx.staff.id
+        if not tenant:
+            raise HTTPException(status_code=404, detail="Tenant not found.")
+
+        active_hold = (
+            db.query(LegalHold)
+            .filter(LegalHold.tenant_id == tenant.id, LegalHold.released_at.is_(None))
+            .first()
+        )
+        if active_hold:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Permanent deletion blocked by active Legal Hold ({active_hold.hold_id}): {active_hold.reason}",
+            )
+
+        if not tenant.deletion_scheduled_at or tenant.deletion_scheduled_at > now:
+            raise HTTPException(
+                status_code=409,
+                detail="Permanent deletion blocked: grace period has not been scheduled or completed.",
+            )
+
+        owner_id = tenant.owner_user_id or tenant.id
+        kbs = db.query(KnowledgeBase).filter(KnowledgeBase.owner_id == owner_id).all()
+        kb_ids = [k.id for k in kbs]
+
+        qdrant_errors: list[str] = []
+        for kb in kbs:
+            invalidate_kb_cache(kb.qdrant_col)
+            try:
+                delete_collection(kb.qdrant_col)
+            except Exception as exc:
+                qdrant_errors.append(f"{kb.id}: {exc}")
+
+        if qdrant_errors:
+            db.add(
+                DeletionVerification(
+                    tenant_id=tenant.id,
+                    kb_id="ALL",
+                    resource_label=f"tenant:{tenant.slug}",
+                    vector_purged=False,
+                    object_store_purged=False,
+                    cache_purged=True,
+                    replica_purged=False,
+                    status="failed",
+                )
+            )
             db.commit()
-            return {"deleted": True, "deletion_certificate_id": cert_id}
+            raise HTTPException(
+                status_code=502,
+                detail=f"Vector store deletion failed; permanent delete aborted and no certificate issued. Errors: {'; '.join(qdrant_errors)[:300]}",
+            )
+
+        for kb in kbs:
+            shutil.rmtree(Path(app_settings.UPLOAD_STORAGE_DIR) / kb.id, ignore_errors=True)
+        shutil.rmtree(Path(app_settings.UPLOAD_STORAGE_DIR) / f"tenant_{tenant.id}", ignore_errors=True)
+
+        tenant_user_ids = [
+            u.id
+            for u in db.query(User).filter((User.id == owner_id) | (User.workspace_owner_id == owner_id)).all()
+        ]
+        db.query(ChatFeedback).filter(ChatFeedback.owner_id == owner_id).delete(synchronize_session=False)
+        db.query(ChatTrace).filter(ChatTrace.owner_id == owner_id).delete(synchronize_session=False)
+        db.query(DocumentRecord).filter(DocumentRecord.owner_id == owner_id).delete(synchronize_session=False)
+        if kb_ids:
+            db.query(WidgetKey).filter(WidgetKey.kb_id.in_(kb_ids)).delete(synchronize_session=False)
+        db.query(KnowledgeBase).filter(KnowledgeBase.owner_id == owner_id).delete(synchronize_session=False)
+        ticket_ids = [
+            t.id
+            for t in db.query(SupportTicket).filter(SupportTicket.workspace_owner_id == owner_id).all()
+        ]
+        if ticket_ids:
+            db.query(SupportTicketMessage).filter(SupportTicketMessage.ticket_id.in_(ticket_ids)).delete(
+                synchronize_session=False
+            )
+            db.query(SupportTicket).filter(SupportTicket.id.in_(ticket_ids)).delete(synchronize_session=False)
+        db.query(WorkspaceInvite).filter(WorkspaceInvite.workspace_owner_id == owner_id).delete(
+            synchronize_session=False
+        )
+        if tenant_user_ids:
+            db.query(RefreshToken).filter(RefreshToken.user_id.in_(tenant_user_ids)).delete(
+                synchronize_session=False
+            )
+            db.query(User).filter(User.workspace_owner_id == owner_id).delete(synchronize_session=False)
+            db.query(User).filter(User.id == owner_id).delete(synchronize_session=False)
+
+        enc = db.query(EncryptionRecord).filter(EncryptionRecord.tenant_id == tenant.id).first()
+        kms_id = (enc.kms_key_id if enc else tenant.kms_key_id) or ""
+        kms_destroyed, kms_status = _destroy_kms_key(kms_id) if kms_id else (False, "no_kms_key")
+        if enc:
+            enc.status = kms_status
+
+        db.add(
+            DeletionVerification(
+                tenant_id=tenant.id,
+                kb_id="ALL",
+                resource_label=f"tenant:{tenant.slug}",
+                vector_purged=True,
+                object_store_purged=True,
+                cache_purged=True,
+                replica_purged=False,
+                status="verified",
+                verified_at=now,
+            )
+        )
+        cert_id = f"delcert_{hashlib.sha256(f'{tenant.id}:{now.isoformat()}'.encode()).hexdigest()[:16]}"
+        tenant.tombstone_name_hash = hashlib.sha256(tenant.name.encode("utf-8")).hexdigest()
+        tenant.status = "deleted"
+        tenant.kms_key_status = kms_status
+        tenant.pre_suspend_state_json = None
+        tenant.deletion_completed_at = now
+        tenant.deletion_certificate_id = cert_id
+        tenant.status_reason = req.reason
+        tenant.status_changed_at = now
+        tenant.status_changed_by = ctx.staff.id
+        db.commit()
+        return {
+            "deleted": True,
+            "deletion_certificate_id": cert_id,
+            "kms_key_status": kms_status,
+            "kms_destroyed": kms_destroyed,
+        }
 
     if action == "tenant.hard_suspend_purge":
         tenant = db.query(Tenant).filter(Tenant.id == req.resource_id).first()
-        if tenant:
-            owner_id = tenant.owner_user_id or tenant.id
-            tenant.status = "suspended"
-            tenant.status_reason = req.reason
-            tenant.status_changed_at = now
-            tenant.status_changed_by = ctx.staff.id
-            db.query(User).filter((User.id == owner_id) | (User.workspace_owner_id == owner_id)).update({"is_active": False}, synchronize_session=False)
-            kbs = db.query(KnowledgeBase).filter(KnowledgeBase.owner_id == owner_id).all()
-            for kb in kbs:
-                invalidate_kb_cache(kb.qdrant_col)
-                try:
-                    delete_collection(kb.qdrant_col)
-                except Exception:
-                    pass
-            db.commit()
-            return {"suspended_and_purged": True}
+        if not tenant:
+            raise HTTPException(status_code=404, detail="Tenant not found.")
+        owner_id = tenant.owner_user_id or tenant.id
+        kbs = db.query(KnowledgeBase).filter(KnowledgeBase.owner_id == owner_id).all()
+        kb_ids = [k.id for k in kbs]
+        qdrant_errors = []
+        for kb in kbs:
+            invalidate_kb_cache(kb.qdrant_col)
+            try:
+                delete_collection(kb.qdrant_col)
+            except Exception as exc:
+                qdrant_errors.append(f"{kb.id}: {exc}")
+        if qdrant_errors:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Vector store purge failed: {'; '.join(qdrant_errors)[:300]}",
+            )
+        tenant.status = "suspended"
+        tenant.status_reason = req.reason
+        tenant.status_changed_at = now
+        tenant.status_changed_by = ctx.staff.id
+        if kb_ids:
+            db.query(WidgetKey).filter(WidgetKey.kb_id.in_(kb_ids), WidgetKey.revoked_at.is_(None)).update(
+                {"revoked_at": now}, synchronize_session=False
+            )
+        all_user_ids = [
+            u.id
+            for u in db.query(User).filter((User.id == owner_id) | (User.workspace_owner_id == owner_id)).all()
+        ]
+        if all_user_ids:
+            db.query(User).filter(User.id.in_(all_user_ids)).update({"is_active": False}, synchronize_session=False)
+            db.query(RefreshToken).filter(
+                RefreshToken.user_id.in_(all_user_ids), RefreshToken.revoked_at.is_(None)
+            ).update({"revoked_at": now}, synchronize_session=False)
+        db.commit()
+        return {"suspended_and_purged": True}
 
     if action == "credential.rotate_provider_key":
+        import os
+
         cred = db.query(ProviderCredentialRef).filter(ProviderCredentialRef.id == req.resource_id).first()
-        if cred:
-            cred.last_rotated_at = now
-            cred.rotation_due_at = now + timedelta(days=90)
-            if payload.get("secret_ref"):
-                cred.secret_ref = payload["secret_ref"]
-            db.commit()
-            return {"credential_id": cred.id, "rotated_at": now.isoformat()}
+        if not cred:
+            raise HTTPException(status_code=404, detail="Provider credential reference not found.")
+        new_ref = (payload.get("secret_ref") or "").strip()
+        if not new_ref or new_ref == cred.secret_ref:
+            raise HTTPException(
+                status_code=400,
+                detail="Key rotation requires a new secret reference pointing to the rotated credential; no rotation performed.",
+            )
+        if new_ref.startswith("env://"):
+            env_name = new_ref[len("env://") :]
+            env_val = os.getenv(env_name, "").strip()
+            if not env_val or env_val.startswith("your_"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Target environment variable '{env_name}' is not set or contains a placeholder.",
+                )
+        else:
+            raise HTTPException(
+                status_code=501,
+                detail="External secret manager integration is not configured for automated rotation.",
+            )
+        cred.secret_ref = new_ref
+        cred.last_rotated_at = now
+        cred.rotation_due_at = now + timedelta(days=90)
+        db.commit()
+        return {"credential_id": cred.id, "secret_ref": cred.secret_ref, "rotated_at": now.isoformat()}
 
     if action == "keys.global_emergency_revoke":
         count = db.query(WidgetKey).filter(WidgetKey.revoked_at.is_(None)).update({"revoked_at": now}, synchronize_session=False)
@@ -730,38 +1081,11 @@ def _execute_approved_action(db: Session, req: ApprovalRequest, ctx: StaffContex
         return {"user_id": u_id, "mfa_reset_recorded": True}
 
     if action == "kb.reindex":
-        from admin.backend.models import IndexVersion, IngestionJob
-
         kb_id = req.resource_id
         kb = db.query(KnowledgeBase).filter(KnowledgeBase.id == kb_id).first()
-        if kb:
-            existing_vers = db.query(IndexVersion).filter(IndexVersion.kb_id == kb.id).count()
-            db.query(IndexVersion).filter(IndexVersion.kb_id == kb.id, IndexVersion.status == "active").update({"status": "retired"})
-            iv = IndexVersion(
-                kb_id=kb.id,
-                tenant_id=kb.owner_id,
-                version_label=f"v{existing_vers + 1}",
-                embedding_model=kb.get_pipeline_settings().get("embedding_model", "all-MiniLM-L6-v2"),
-                chunk_config_hash="bg_swap_approved",
-                vector_count=int(payload.get("chunks", 0)),
-                status="active",
-                swap_mode="blue_green",
-            )
-            job = IngestionJob(
-                tenant_id=kb.owner_id,
-                kb_id=kb.id,
-                job_type="reindex",
-                status="completed",
-                stage="indexed",
-                estimated_cost_usd=float(payload.get("estimated_cost_usd", 0.0)),
-                actual_cost_usd=float(payload.get("estimated_cost_usd", 0.0)),
-                started_at=now,
-                finished_at=now,
-            )
-            db.add(iv)
-            db.add(job)
-            db.commit()
-            return {"kb_id": kb.id, "index_version": iv.version_label, "job_id": job.job_id}
+        if not kb:
+            raise HTTPException(status_code=404, detail="Knowledge base not found.")
+        return execute_kb_reindex(db, kb, estimated_cost_usd=float(payload.get("estimated_cost_usd", 0.0)))
 
     return {"executed": True}
 
@@ -776,6 +1100,10 @@ async def decide_approval(
     req = db.query(ApprovalRequest).filter(ApprovalRequest.approval_id == approval_id).first()
     if not req:
         raise HTTPException(status_code=404, detail="Approval request not found.")
+    if req.tenant_id:
+        enforce_tenant_scope(ctx, req.tenant_id)
+    else:
+        require_fleet_wide_staff(ctx)
     if req.status != "pending":
         raise HTTPException(status_code=400, detail=f"Approval request is already '{req.status}'.")
     if req.expires_at <= _now():

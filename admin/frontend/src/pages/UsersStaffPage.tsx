@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, LogOut, Mail, Pencil, ShieldOff, Unlock } from 'lucide-react';
+import { Check, Copy, Lock, LogOut, Mail, Pencil, Unlock } from 'lucide-react';
 import { adminApi } from '../api/client';
 import { useAdminAuth } from '../context/AdminAuthContext';
 import {
@@ -56,7 +56,9 @@ export const UsersStaffPage: React.FC = () => {
         adminApi.get('/admin/users'),
         adminApi.get('/admin/staff'),
       ]);
-      if (uRes.status === 'fulfilled') setUsers(uRes.value.data.items);
+      if (uRes.status === 'fulfilled') {
+        setUsers(uRes.value.data.items || []);
+      }
       if (sRes.status === 'fulfilled') {
         setStaffRows(sRes.value.data.items);
         setStaffKpis(sRes.value.data.kpis);
@@ -73,18 +75,20 @@ export const UsersStaffPage: React.FC = () => {
     loadAll();
   }, []);
 
-  const userAction = async (userId: string, action: 'unlock' | 'force-logout' | 'resend-invite' | 'disable' | 'reset-mfa') => {
+  const userAction = async (userId: string, action: 'unlock' | 'force-logout' | 'disable') => {
     const key = `${userId}:${action}`;
     setBusyKey(key);
+    setError(null);
     try {
-      const res = await adminApi.post(`/admin/users/${userId}/${action}`, {
+      await adminApi.post(`/admin/users/${userId}/${action}`, {
         reason: `Support operator executed ${action}`,
       });
-      setNotice(
-        res.data?.approval_id
-          ? `MFA reset submitted for two-person approval (${res.data.approval_id}).`
-          : `Action '${action}' completed.`
-      );
+      const messages: Record<typeof action, string> = {
+        unlock: 'Customer account unlocked and re-enabled.',
+        disable: 'Customer account locked and active sessions revoked.',
+        'force-logout': 'Active sessions revoked.',
+      };
+      setNotice(messages[action]);
       await loadAll();
     } catch (err: unknown) {
       const ax = err as { response?: { data?: { detail?: string } } };
@@ -262,24 +266,28 @@ export const UsersStaffPage: React.FC = () => {
                     <td className="py-2.5">
                       {canWrite('users_staff') && (
                         <div className="flex flex-wrap justify-end gap-1.5">
-                          <ActionButton
-                            variant="neutral"
-                            icon={<Unlock className="w-3 h-3" aria-hidden="true" />}
-                            loading={busyKey === `${u.id}:unlock`}
-                            disabled={busyKey !== null}
-                            onClick={() => userAction(u.id, 'unlock')}
-                          >
-                            Unlock
-                          </ActionButton>
-                          <ActionButton
-                            variant="info"
-                            icon={<Mail className="w-3 h-3" aria-hidden="true" />}
-                            loading={busyKey === `${u.id}:resend-invite`}
-                            disabled={busyKey !== null}
-                            onClick={() => userAction(u.id, 'resend-invite')}
-                          >
-                            Resend Invite
-                          </ActionButton>
+                          {u.status === 'disabled' && (
+                            <ActionButton
+                              variant="neutral"
+                              icon={<Unlock className="w-3 h-3" aria-hidden="true" />}
+                              loading={busyKey === `${u.id}:unlock`}
+                              disabled={busyKey !== null}
+                              onClick={() => userAction(u.id, 'unlock')}
+                            >
+                              Unlock
+                            </ActionButton>
+                          )}
+                          {u.status === 'active' && me?.role_id === 'owner' && (
+                            <ActionButton
+                              variant="danger"
+                              icon={<Lock className="w-3 h-3" aria-hidden="true" />}
+                              loading={busyKey === `${u.id}:disable`}
+                              disabled={busyKey !== null}
+                              onClick={() => userAction(u.id, 'disable')}
+                            >
+                              Lock
+                            </ActionButton>
+                          )}
                           <ActionButton
                             variant="neutral"
                             icon={<LogOut className="w-3 h-3" aria-hidden="true" />}
@@ -288,15 +296,6 @@ export const UsersStaffPage: React.FC = () => {
                             onClick={() => userAction(u.id, 'force-logout')}
                           >
                             Force Logout
-                          </ActionButton>
-                          <ActionButton
-                            variant="danger"
-                            icon={<ShieldOff className="w-3 h-3" aria-hidden="true" />}
-                            loading={busyKey === `${u.id}:reset-mfa`}
-                            disabled={busyKey !== null}
-                            onClick={() => userAction(u.id, 'reset-mfa')}
-                          >
-                            Reset MFA
                           </ActionButton>
                         </div>
                       )}

@@ -23,11 +23,8 @@ from admin.backend.models import (
     AlertEvent,
     AlertRule,
     Incident,
-    IncidentUpdate,
     IngestionJob,
-    PlatformLogEntry,
     ProviderStatusCheck,
-    ServiceTrace,
     SystemSetting,
     Tenant,
     _now,
@@ -74,7 +71,11 @@ async def get_platform_health(
     groq_ok = bool(os.getenv("GROQ_API_KEY", "").strip()) and not os.getenv("GROQ_API_KEY", "").startswith("your_")
 
     providers = db.query(ProviderStatusCheck).all()
-    tenants = db.query(Tenant).limit(20).all()
+    t_q = db.query(Tenant)
+    assigned = ctx.staff.get_assigned_tenants()
+    if assigned is not None:
+        t_q = t_q.filter(Tenant.id.in_(assigned))
+    tenants = t_q.limit(20).all()
 
     heatmap = [
         {
@@ -222,27 +223,15 @@ async def get_observability_metrics(
     ctx: StaffContext = Depends(require_permission("observability", "R")),
     db: Session = Depends(get_admin_db),
 ):
-    traces = db.query(ServiceTrace).order_by(ServiceTrace.created_at.desc()).limit(200).all()
-    if traces:
-        totals = sorted(t.total_ms for t in traces)
-        p50 = totals[len(totals) // 2]
-        p95 = totals[min(len(totals) - 1, int(len(totals) * 0.95))]
-        p99 = totals[min(len(totals) - 1, int(len(totals) * 0.99))]
-        stage_lat = {
-            "embedding_ms": round(sum(t.embed_ms for t in traces) / len(traces), 1),
-            "retrieval_ms": round(sum(t.retrieval_ms for t in traces) / len(traces), 1),
-            "rerank_ms": round(sum(t.rerank_ms for t in traces) / len(traces), 1),
-            "llm_ttft_ms": round(sum(t.llm_ttft_ms for t in traces) / len(traces), 1),
-            "p50_total_ms": p50,
-            "p95_total_ms": p95,
-            "p99_total_ms": p99,
-        }
-    else:
-        stage_lat = {"embedding_ms": 14, "retrieval_ms": 26, "rerank_ms": 0, "llm_ttft_ms": 145, "p50_total_ms": 280, "p95_total_ms": 640, "p99_total_ms": 980}
+    stage_lat = {"embedding_ms": 0, "retrieval_ms": 0, "rerank_ms": 0, "llm_ttft_ms": 0, "p50_total_ms": 0, "p95_total_ms": 0, "p99_total_ms": 0}
 
     # Noisy-neighbor detector based on 24h trace share
     since = _now() - timedelta(hours=24)
-    recent_chats = db.query(ChatTrace).filter(ChatTrace.created_at >= since).all()
+    rc_q = db.query(ChatTrace).filter(ChatTrace.created_at >= since)
+    assigned = ctx.staff.get_assigned_tenants()
+    if assigned is not None:
+        rc_q = rc_q.filter(ChatTrace.owner_id.in_(assigned))
+    recent_chats = rc_q.all()
     total_q = max(1, len(recent_chats))
     by_tenant: Dict[str, int] = {}
     for ct in recent_chats:
@@ -271,43 +260,24 @@ async def search_tenant_logs(
 ):
     """Logs and traces explorer with MANDATORY tenant filter and redacted content."""
     enforce_tenant_scope(ctx, tenant_id)
-    q = db.query(PlatformLogEntry).filter(PlatformLogEntry.tenant_id == tenant_id)
-    if severity:
-        q = q.filter(PlatformLogEntry.severity == severity)
-    if service:
-        q = q.filter(PlatformLogEntry.service == service)
-    logs = q.order_by(PlatformLogEntry.created_at.desc()).limit(100).all()
-
     traces = (
-        db.query(ServiceTrace)
-        .filter(ServiceTrace.tenant_id == tenant_id)
-        .order_by(ServiceTrace.created_at.desc())
+        db.query(ChatTrace)
+        .filter(ChatTrace.owner_id == tenant_id)
+        .order_by(ChatTrace.created_at.desc())
         .limit(50)
         .all()
     )
     return {
         "tenant_id": tenant_id,
-        "logs": [
-            {
-                "id": lg.id,
-                "request_id": lg.request_id,
-                "trace_id": lg.trace_id,
-                "service": lg.service,
-                "severity": lg.severity,
-                "error_code": lg.error_code,
-                "message_redacted": lg.message_redacted,
-                "created_at": lg.created_at.isoformat(),
-            }
-            for lg in logs
-        ],
+        "logs": [],
         "traces": [
             {
-                "trace_id": tr.trace_id,
-                "request_id": tr.request_id,
-                "model_id": tr.model_id,
-                "total_ms": tr.total_ms,
-                "retrieval_count": tr.retrieval_count,
-                "error_code": tr.error_code,
+                "trace_id": tr.id,
+                "request_id": tr.id,
+                "model_id": tr.config_version,
+                "total_ms": 0,
+                "retrieval_count": 0,
+                "error_code": None,
                 "created_at": tr.created_at.isoformat(),
             }
             for tr in traces
@@ -320,9 +290,13 @@ async def list_alerts_and_rules(
     ctx: StaffContext = Depends(require_permission("observability", "R")),
     db: Session = Depends(get_admin_db),
 ):
-    alerts = db.query(AlertEvent).order_by(AlertEvent.triggered_at.desc()).limit(100).all()
-    rules = db.query(AlertRule).all()
-    incidents = db.query(Incident).order_by(Incident.started_at.desc()).limit(50).all()
+    assigned = ctx.staff.get_assigned_tenants()
+    alert_q = db.query(AlertEvent)
+    if assigned is not None:
+        alert_q = alert_q.filter(AlertEvent.tenant_id.in_(assigned))
+    alerts = alert_q.order_by(AlertEvent.triggered_at.desc()).limit(100).all()
+    rules = db.query(AlertRule).all() if assigned is None else []
+    incidents = db.query(Incident).order_by(Incident.started_at.desc()).limit(50).all() if assigned is None else []
     return {
         "alerts": [
             {
@@ -451,8 +425,6 @@ async def declare_incident(
         commander=ctx.staff.email,
     )
     db.add(inc)
-    db.flush()
-    db.add(IncidentUpdate(incident_id=inc.id, status="investigating", message=body.message, author_id=ctx.staff.id))
     db.commit()
     record_audit_event(
         db,

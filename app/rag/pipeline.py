@@ -144,8 +144,9 @@ def _contextualize_query(
                 {"role": "system", "content": _QUERY_REWRITE_PROMPT},
                 {"role": "user", "content": prompt},
             ],
-            max_tokens=96,
+            max_tokens=512,
             temperature=0.0,
+            extra_body={"reasoning_effort": "low"},
         )
         rewritten = (resp.choices[0].message.content or "").strip()
         rewritten = rewritten.strip("\"'` \n")
@@ -283,6 +284,8 @@ def chat(
     history: Optional[List[Dict[str, Any]]] = None,
     tenant_id: Optional[str] = None,
     exclude_sources: Optional[List[str]] = None,
+    use_cache: bool = True,
+    model_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Process a user query through the full RAG pipeline against a target knowledge base.
@@ -337,7 +340,8 @@ def chat(
         and retrieval_query.strip().lower() == query.strip().lower()
         and _ANAPHORIC_RE.search(query)
     )
-    if not is_ambiguous_unresolved:
+    active_model = (model_override or settings.GROQ_MODEL).strip() or settings.GROQ_MODEL
+    if use_cache and not is_ambiguous_unresolved:
         cache_kwargs = {"tenant_id": tenant_id} if tenant_id else {}
         cached = get_cached_answer(
             query=retrieval_query,
@@ -347,6 +351,11 @@ def chat(
         )
         if cached is not None:
             logger.info("Returning cached answer for kb=%s", active_kb)
+            if isinstance(cached, dict) and "usage" not in cached:
+                cached = {
+                    **cached,
+                    "usage": {"input_tokens": 0, "output_tokens": 0, "model": active_model, "cached": True},
+                }
             return cached
     # --------------------------------
 
@@ -381,6 +390,7 @@ def chat(
             "query": query,
             "knowledge_base": active_kb,
             "grounded": False,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "model": active_model, "cached": False},
         }
 
     # Step 4: Build context-augmented prompt
@@ -413,6 +423,12 @@ def chat(
     # tokenizer encodes densely), halve the context and retry once.
     # -------------------------------------------------------------------------
     client = get_groq_client()
+    usage_info: Dict[str, Any] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "model": active_model,
+        "cached": False,
+    }
 
     def _call_groq(msg: str) -> str:
         """Call Groq and return the answer text."""
@@ -422,11 +438,21 @@ def chat(
             {"role": "user", "content": msg},
         ]
         resp = client.chat.completions.create(
-            model=settings.GROQ_MODEL,
+            model=active_model,
             messages=groq_messages,
             max_tokens=settings.GROQ_MAX_TOKENS,
             temperature=settings.GROQ_TEMPERATURE,
+            extra_body={"reasoning_effort": "low"} if "gpt-oss" in active_model else None,
         )
+        raw_usage = getattr(resp, "usage", None)
+        if raw_usage is not None:
+            usage_info["input_tokens"] = int(getattr(raw_usage, "prompt_tokens", 0) or 0)
+            usage_info["output_tokens"] = int(getattr(raw_usage, "completion_tokens", 0) or 0)
+        else:
+            est_in = max(1, (len(SYSTEM_PROMPT) + len(msg)) // 4)
+            content = resp.choices[0].message.content or ""
+            usage_info["input_tokens"] = est_in
+            usage_info["output_tokens"] = max(1, len(content) // 4)
         return resp.choices[0].message.content or ""
 
     try:
@@ -470,7 +496,7 @@ def chat(
         })
 
     # ----- Write to Semantic Cache -----
-    if not is_ambiguous_unresolved:
+    if use_cache and not is_ambiguous_unresolved:
         set_kwargs = {"tenant_id": tenant_id} if tenant_id else {}
         set_cached_answer(
             query=retrieval_query,
@@ -488,4 +514,38 @@ def chat(
         "query": query,
         "knowledge_base": active_kb,
         "grounded": True,
+        "usage": usage_info,
     }
+
+# Has to be removed when push to production
+import functools
+import time
+
+
+def _timed(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        start = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            logger.warning("TIMING %s: %.2fs", fn.__name__, time.perf_counter() - start)
+    return wrapper
+
+
+_contextualize_query = _timed(_contextualize_query)
+embed_text = _timed(embed_text)
+get_cached_answer = _timed(get_cached_answer)
+search = _timed(search)
+chat = _timed(chat)
+
+
+from app.rag import vector_store as _vs
+
+_qc = _vs.get_client()
+for _name in ("query_batch_points", "query_points", "scroll"):
+    setattr(_qc, _name, _timed(getattr(_qc, _name)))
+_vs._find_fuzzy_keyword_matches = _timed(_vs._find_fuzzy_keyword_matches)
+
+_completions = get_groq_client().chat.completions
+_completions.create = _timed(_completions.create)

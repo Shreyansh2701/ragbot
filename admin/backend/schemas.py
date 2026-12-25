@@ -205,14 +205,6 @@ class MaintenanceUpdateRequest(StrictSchema):
     reason: str = Field(..., min_length=4, max_length=500)
 
 
-class AnnouncementCreateRequest(StrictSchema):
-    title: str = Field(..., min_length=3, max_length=160)
-    body: str = Field(..., min_length=4, max_length=2000)
-    severity: Literal["info", "warning", "critical"] = "info"
-    target_scope: str = Field("all", max_length=32)
-    reason: str = Field(..., min_length=4, max_length=500)
-
-
 class CredentialActionRequest(StrictSchema):
     provider: Optional[str] = None
     purpose: Optional[str] = None
@@ -280,11 +272,6 @@ class BlocklistCreateRequest(StrictSchema):
     entry_type: Literal["email", "domain", "ip", "widget_origin"]
     value: str = Field(..., min_length=2, max_length=255)
     reason: str = Field(..., min_length=4, max_length=500)
-
-
-class AbuseResolveRequest(StrictSchema):
-    status: Literal["reviewing", "cleared", "actioned"]
-    resolution: str = Field(..., min_length=4, max_length=500)
 
 
 class ReindexRequest(StrictSchema):

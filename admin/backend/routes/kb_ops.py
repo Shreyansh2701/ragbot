@@ -17,17 +17,20 @@ from sqlalchemy.orm import Session
 from admin.backend.audit import record_audit_event
 from admin.backend.config import admin_settings
 from admin.backend.database import get_admin_db, iso_or_none
-from admin.backend.dependencies import StaffContext, require_permission, require_step_up
+from admin.backend.dependencies import StaffContext, enforce_tenant_scope, require_permission, require_step_up
 from admin.backend.models import (
     DeletionVerification,
     IndexVersion,
     IngestionJob,
     LegalHold,
     Tenant,
-    TenantConnector,
     _now,
 )
-from admin.backend.routes.audit_governance import create_approval_request, requires_peer_approval
+from admin.backend.routes.audit_governance import (
+    create_approval_request,
+    execute_kb_reindex,
+    requires_peer_approval,
+)
 from admin.backend.schemas import ReasonOnlyRequest, ReindexRequest
 from app.db.models import DocumentRecord, KnowledgeBase
 from app.rag.vector_store import delete_file_chunks
@@ -94,17 +97,27 @@ async def list_ingestion_ops_queues(
 ):
     jobs_q = db.query(IngestionJob)
     docs_q = db.query(DocumentRecord).filter(DocumentRecord.stage != "purged")
+    verif_q = db.query(DeletionVerification)
+    iv_q = db.query(IndexVersion)
+    assigned = ctx.staff.get_assigned_tenants()
+    if assigned is not None:
+        jobs_q = jobs_q.filter(IngestionJob.tenant_id.in_(assigned))
+        docs_q = docs_q.filter(DocumentRecord.owner_id.in_(assigned))
+        verif_q = verif_q.filter(DeletionVerification.tenant_id.in_(assigned))
+        iv_q = iv_q.filter(IndexVersion.tenant_id.in_(assigned))
     if tenant_id:
+        enforce_tenant_scope(ctx, tenant_id)
         jobs_q = jobs_q.filter(IngestionJob.tenant_id == tenant_id)
         docs_q = docs_q.filter(DocumentRecord.owner_id == tenant_id)
+        verif_q = verif_q.filter(DeletionVerification.tenant_id == tenant_id)
+        iv_q = iv_q.filter(IndexVersion.tenant_id == tenant_id)
     if stage:
         docs_q = docs_q.filter(DocumentRecord.stage == stage)
 
     jobs = jobs_q.order_by(IngestionJob.queued_at.desc()).limit(100).all()
     failed_docs = docs_q.filter(DocumentRecord.stage.in_(["failed", "quarantined"])).order_by(DocumentRecord.updated_at.desc()).limit(100).all()
-    connectors = db.query(TenantConnector).all()
-    verifications = db.query(DeletionVerification).order_by(DeletionVerification.requested_at.desc()).limit(50).all()
-    index_versions = db.query(IndexVersion).order_by(IndexVersion.created_at.desc()).limit(50).all()
+    verifications = verif_q.order_by(DeletionVerification.requested_at.desc()).limit(50).all()
+    index_versions = iv_q.order_by(IndexVersion.created_at.desc()).limit(50).all()
 
     error_breakdown: dict[str, int] = {}
     for d in failed_docs:
@@ -144,19 +157,7 @@ async def list_ingestion_ops_queues(
             for d in failed_docs
         ],
         "error_breakdown": error_breakdown,
-        "connectors": [
-            {
-                "connector_id": c.id,
-                "tenant_id": c.tenant_id,
-                "type": c.connector_type,
-                "name": c.name,
-                "auth_status": c.auth_status,
-                "last_sync_status": c.last_sync_status,
-                "error_count": c.error_count,
-                "docs_synced": c.docs_synced,
-            }
-            for c in connectors
-        ],
+        "connectors": [],
         "deletion_verifications": [
             {
                 "id": v.id,
@@ -198,6 +199,7 @@ async def retry_ingestion_job(
     job = db.query(IngestionJob).filter(IngestionJob.job_id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Ingestion job not found.")
+    enforce_tenant_scope(ctx, job.tenant_id)
     job.attempts += 1
     job.status = "queued"
     job.dlq = False
@@ -231,6 +233,7 @@ async def quarantine_document(
     doc = db.query(DocumentRecord).filter(DocumentRecord.id == doc_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
+    enforce_tenant_scope(ctx, doc.owner_id)
     prev = doc.stage
     doc.stage = "quarantined"
     doc.error_code = "admin_quarantine"
@@ -265,6 +268,7 @@ async def force_purge_document(
     doc = db.query(DocumentRecord).filter(DocumentRecord.id == doc_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
+    enforce_tenant_scope(ctx, doc.owner_id)
     kb = db.query(KnowledgeBase).filter(KnowledgeBase.id == doc.kb_id).first()
 
     # Check active Legal Hold
@@ -294,8 +298,27 @@ async def force_purge_document(
         try:
             vec_ok = bool(delete_file_chunks(kb.qdrant_col, doc.filename))
         except Exception:
-            vec_ok = True  # Gracefully handle offline Qdrant in dev/test
+            vec_ok = False
         invalidate_kb_cache(kb.qdrant_col)
+
+    if not vec_ok:
+        verif = DeletionVerification(
+            tenant_id=doc.owner_id,
+            kb_id=doc.kb_id,
+            document_id=doc.id,
+            resource_label=doc.filename,
+            vector_purged=False,
+            object_store_purged=False,
+            cache_purged=True,
+            replica_purged=False,
+            status="failed",
+        )
+        db.add(verif)
+        db.commit()
+        raise HTTPException(
+            status_code=502,
+            detail="Vector store chunk purge failed; document was not marked purged.",
+        )
 
     if doc.storage_path:
         try:
@@ -315,11 +338,11 @@ async def force_purge_document(
         kb_id=doc.kb_id,
         document_id=doc.id,
         resource_label=doc.filename,
-        vector_purged=vec_ok,
+        vector_purged=True,
         object_store_purged=True,
         cache_purged=True,
-        replica_purged=True,
-        status="verified" if vec_ok else "failed",
+        replica_purged=False,
+        status="verified",
         verified_at=_now(),
     )
     db.add(verif)
@@ -352,6 +375,7 @@ async def trigger_kb_reindex(
     kb = db.query(KnowledgeBase).filter(KnowledgeBase.id == kb_id).first()
     if not kb:
         raise HTTPException(status_code=404, detail="Knowledge base not found.")
+    enforce_tenant_scope(ctx, kb.owner_id)
     docs = db.query(DocumentRecord).filter(DocumentRecord.kb_id == kb.id, DocumentRecord.stage == "indexed").all()
     chunks = sum(d.chunks_count or 0 for d in docs)
     est_cost = body.estimated_cost_usd if body.estimated_cost_usd is not None else round(max(0.05, chunks * 0.0005), 2)
@@ -371,32 +395,7 @@ async def trigger_kb_reindex(
             )
             return {"status": "pending_approval", "estimated_cost_usd": est_cost, "approval_id": approval.approval_id}
 
-    existing_vers = db.query(IndexVersion).filter(IndexVersion.kb_id == kb.id).count()
-    db.query(IndexVersion).filter(IndexVersion.kb_id == kb.id, IndexVersion.status == "active").update({"status": "retired"})
-    iv = IndexVersion(
-        kb_id=kb.id,
-        tenant_id=kb.owner_id,
-        version_label=f"v{existing_vers + 1}",
-        embedding_model=kb.get_pipeline_settings().get("embedding_model", "all-MiniLM-L6-v2"),
-        chunk_config_hash="bg_swap_ok",
-        vector_count=chunks,
-        status="active",
-        swap_mode="blue_green",
-    )
-    job = IngestionJob(
-        tenant_id=kb.owner_id,
-        kb_id=kb.id,
-        job_type="reindex",
-        status="completed",
-        stage="indexed",
-        estimated_cost_usd=est_cost,
-        actual_cost_usd=est_cost,
-        started_at=_now(),
-        finished_at=_now(),
-    )
-    db.add(iv)
-    db.add(job)
-    db.commit()
+    exec_res = execute_kb_reindex(db, kb, estimated_cost_usd=est_cost)
     record_audit_event(
         db,
         action="kb_ops.reindex",
@@ -405,13 +404,20 @@ async def trigger_kb_reindex(
         actor_id=ctx.staff.id,
         actor_role=ctx.role,
         tenant_id=kb.owner_id,
-        after={"index_version": iv.version_label, "estimated_cost_usd": est_cost},
+        outcome="success" if exec_res["job_status"] == "completed" else "failed",
+        after={
+            "index_version": exec_res["index_version"],
+            "job_status": exec_res["job_status"],
+            "reindexed_documents": exec_res["reindexed_documents"],
+            "missing_source_documents": exec_res["missing_source_documents"],
+            "estimated_cost_usd": est_cost,
+        },
         reason=body.reason,
         ip_address=ctx.client_ip,
         request_id=ctx.request_id,
         session_id=ctx.session.id,
     )
-    return {"kb_id": kb.id, "job_id": job.job_id, "index_version": iv.version_label, "estimated_cost_usd": est_cost}
+    return {**exec_res, "estimated_cost_usd": est_cost}
 
 
 @router.post("/admin/tenants/{tenant_id}/ingestion-pause")
@@ -425,6 +431,7 @@ async def toggle_tenant_ingestion(
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found.")
+    enforce_tenant_scope(ctx, tenant.id)
     tenant.ingestion_paused = paused
     db.commit()
     record_audit_event(

@@ -91,36 +91,46 @@ export const AbuseFraudPage: React.FC = () => {
           <Panel title="Blocklist Manager (Emails, Domains, IPs, Origins)">
             <div className="space-y-4 text-xs">
               {canWrite('abuse_fraud') && (
-                <form onSubmit={addBlock} className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <select
-                    value={blockForm.entry_type}
-                    onChange={(e) => setBlockForm({ ...blockForm, entry_type: e.target.value })}
-                    className="rounded-[4px] border border-[#d9d9dd] dark:border-[#363640] bg-white dark:bg-[#17171c] px-2.5 py-2"
-                  >
-                    <option value="email">email</option>
-                    <option value="domain">domain</option>
-                    <option value="ip">ip</option>
-                    <option value="widget_origin">widget_origin</option>
-                  </select>
-                  <input
-                    type="text"
-                    required
-                    placeholder="spam-domain.com"
-                    value={blockForm.value}
-                    onChange={(e) => setBlockForm({ ...blockForm, value: e.target.value })}
-                    className="rounded-[4px] border border-[#d9d9dd] dark:border-[#363640] bg-white dark:bg-[#17171c] px-3 py-2"
-                  />
-                  <div className="flex gap-2">
+                <form onSubmit={addBlock} className="space-y-2.5">
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <select
+                      aria-label="Blocklist entry type"
+                      value={blockForm.entry_type}
+                      onChange={(e) => setBlockForm({ ...blockForm, entry_type: e.target.value })}
+                      className="sm:w-36 shrink-0 rounded-[4px] border border-[#d9d9dd] dark:border-[#363640] bg-white dark:bg-[#17171c] px-2.5 py-2 text-[#17171c] dark:text-[#f2f2f2] focus:outline-none focus:ring-2 focus:ring-[#003c33]/25 dark:focus:ring-[#489688]/40"
+                    >
+                      <option value="email">email</option>
+                      <option value="domain">domain</option>
+                      <option value="ip">ip</option>
+                      <option value="widget_origin">widget_origin</option>
+                    </select>
+                    <input
+                      type="text"
+                      required
+                      aria-label="Blocklist value"
+                      placeholder="spam-domain.com"
+                      value={blockForm.value}
+                      onChange={(e) => setBlockForm({ ...blockForm, value: e.target.value })}
+                      className="min-w-0 flex-1 rounded-[4px] border border-[#d9d9dd] dark:border-[#363640] bg-white dark:bg-[#17171c] px-3 py-2 text-[#17171c] dark:text-[#f2f2f2] placeholder:text-[#75758a] focus:outline-none focus:ring-2 focus:ring-[#003c33]/25 dark:focus:ring-[#489688]/40"
+                    />
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
                     <input
                       type="text"
                       required
                       minLength={4}
+                      aria-label="Blocklist reason"
                       placeholder="Reason"
                       value={blockForm.reason}
                       onChange={(e) => setBlockForm({ ...blockForm, reason: e.target.value })}
-                      className="flex-1 rounded-[4px] border border-[#d9d9dd] dark:border-[#363640] bg-white dark:bg-[#17171c] px-3 py-2"
+                      className="min-w-0 flex-1 rounded-[4px] border border-[#d9d9dd] dark:border-[#363640] bg-white dark:bg-[#17171c] px-3 py-2 text-[#17171c] dark:text-[#f2f2f2] placeholder:text-[#75758a] focus:outline-none focus:ring-2 focus:ring-[#003c33]/25 dark:focus:ring-[#489688]/40"
                     />
-                    <button type="submit" className="rounded-[32px] bg-[#17171c] text-white px-4 py-2">Block</button>
+                    <button
+                      type="submit"
+                      className="shrink-0 whitespace-nowrap rounded-[32px] border border-transparent bg-[#17171c] hover:bg-[#003c33] dark:bg-[#003c33] dark:hover:bg-[#065246] dark:text-[#edfce9] text-white font-medium px-5 py-2 transition-colors focus:outline-none focus:ring-2 focus:ring-[#003c33]/40"
+                    >
+                      Block
+                    </button>
                   </div>
                 </form>
               )}

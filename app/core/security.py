@@ -25,8 +25,9 @@ from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.db.models import User, WidgetKey, _now
+from app.db.models import KnowledgeBase, User, WidgetKey, _now
 from app.db.session import get_db
+from app.services.admin_controls import check_blocklists, check_maintenance_mode, check_tenant_access
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +245,7 @@ async def get_current_user(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Workspace owner is inactive.",
             )
+    check_tenant_access(db, user.get_workspace_owner_id(), allow_soft_suspended=True)
     return user
 
 
@@ -271,6 +273,7 @@ async def get_current_user_or_widget(
             if not owner:
                 logger.warning("Chat access denied: workspace owner inactive for user_id=%s", user.id)
                 raise HTTPException(status_code=401, detail="Workspace owner is inactive.")
+        check_tenant_access(db, user.get_workspace_owner_id(), allow_soft_suspended=False)
         return user, None
 
     raw_key = x_widget_key or x_api_key
@@ -377,6 +380,26 @@ def resolve_widget_key(
     if not matched or not matched.is_active:
         logger.warning("Rejected invalid or revoked widget key (prefixes=%s)", prefixes)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or revoked widget key.")
+
+    owner = (
+        db.query(User)
+        .join(KnowledgeBase, KnowledgeBase.owner_id == User.id)
+        .filter(KnowledgeBase.id == matched.kb_id)
+        .first()
+    )
+    if not owner or not owner.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is suspended.")
+
+    tenant = check_tenant_access(db, owner.id, allow_soft_suspended=False)
+    check_maintenance_mode(
+        db,
+        is_write=False,
+        region=tenant.get("region") if tenant else None,
+    )
+
+    req_origin = request.headers.get("origin", "").strip() or request.headers.get("referer", "").strip()
+    peer_ip = request.client.host if request.client else "unknown"
+    check_blocklists(db, ip=peer_ip, widget_origin=req_origin or None)
 
     scopes = matched.get_scopes()
     if required_scope and required_scope not in scopes:

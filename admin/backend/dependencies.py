@@ -6,6 +6,7 @@ RBAC matrix, tenant scoping, step-up re-authentication, and friction checks.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import uuid
 from dataclasses import dataclass
@@ -43,11 +44,55 @@ class StaffContext:
         return self.session.last_step_up_at >= cutoff
 
 
+def _ip_matches_entries(ip_str: str, entries: list[str]) -> bool:
+    clean = (ip_str or "").strip()
+    if not clean or not entries:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+    except ValueError:
+        return clean in entries
+    for entry in entries:
+        if entry == clean:
+            return True
+        try:
+            if "/" in entry:
+                if ip_obj in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif ip_obj == ipaddress.ip_address(entry):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def get_client_ip(request: Request) -> str:
+    """Extract client IP safely.
+
+    Only trusts X-Forwarded-For when the immediate peer is explicitly listed in
+    ADMIN_TRUSTED_PROXIES, and walks the chain right-to-left to return the first
+    untrusted hop (preventing spoofed leftmost X-Forwarded-For values).
+    """
+    peer_ip = request.client.host if request.client else "unknown"
+    trusted = admin_settings.trusted_proxy_entries()
     xff = request.headers.get("x-forwarded-for")
-    if xff and request.client and request.client.host in {"127.0.0.1", "::1"}:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    if xff and trusted and _ip_matches_entries(peer_ip, trusted):
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        for hop in reversed(hops):
+            try:
+                ipaddress.ip_address(hop)
+            except ValueError:
+                continue
+            if not _ip_matches_entries(hop, trusted):
+                return hop
+        # All hops were trusted proxies; fall back to leftmost valid hop
+        for hop in hops:
+            try:
+                ipaddress.ip_address(hop)
+                return hop
+            except ValueError:
+                continue
+    return peer_ip
 
 
 def get_request_id(request: Request) -> str:
@@ -156,6 +201,15 @@ def enforce_tenant_scope(ctx: StaffContext, tenant_id: str) -> None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Staff account is restricted to assigned tenants only.",
+        )
+
+
+def require_fleet_wide_staff(ctx: StaffContext) -> None:
+    """Reject tenant-scoped staff from global/fleet-wide platform endpoints."""
+    if ctx.staff.get_assigned_tenants() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This global platform operation is restricted to fleet-wide staff.",
         )
 
 

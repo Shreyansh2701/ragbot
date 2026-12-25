@@ -20,6 +20,7 @@ from admin.backend.config import admin_settings
 from admin.backend.database import get_admin_db
 from admin.backend.dependencies import StaffContext, get_client_ip, get_current_staff_ctx, get_request_id
 from admin.backend.models import StaffInvite, StaffRole, StaffSession, StaffUser, _now
+from admin.backend.rate_limit import admin_limiter
 from admin.backend.schemas import (
     AcceptStaffInviteRequest,
     BootstrapOwnerRequest,
@@ -52,6 +53,50 @@ from admin.backend.security import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin/auth", tags=["Admin Auth"])
+
+
+def _check_staff_lockout(staff: StaffUser, db: Session, request: Request, action: str) -> None:
+    now = _now()
+    locked_until = getattr(staff, "locked_until", None)
+    if locked_until and locked_until > now:
+        remaining = int((locked_until - now).total_seconds())
+        record_audit_event(
+            db,
+            action=f"{action}_locked",
+            resource_type="staff_user",
+            resource_id=staff.id,
+            actor_id=staff.id,
+            actor_role=staff.role_id,
+            outcome="denied",
+            reason=f"Account locked for {remaining}s after repeated failed attempts",
+            ip_address=get_client_ip(request),
+            request_id=get_request_id(request),
+        )
+        raise HTTPException(
+            status_code=423,
+            detail=f"Account temporarily locked due to repeated failed attempts. Retry in {max(1, remaining)} seconds.",
+            headers={"Retry-After": str(max(1, remaining))},
+        )
+    if locked_until and locked_until <= now:
+        staff.locked_until = None
+        staff.failed_login_count = 0
+        db.commit()
+
+
+def _record_failed_attempt(staff: StaffUser, db: Session) -> bool:
+    """Increment failed attempts and lock account when threshold is reached. Returns True if newly locked."""
+    staff.failed_login_count = (staff.failed_login_count or 0) + 1
+    locked = False
+    if staff.failed_login_count >= admin_settings.AUTH_MAX_FAILED_ATTEMPTS:
+        staff.locked_until = _now() + timedelta(minutes=admin_settings.AUTH_LOCKOUT_MINUTES)
+        locked = True
+    db.commit()
+    return locked
+
+
+def _clear_failed_attempts(staff: StaffUser) -> None:
+    staff.failed_login_count = 0
+    staff.locked_until = None
 
 
 def _verify_refresh_csrf(request: Request) -> None:
@@ -101,7 +146,7 @@ def _issue_session_tokens(
     db.add(session)
     staff.last_login_at = now
     staff.last_login_ip = get_client_ip(request)
-    staff.failed_login_count = 0
+    _clear_failed_attempts(staff)
     db.commit()
     db.refresh(session)
 
@@ -154,6 +199,7 @@ async def bootstrap_status(request: Request, db: Session = Depends(get_admin_db)
 
 
 @router.post("/bootstrap", status_code=201)
+@admin_limiter.limit(admin_settings.RATE_LIMIT_AUTH)
 async def bootstrap_initial_owner(
     request: Request,
     body: BootstrapOwnerRequest,
@@ -238,6 +284,7 @@ async def preview_staff_invite(
 
 
 @router.post("/accept-invite")
+@admin_limiter.limit(admin_settings.RATE_LIMIT_AUTH)
 async def accept_staff_invite(
     request: Request,
     body: AcceptStaffInviteRequest,
@@ -296,6 +343,7 @@ async def accept_staff_invite(
 
 
 @router.post("/login")
+@admin_limiter.limit(admin_settings.RATE_LIMIT_AUTH)
 async def staff_login(
     request: Request,
     body: StaffLoginRequest,
@@ -307,22 +355,30 @@ async def staff_login(
 
     email = body.email.lower().strip()
     staff = db.query(StaffUser).filter(StaffUser.email == email).first()
+    if staff and staff.status == "active":
+        _check_staff_lockout(staff, db, request, "staff.login")
     if not staff or staff.status != "active" or not verify_password(body.password, staff.hashed_pw):
+        locked_now = False
         if staff:
-            staff.failed_login_count = (staff.failed_login_count or 0) + 1
-            db.commit()
+            locked_now = _record_failed_attempt(staff, db)
         record_audit_event(
             db,
-            action="staff.login_failed",
+            action="staff.login_locked" if locked_now else "staff.login_failed",
             resource_type="staff_user",
             resource_id=staff.id if staff else None,
             actor_id=staff.id if staff else None,
             actor_role=staff.role_id if staff else None,
             outcome="failed",
-            after={"email": email},
+            after={"email": email, "locked": locked_now},
             ip_address=client_ip,
             request_id=get_request_id(request),
         )
+        if locked_now:
+            raise HTTPException(
+                status_code=423,
+                detail="Account temporarily locked due to repeated failed attempts.",
+                headers={"Retry-After": str(admin_settings.AUTH_LOCKOUT_MINUTES * 60)},
+            )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid staff email or password.")
 
     if not staff.mfa_enabled or not staff.mfa_secret_enc:
@@ -349,6 +405,7 @@ async def staff_login(
 
 
 @router.post("/mfa/enroll")
+@admin_limiter.limit(admin_settings.RATE_LIMIT_AUTH)
 async def confirm_mfa_enrollment(
     request: Request,
     response: Response,
@@ -359,9 +416,17 @@ async def confirm_mfa_enrollment(
     staff = db.query(StaffUser).filter(StaffUser.id == payload["sub"], StaffUser.status == "active").first()
     if not staff or not staff.mfa_secret_enc:
         raise HTTPException(status_code=401, detail="Staff account unavailable for MFA enrollment.")
+    _check_staff_lockout(staff, db, request, "staff.mfa_enroll")
 
     secret = decrypt_totp_secret(staff.mfa_secret_enc)
     if not verify_totp_code(secret, body.totp_code):
+        locked_now = _record_failed_attempt(staff, db)
+        if locked_now:
+            raise HTTPException(
+                status_code=423,
+                detail="Account temporarily locked due to repeated failed MFA attempts.",
+                headers={"Retry-After": str(admin_settings.AUTH_LOCKOUT_MINUTES * 60)},
+            )
         raise HTTPException(status_code=401, detail="Invalid 6-digit TOTP authenticator code.")
 
     raw_codes, hashed_json = generate_recovery_codes()
@@ -388,6 +453,7 @@ async def confirm_mfa_enrollment(
 
 
 @router.post("/mfa/verify")
+@admin_limiter.limit(admin_settings.RATE_LIMIT_AUTH)
 async def verify_mfa_login(
     request: Request,
     response: Response,
@@ -398,6 +464,7 @@ async def verify_mfa_login(
     staff = db.query(StaffUser).filter(StaffUser.id == payload["sub"], StaffUser.status == "active").first()
     if not staff or not staff.mfa_enabled or not staff.mfa_secret_enc:
         raise HTTPException(status_code=401, detail="Staff MFA configuration invalid.")
+    _check_staff_lockout(staff, db, request, "staff.mfa")
 
     method_used = "totp"
     verified = False
@@ -413,23 +480,32 @@ async def verify_mfa_login(
             method_used = "recovery_code"
 
     if not verified:
+        locked_now = _record_failed_attempt(staff, db)
         record_audit_event(
             db,
-            action="staff.mfa_failed",
+            action="staff.mfa_locked" if locked_now else "staff.mfa_failed",
             resource_type="staff_user",
             resource_id=staff.id,
             actor_id=staff.id,
             actor_role=staff.role_id,
             outcome="failed",
+            after={"locked": locked_now},
             ip_address=get_client_ip(request),
             request_id=get_request_id(request),
         )
+        if locked_now:
+            raise HTTPException(
+                status_code=423,
+                detail="Account temporarily locked due to repeated failed MFA attempts.",
+                headers={"Retry-After": str(admin_settings.AUTH_LOCKOUT_MINUTES * 60)},
+            )
         raise HTTPException(status_code=401, detail="Invalid MFA verification code.")
 
     return _issue_session_tokens(db, staff=staff, request=request, response=response, mfa_method=method_used)
 
 
 @router.post("/step-up")
+@admin_limiter.limit(admin_settings.RATE_LIMIT_AUTH)
 async def step_up_auth(
     request: Request,
     body: StepUpRequest,
@@ -437,12 +513,43 @@ async def step_up_auth(
     db: Session = Depends(get_admin_db),
 ):
     """Re-authenticate with password + TOTP before destructive/financial actions."""
-    if not verify_password(body.password, ctx.staff.hashed_pw):
-        raise HTTPException(status_code=401, detail="Step-up password verification failed.")
-    if not ctx.staff.mfa_secret_enc or not verify_totp_code(decrypt_totp_secret(ctx.staff.mfa_secret_enc), body.totp_code):
-        raise HTTPException(status_code=401, detail="Step-up TOTP verification failed.")
+    _check_staff_lockout(ctx.staff, db, request, "staff.step_up")
+    pw_ok = verify_password(body.password, ctx.staff.hashed_pw)
+    totp_ok = bool(
+        ctx.staff.mfa_secret_enc
+        and verify_totp_code(decrypt_totp_secret(ctx.staff.mfa_secret_enc), body.totp_code)
+    )
+    if not pw_ok or not totp_ok:
+        locked_now = _record_failed_attempt(ctx.staff, db)
+        if locked_now:
+            ctx.session.revoked_at = _now()
+            db.commit()
+        record_audit_event(
+            db,
+            action="staff.step_up_locked" if locked_now else "staff.step_up_failed",
+            resource_type="staff_session",
+            resource_id=ctx.session.id,
+            actor_id=ctx.staff.id,
+            actor_role=ctx.role,
+            outcome="failed",
+            after={"locked": locked_now},
+            ip_address=ctx.client_ip,
+            request_id=ctx.request_id,
+            session_id=ctx.session.id,
+        )
+        if locked_now:
+            raise HTTPException(
+                status_code=423,
+                detail="Account temporarily locked due to repeated failed step-up attempts.",
+                headers={"Retry-After": str(admin_settings.AUTH_LOCKOUT_MINUTES * 60)},
+            )
+        raise HTTPException(
+            status_code=401,
+            detail="Step-up password verification failed." if not pw_ok else "Step-up TOTP verification failed.",
+        )
 
     now = _now()
+    _clear_failed_attempts(ctx.staff)
     ctx.session.last_step_up_at = now
     db.commit()
 
@@ -462,6 +569,7 @@ async def step_up_auth(
 
 
 @router.post("/refresh")
+@admin_limiter.limit(admin_settings.RATE_LIMIT_AUTH)
 async def refresh_staff_session(
     request: Request,
     response: Response,

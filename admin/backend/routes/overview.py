@@ -23,7 +23,6 @@ from admin.backend.models import (
     MaintenanceWindow,
     ProviderStatusCheck,
     Tenant,
-    TenantConnector,
     UsageRollup,
     _now,
 )
@@ -47,17 +46,27 @@ async def get_overview_dashboard(
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
     tenants = db.query(Tenant).all()
-    if ctx.staff.get_assigned_tenants() is not None:
-        assigned = set(ctx.staff.get_assigned_tenants() or [])
+    assigned_list = ctx.staff.get_assigned_tenants()
+    assigned = set(assigned_list) if assigned_list is not None else None
+    if assigned is not None:
         tenants = [t for t in tenants if t.id in assigned]
 
     active_tenants_count = sum(1 for t in tenants if t.status == "active")
     suspended_tenants_count = sum(1 for t in tenants if t.status in ("suspended", "soft_suspended"))
 
     # Platform strip
-    queries_24h = db.query(ChatTrace).filter(ChatTrace.created_at >= since_24h).count()
-    failed_docs = db.query(DocumentRecord).filter(DocumentRecord.stage.in_(["failed", "quarantined"])).count()
-    backlog_docs = db.query(DocumentRecord).filter(DocumentRecord.stage.in_(["queued", "uploading", "parsing", "chunking", "embedding"])).count()
+    tr_q = db.query(ChatTrace).filter(ChatTrace.created_at >= since_24h)
+    fd_q = db.query(DocumentRecord).filter(DocumentRecord.stage.in_(["failed", "quarantined"]))
+    bd_q = db.query(DocumentRecord).filter(DocumentRecord.stage.in_(["queued", "uploading", "parsing", "chunking", "embedding"]))
+    kb_q = db.query(KnowledgeBase)
+    if assigned is not None:
+        tr_q = tr_q.filter(ChatTrace.owner_id.in_(assigned))
+        fd_q = fd_q.filter(DocumentRecord.owner_id.in_(assigned))
+        bd_q = bd_q.filter(DocumentRecord.owner_id.in_(assigned))
+        kb_q = kb_q.filter(KnowledgeBase.owner_id.in_(assigned))
+    queries_24h = tr_q.count()
+    failed_docs = fd_q.count()
+    backlog_docs = bd_q.count()
     providers = db.query(ProviderStatusCheck).all()
     avg_p95 = round(sum(p.p95_latency_ms for p in providers) / max(1, len(providers))) if providers else 180
     avg_err = round(sum(p.error_5xx_rate for p in providers) / max(1, len(providers)), 2) if providers else 0.0
@@ -65,28 +74,44 @@ async def get_overview_dashboard(
     # Cost strip (only show financial COGS/margin if role has full usage_cogs R)
     can_view_cogs = has_permission(ctx.role, "usage_cogs", "R")
     month_key = now.strftime("%Y-%m")
-    rollups = db.query(UsageRollup).filter(UsageRollup.period_type == "month", UsageRollup.period_key == month_key).all()
+    roll_q = db.query(UsageRollup).filter(UsageRollup.period_type == "month", UsageRollup.period_key == month_key)
+    if assigned is not None:
+        roll_q = roll_q.filter(UsageRollup.tenant_id.in_(assigned))
+    rollups = roll_q.all()
     cogs_cents = sum(r.cogs_cents for r in rollups)
     if cogs_cents == 0:
-        cost_rows = db.query(CostEvent).filter(CostEvent.occurred_at >= month_start).all()
+        ce_q = db.query(CostEvent).filter(CostEvent.occurred_at >= month_start)
+        if assigned is not None:
+            ce_q = ce_q.filter(CostEvent.tenant_id.in_(assigned))
+        cost_rows = ce_q.all()
         cogs_cents = int(round(sum(c.total_cost_usd for c in cost_rows) * 100))
 
     days_elapsed = max(1, now.day)
     projected_spend_cents = int(round((cogs_cents / days_elapsed) * 30))
 
     # Needs attention
-    open_critical_alerts = db.query(AlertEvent).filter(AlertEvent.status == "open", AlertEvent.severity == "critical").all()
-    pending_approvals = db.query(ApprovalRequest).filter(ApprovalRequest.status == "pending").count()
-    pending_break_glass = db.query(BreakGlassSession).filter(BreakGlassSession.status == "requested").count()
+    al_q = db.query(AlertEvent).filter(AlertEvent.status == "open", AlertEvent.severity == "critical")
+    ap_q = db.query(ApprovalRequest).filter(ApprovalRequest.status == "pending")
+    bg_q = db.query(BreakGlassSession).filter(BreakGlassSession.status == "requested")
+    if assigned is not None:
+        al_q = al_q.filter(AlertEvent.tenant_id.in_(assigned))
+        ap_q = ap_q.filter(ApprovalRequest.tenant_id.in_(assigned))
+        bg_q = bg_q.filter(BreakGlassSession.tenant_id.in_(assigned))
+    open_critical_alerts = al_q.all()
+    pending_approvals = ap_q.count()
+    pending_break_glass = bg_q.count()
     failed_provisioning = [t for t in tenants if t.status == "provisioning_failed"]
-    failing_connectors = db.query(TenantConnector).filter(TenantConnector.auth_status.in_(["expired", "expiring"])).count()
+    failing_connectors = 0
 
     # Daily query chart (last 7 days)
     chart_series = []
     for offset in range(6, -1, -1):
         day_dt = (now - timedelta(days=offset)).replace(hour=0, minute=0, second=0, microsecond=0)
         next_dt = day_dt + timedelta(days=1)
-        q_cnt = db.query(ChatTrace).filter(ChatTrace.created_at >= day_dt, ChatTrace.created_at < next_dt).count()
+        dq_q = db.query(ChatTrace).filter(ChatTrace.created_at >= day_dt, ChatTrace.created_at < next_dt)
+        if assigned is not None:
+            dq_q = dq_q.filter(ChatTrace.owner_id.in_(assigned))
+        q_cnt = dq_q.count()
         signups_cnt = sum(1 for t in tenants if day_dt <= t.created_at < next_dt)
         chart_series.append(
             {
@@ -114,7 +139,7 @@ async def get_overview_dashboard(
             "error_rate_pct": avg_err,
             "ingestion_backlog": backlog_docs,
             "failed_documents": failed_docs,
-            "total_kbs": db.query(KnowledgeBase).count(),
+            "total_kbs": kb_q.count(),
             "availability_vs_slo_pct": 99.96,
             "providers": [
                 {

@@ -69,6 +69,7 @@ class StaffUser(AdminBase):
     last_login_at = Column(DateTime, nullable=True)
     last_login_ip = Column(String(64), nullable=True)
     failed_login_count = Column(Integer, default=0, nullable=False)
+    locked_until = Column(DateTime, nullable=True)
     created_by = Column(String(36), nullable=True)
     created_at = Column(DateTime, default=_now, nullable=False)
     updated_at = Column(DateTime, default=_now, onupdate=_now, nullable=False)
@@ -163,6 +164,7 @@ class Tenant(AdminBase):
     csm_owner_id = Column(String(36), nullable=True)
     internal_notes = Column(Text, nullable=True)
     ingestion_paused = Column(Boolean, default=False, nullable=False)
+    pre_suspend_state_json = Column(Text, nullable=True)
     health_score = Column(Integer, default=85, nullable=False)
     deletion_scheduled_at = Column(DateTime, nullable=True)
     deletion_completed_at = Column(DateTime, nullable=True)
@@ -320,19 +322,6 @@ class TenantBudget(AdminBase):
     updated_at = Column(DateTime, default=_now, onupdate=_now, nullable=False)
 
 
-class ProviderInvoice(AdminBase):
-    __tablename__ = "provider_invoices"
-
-    id = Column(String(36), primary_key=True, default=_uuid)
-    provider = Column(String(64), nullable=False)
-    period_month = Column(String(10), nullable=False)
-    billed_amount_usd = Column(Float, nullable=False)
-    computed_cogs_usd = Column(Float, nullable=False)
-    status = Column(String(24), default="matched", nullable=False)
-    notes = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=_now, nullable=False)
-
-
 # ---------------------------------------------------------------------------
 # 5. Platform Configuration
 # ---------------------------------------------------------------------------
@@ -425,7 +414,7 @@ class FeatureFlag(AdminBase):
     description = Column(Text, nullable=False)
     default_state = Column(Boolean, default=False, nullable=False)
     is_kill_switch = Column(Boolean, default=False, nullable=False)
-    targeting_mode = Column(String(24), default="all", nullable=False)  # all | plans | tenants | percentage | regions
+    targeting_mode = Column(String(24), default="all", nullable=False)  # all | tenants | percentage | regions
     targeting_json = Column(Text, default="{}", nullable=False)
     owner = Column(String(120), default="platform", nullable=False)
     created_at = Column(DateTime, default=_now, nullable=False)
@@ -448,7 +437,7 @@ class RateLimitRule(AdminBase):
     __tablename__ = "rate_limit_rules"
 
     id = Column(String(36), primary_key=True, default=_uuid)
-    scope = Column(String(24), nullable=False)  # global | plan | tenant | key | endpoint
+    scope = Column(String(24), nullable=False)  # global | tenant | key | endpoint
     target_id = Column(String(80), nullable=True)
     endpoint_pattern = Column(String(120), default="/chat", nullable=False)
     rps = Column(Integer, default=20, nullable=False)
@@ -471,22 +460,6 @@ class MaintenanceWindow(AdminBase):
     scheduled_end = Column(DateTime, nullable=True)
     updated_by = Column(String(36), nullable=True)
     updated_at = Column(DateTime, default=_now, onupdate=_now, nullable=False)
-
-
-class Announcement(AdminBase):
-    __tablename__ = "announcements"
-
-    id = Column(String(36), primary_key=True, default=_uuid)
-    title = Column(String(160), nullable=False)
-    body = Column(Text, nullable=False)
-    severity = Column(String(16), default="info", nullable=False)  # info | warning | critical
-    target_scope = Column(String(32), default="all", nullable=False)
-    target_values_json = Column(Text, default="[]", nullable=False)
-    starts_at = Column(DateTime, default=_now, nullable=False)
-    ends_at = Column(DateTime, nullable=True)
-    active = Column(Boolean, default=True, nullable=False)
-    created_by = Column(String(36), nullable=True)
-    created_at = Column(DateTime, default=_now, nullable=False)
 
 
 class SystemSetting(AdminBase):
@@ -542,23 +515,6 @@ class IndexVersion(AdminBase):
     created_at = Column(DateTime, default=_now, nullable=False)
 
 
-class TenantConnector(AdminBase):
-    __tablename__ = "connectors"
-
-    id = Column(String(36), primary_key=True, default=_uuid)
-    tenant_id = Column(String(36), nullable=False, index=True)
-    kb_id = Column(String(36), nullable=True)
-    connector_type = Column(String(48), nullable=False)  # gdrive | notion | confluence | s3 | web_crawl | sharepoint
-    name = Column(String(120), nullable=False)
-    auth_status = Column(String(24), default="connected", nullable=False)  # connected | expiring | expired | disabled
-    token_expires_at = Column(DateTime, nullable=True)
-    last_sync_at = Column(DateTime, nullable=True)
-    last_sync_status = Column(String(24), default="success", nullable=False)
-    next_sync_at = Column(DateTime, nullable=True)
-    error_count = Column(Integer, default=0, nullable=False)
-    docs_synced = Column(Integer, default=0, nullable=False)
-
-
 class DeletionVerification(AdminBase):
     __tablename__ = "deletion_verifications"
 
@@ -575,55 +531,6 @@ class DeletionVerification(AdminBase):
     status = Column(String(24), default="pending", nullable=False)  # pending | verified | blocked | failed
     requested_at = Column(DateTime, default=_now, nullable=False)
     verified_at = Column(DateTime, nullable=True)
-
-
-# ---------------------------------------------------------------------------
-# 7. Keys & Webhooks
-# ---------------------------------------------------------------------------
-
-
-class PlatformAdminKey(AdminBase):
-    __tablename__ = "platform_admin_keys"
-
-    id = Column(String(36), primary_key=True, default=_uuid)
-    name = Column(String(120), nullable=False)
-    key_prefix = Column(String(24), nullable=False, index=True)
-    hashed_key = Column(Text, nullable=False)
-    scopes_json = Column(Text, default='["admin:read"]', nullable=False)
-    created_by = Column(String(36), nullable=True)
-    last_used_at = Column(DateTime, nullable=True)
-    expires_at = Column(DateTime, nullable=True)
-    revoked_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=_now, nullable=False)
-
-
-class WebhookEndpoint(AdminBase):
-    __tablename__ = "webhook_endpoints"
-
-    id = Column(String(36), primary_key=True, default=_uuid)
-    tenant_id = Column(String(36), nullable=False, index=True)
-    url = Column(String(500), nullable=False)
-    events_json = Column(Text, default='["document.indexed","query.completed"]', nullable=False)
-    secret_status = Column(String(24), default="configured", nullable=False)
-    status = Column(String(24), default="active", nullable=False)  # active | disabled | degraded
-    success_rate = Column(Float, default=100.0, nullable=False)
-    created_at = Column(DateTime, default=_now, nullable=False)
-
-
-class WebhookDelivery(AdminBase):
-    __tablename__ = "webhook_deliveries"
-
-    id = Column(String(36), primary_key=True, default=_uuid)
-    endpoint_id = Column(String(36), ForeignKey("webhook_endpoints.id", ondelete="CASCADE"), nullable=False, index=True)
-    tenant_id = Column(String(36), nullable=False, index=True)
-    event_id = Column(String(64), nullable=False)
-    event_type = Column(String(64), nullable=False)
-    attempt = Column(Integer, default=1, nullable=False)
-    response_code = Column(Integer, nullable=True)
-    latency_ms = Column(Integer, default=0, nullable=False)
-    status = Column(String(24), default="delivered", nullable=False)  # delivered | failed | dlq
-    next_retry_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=_now, nullable=False)
 
 
 # ---------------------------------------------------------------------------
@@ -737,18 +644,6 @@ class ControlEvidence(AdminBase):
     last_verified_at = Column(DateTime, default=_now, nullable=False)
     evidence_artifact_url = Column(String(300), nullable=True)
     owner = Column(String(80), nullable=False)
-
-
-class SecurityFinding(AdminBase):
-    __tablename__ = "security_findings"
-
-    id = Column(String(36), primary_key=True, default=_uuid)
-    title = Column(String(200), nullable=False)
-    severity = Column(String(16), nullable=False)  # low | medium | high | critical
-    status = Column(String(24), default="open", nullable=False)  # open | mitigating | resolved
-    owner = Column(String(120), nullable=False)
-    due_date = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=_now, nullable=False)
 
 
 # ---------------------------------------------------------------------------
@@ -880,17 +775,6 @@ class Incident(AdminBase):
     resolved_at = Column(DateTime, nullable=True)
 
 
-class IncidentUpdate(AdminBase):
-    __tablename__ = "incident_updates"
-
-    id = Column(String(36), primary_key=True, default=_uuid)
-    incident_id = Column(String(36), ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False, index=True)
-    status = Column(String(24), nullable=False)
-    message = Column(Text, nullable=False)
-    author_id = Column(String(36), nullable=True)
-    created_at = Column(DateTime, default=_now, nullable=False)
-
-
 class ProviderStatusCheck(AdminBase):
     __tablename__ = "provider_status_checks"
 
@@ -907,59 +791,9 @@ class ProviderStatusCheck(AdminBase):
     checked_at = Column(DateTime, default=_now, nullable=False)
 
 
-class PlatformLogEntry(AdminBase):
-    __tablename__ = "platform_logs"
-
-    id = Column(String(36), primary_key=True, default=_uuid)
-    tenant_id = Column(String(36), nullable=False, index=True)
-    request_id = Column(String(64), nullable=False, index=True)
-    trace_id = Column(String(64), nullable=True, index=True)
-    service = Column(String(32), nullable=False)
-    severity = Column(String(16), default="info", nullable=False)
-    error_code = Column(String(64), nullable=True)
-    message_redacted = Column(Text, nullable=False)  # NEVER prompt or document text
-    environment = Column(String(12), default="live", nullable=False)
-    region = Column(String(32), default="us-east-1", nullable=False)
-    created_at = Column(DateTime, default=_now, nullable=False, index=True)
-
-
-class ServiceTrace(AdminBase):
-    __tablename__ = "service_traces"
-
-    trace_id = Column(String(64), primary_key=True)
-    tenant_id = Column(String(36), nullable=False, index=True)
-    kb_id = Column(String(36), nullable=True)
-    request_id = Column(String(64), nullable=False, index=True)
-    model_id = Column(String(80), nullable=True)
-    embed_ms = Column(Integer, default=12, nullable=False)
-    retrieval_ms = Column(Integer, default=24, nullable=False)
-    rerank_ms = Column(Integer, default=0, nullable=False)
-    llm_ttft_ms = Column(Integer, default=140, nullable=False)
-    total_ms = Column(Integer, default=320, nullable=False)
-    retrieval_count = Column(Integer, default=5, nullable=False)
-    error_code = Column(String(64), nullable=True)
-    created_at = Column(DateTime, default=_now, nullable=False, index=True)
-
-
 # ---------------------------------------------------------------------------
-# 11. Risk: Abuse & Fraud
+# 11. Risk: Blocklists
 # ---------------------------------------------------------------------------
-
-
-class AbuseFlag(AdminBase):
-    __tablename__ = "abuse_flags"
-
-    id = Column(String(36), primary_key=True, default=_uuid)
-    tenant_id = Column(String(36), nullable=False, index=True)
-    flag_type = Column(String(32), nullable=False, index=True)  # signup_risk | usage_abuse | content_policy | payment_fraud
-    risk_score = Column(Integer, default=50, nullable=False)
-    signals_json = Column(Text, default="[]", nullable=False)
-    category = Column(String(64), nullable=True)  # Metadata category only
-    status = Column(String(24), default="open", nullable=False, index=True)  # open | reviewing | cleared | actioned
-    reviewer_id = Column(String(36), nullable=True)
-    resolution = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=_now, nullable=False)
-    resolved_at = Column(DateTime, nullable=True)
 
 
 class BlocklistEntry(AdminBase):
@@ -970,34 +804,6 @@ class BlocklistEntry(AdminBase):
     value = Column(String(255), nullable=False)
     reason = Column(Text, nullable=False)
     added_by = Column(String(36), nullable=False)
-    created_at = Column(DateTime, default=_now, nullable=False)
-
-
-# ---------------------------------------------------------------------------
-# 12. Product Analytics
-# ---------------------------------------------------------------------------
-
-
-class CohortMetric(AdminBase):
-    __tablename__ = "cohorts"
-
-    id = Column(String(36), primary_key=True, default=_uuid)
-    signup_month = Column(String(10), nullable=False, index=True)
-    cohort_size = Column(Integer, default=0, nullable=False)
-    m1_retained_pct = Column(Float, default=0.0, nullable=False)
-    m2_retained_pct = Column(Float, default=0.0, nullable=False)
-    m3_retained_pct = Column(Float, default=0.0, nullable=False)
-    m6_retained_pct = Column(Float, default=0.0, nullable=False)
-
-
-class NpsResponse(AdminBase):
-    __tablename__ = "nps_responses"
-
-    id = Column(String(36), primary_key=True, default=_uuid)
-    tenant_id = Column(String(36), nullable=False, index=True)
-    score = Column(Integer, nullable=False)  # 0..10
-    category = Column(String(16), nullable=False)  # promoter | passive | detractor
-    feedback_theme = Column(String(80), nullable=True)
     created_at = Column(DateTime, default=_now, nullable=False)
 
 

@@ -188,13 +188,14 @@ describe('Super Admin Frontend Security & UX Invariants', () => {
     });
   });
 
-  it('applies distinct light and dark mode active pill backgrounds on UsersStaffPage tabs and renders row actions as pill buttons', async () => {
+  it('renders Lock on active users for Owner, Unlock on disabled users, and removes Reset MFA and Resend Invite from tenant users', async () => {
     vi.mocked(adminApi.get).mockImplementation((url: string) => {
       if (url === '/admin/users') {
         return Promise.resolve({
           data: {
             items: [
-              { id: 'u_1', email: 'demo@test.com', tenant_name: "demo's Workspace", tenant_role: 'owner', status: 'active' },
+              { id: 'u_active', email: 'demo@test.com', tenant_name: "demo's Workspace", tenant_role: 'owner', status: 'active' },
+              { id: 'u_disabled', email: 'locked@test.com', tenant_name: "demo's Workspace", tenant_role: 'viewer', status: 'disabled' },
             ],
           },
         } as never);
@@ -206,6 +207,18 @@ describe('Super Admin Frontend Security & UX Invariants', () => {
     });
     vi.mocked(adminApi.post).mockResolvedValue({ data: { status: 'ok' } } as never);
 
+    // Non-owner does not see Lock on active users, still sees Unlock on disabled users
+    mockStaffProfile = { id: 'sup_1', role_id: 'support' };
+    const { unmount } = render(<UsersStaffPage />);
+    expect(await screen.findByText('demo@test.com')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Reset MFA' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Resend Invite' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Lock' })).toBeNull();
+    expect(screen.getAllByRole('button', { name: 'Unlock' })).toHaveLength(1);
+    unmount();
+
+    // Owner sees Lock on active row, Unlock on disabled row, Force Logout on both, and no Reset MFA or Resend Invite
+    mockStaffProfile = { id: 'owner_1', role_id: 'owner' };
     render(<UsersStaffPage />);
 
     const usersTab = await screen.findByRole('button', { name: 'Tenant Users (Metadata)' });
@@ -214,18 +227,35 @@ describe('Super Admin Frontend Security & UX Invariants', () => {
     expect(usersTab).toHaveClass('bg-[#17171c]', 'dark:bg-[#003c33]', 'dark:text-[#edfce9]');
     expect(staffTab).not.toHaveClass('dark:bg-[#003c33]');
 
+    expect(screen.queryByRole('button', { name: 'Reset MFA' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Resend Invite' })).toBeNull();
+
+    const lockBtn = screen.getByRole('button', { name: 'Lock' });
     const unlockBtn = screen.getByRole('button', { name: 'Unlock' });
-    const inviteBtn = screen.getByRole('button', { name: 'Resend Invite' });
-    const logoutBtn = screen.getByRole('button', { name: 'Force Logout' });
-    const mfaBtn = screen.getByRole('button', { name: 'Reset MFA' });
-    for (const btn of [unlockBtn, inviteBtn, logoutBtn, mfaBtn]) {
+    const logoutBtns = screen.getAllByRole('button', { name: 'Force Logout' });
+    expect(logoutBtns).toHaveLength(2);
+    for (const btn of [lockBtn, unlockBtn, ...logoutBtns]) {
       expect(btn).toHaveClass('rounded-[30px]', 'border');
       expect(btn).not.toHaveClass('hover:underline');
     }
 
-    fireEvent.click(logoutBtn);
+    fireEvent.click(lockBtn);
     await waitFor(() => {
-      expect(adminApi.post).toHaveBeenCalledWith('/admin/users/u_1/force-logout', {
+      expect(adminApi.post).toHaveBeenCalledWith('/admin/users/u_active/disable', {
+        reason: 'Support operator executed disable',
+      });
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Unlock' }));
+    await waitFor(() => {
+      expect(adminApi.post).toHaveBeenCalledWith('/admin/users/u_disabled/unlock', {
+        reason: 'Support operator executed unlock',
+      });
+    });
+
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Force Logout' }))[0]);
+    await waitFor(() => {
+      expect(adminApi.post).toHaveBeenCalledWith('/admin/users/u_active/force-logout', {
         reason: 'Support operator executed force-logout',
       });
     });

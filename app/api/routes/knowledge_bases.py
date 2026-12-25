@@ -48,6 +48,12 @@ from app.schemas import (
     UpdateKBRequest,
     UploadResponse,
 )
+from app.services.admin_controls import (
+    check_ingestion_allowed,
+    check_maintenance_mode,
+    check_tenant_access,
+    record_usage_and_cost_event,
+)
 from app.services.cache import invalidate_kb_cache
 
 logger = logging.getLogger(__name__)
@@ -548,6 +554,8 @@ async def create_knowledge_base(
     """Create a new knowledge base in `test` or `live` environment."""
     require_workspace_role(current_user, {"owner", "admin", "member"})
     owner_id = get_workspace_owner_id(current_user)
+    tenant = check_tenant_access(db, owner_id, allow_soft_suspended=False)
+    check_maintenance_mode(db, is_write=True, region=tenant.get("region") if tenant else None)
 
     try:
         kb = crud.create_kb(db, owner_id, body.display_name, environment=body.environment)
@@ -585,6 +593,9 @@ async def update_knowledge_base(
 ):
     """Update display name or pipeline settings on an owned knowledge base."""
     require_workspace_role(current_user, {"owner", "admin", "member"})
+    owner_id = get_workspace_owner_id(current_user)
+    tenant = check_tenant_access(db, owner_id, allow_soft_suspended=False)
+    check_maintenance_mode(db, is_write=True, region=tenant.get("region") if tenant else None)
     kb = get_owned_kb_or_404(kb_id, current_user, db)
     try:
         kb = crud.update_kb(
@@ -622,6 +633,8 @@ async def promote_to_live(
     """
     require_workspace_role(current_user, {"owner", "admin", "member"})
     owner_id = get_workspace_owner_id(current_user)
+    tenant = check_tenant_access(db, owner_id, allow_soft_suspended=False)
+    check_maintenance_mode(db, is_write=True, region=tenant.get("region") if tenant else None)
     source_kb = get_owned_kb_or_404(kb_id, current_user, db)
     if source_kb.environment == "live":
         raise HTTPException(status_code=400, detail="Source knowledge base is already in live environment.")
@@ -674,6 +687,9 @@ async def delete_knowledge_base(
 ):
     """Delete a knowledge base, its stored files, and its Qdrant collection."""
     require_workspace_role(current_user, {"owner", "admin", "member"})
+    owner_id = get_workspace_owner_id(current_user)
+    tenant = check_tenant_access(db, owner_id, allow_soft_suspended=False)
+    check_maintenance_mode(db, is_write=True, region=tenant.get("region") if tenant else None)
     kb = get_owned_kb_or_404(kb_id, current_user, db)
     qdrant_col = kb.qdrant_col
     display_name = kb.display_name
@@ -724,6 +740,8 @@ async def _handle_upload_internal(
     raise_on_ingest_error: bool,
 ) -> UploadResponse:
     require_workspace_role(current_user, {"owner", "admin", "member"})
+    owner_id = get_workspace_owner_id(current_user)
+    check_ingestion_allowed(db, owner_id)
     raw_name = Path(file.filename or "document").name
     safe_filename = re.sub(r"[^a-zA-Z0-9_.\- ]", "_", raw_name).strip().lstrip(".")
     suffix = Path(safe_filename).suffix.lower()
@@ -822,6 +840,18 @@ async def _handle_upload_internal(
         )
 
     chunk_count = int(result.get("chunks", 0) or 0)
+    record_usage_and_cost_event(
+        db,
+        owner_id=kb.owner_id,
+        kb_id=kb.id,
+        event_type="embedding_tokens",
+        model_id=kb.get_pipeline_settings().get("embedding_model") or settings.EMBEDDING_MODEL,
+        embedding_tokens=max(1, chunk_count * 250),
+        ingested_pages=max(1, chunk_count),
+        user_id=current_user.id,
+        request_id=req_id,
+        environment=kb.environment or "test",
+    )
     crud.write_audit(
         db,
         "UPLOAD",
@@ -902,6 +932,7 @@ async def ingest_sample_document(
     Marked as `is_sample=True` and excluded from user storage/doc quotas.
     """
     require_workspace_role(current_user, {"owner", "admin", "member"})
+    check_ingestion_allowed(db, get_workspace_owner_id(current_user))
     kb = get_owned_kb_or_404(kb_id, current_user, db)
 
     sample_src = PROJECT_ROOT / "knowledge" / "company_policies.txt"
@@ -951,6 +982,18 @@ async def ingest_sample_document(
         raise HTTPException(status_code=500, detail="Sample document ingestion failed.")
 
     chunk_count = int(result.get("chunks", 0) or 0)
+    record_usage_and_cost_event(
+        db,
+        owner_id=kb.owner_id,
+        kb_id=kb.id,
+        event_type="embedding_tokens",
+        model_id=kb.get_pipeline_settings().get("embedding_model") or settings.EMBEDDING_MODEL,
+        embedding_tokens=max(1, chunk_count * 250),
+        ingested_pages=max(1, chunk_count),
+        user_id=current_user.id,
+        request_id=req_id,
+        environment=kb.environment or "test",
+    )
     crud.write_audit(
         db,
         "SAMPLE_UPLOAD",
@@ -1225,6 +1268,7 @@ async def retry_document_ingestion(
 ):
     """Retry ingestion for a failed document owned by the caller's workspace."""
     require_workspace_role(current_user, {"owner", "admin", "member"})
+    check_ingestion_allowed(db, get_workspace_owner_id(current_user))
     doc = crud.get_owned_document(db, doc_id, get_workspace_owner_id(current_user))
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
@@ -1253,6 +1297,18 @@ async def retry_document_ingestion(
         raise HTTPException(status_code=500, detail="Document ingestion retry failed.")
 
     chunk_count = int(result.get("chunks", 0) or 0)
+    record_usage_and_cost_event(
+        db,
+        owner_id=kb.owner_id,
+        kb_id=kb.id,
+        event_type="embedding_tokens",
+        model_id=kb.get_pipeline_settings().get("embedding_model") or settings.EMBEDDING_MODEL,
+        embedding_tokens=max(1, chunk_count * 250),
+        ingested_pages=max(1, chunk_count),
+        user_id=current_user.id,
+        request_id=doc.request_id,
+        environment=kb.environment or "test",
+    )
     crud.write_audit(
         db,
         "DOCUMENT_RETRY",
@@ -1333,6 +1389,8 @@ async def delete_document_by_id(
 ):
     """Delete and purge a document by its ID."""
     require_workspace_role(current_user, {"owner", "admin", "member"})
+    tenant = check_tenant_access(db, get_workspace_owner_id(current_user), allow_soft_suspended=False)
+    check_maintenance_mode(db, is_write=True, region=tenant.get("region") if tenant else None)
     doc = crud.get_owned_document(db, doc_id, get_workspace_owner_id(current_user))
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
@@ -1358,6 +1416,8 @@ async def delete_kb_document(
 ):
     """Delete a document and all its chunks from the knowledge base by filename."""
     require_workspace_role(current_user, {"owner", "admin", "member"})
+    tenant = check_tenant_access(db, get_workspace_owner_id(current_user), allow_soft_suspended=False)
+    check_maintenance_mode(db, is_write=True, region=tenant.get("region") if tenant else None)
     if not filename or len(filename) > 255:
         raise HTTPException(status_code=400, detail="Invalid filename.")
     kb = get_owned_kb_or_404(kb_id, current_user, db)

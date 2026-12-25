@@ -1287,8 +1287,7 @@
     if (!window.speechSynthesis) return;
 
     // Cancel any ongoing speech
-    window.speechSynthesis.cancel();
-    stopLipSync();
+    stopSpeaking();
 
     const spokenText = cleanTextForSpeech(text);
     if (!spokenText) return;
@@ -1308,15 +1307,18 @@
     const estimatedDuration = spokenText.length * 85;
 
     utterance.onstart = () => {
+      if (currentUtterance !== utterance) return;
       startLipSync(spokenText, estimatedDuration);
     };
 
     utterance.onend = () => {
+      if (currentUtterance !== utterance) return;
       stopLipSync();
       currentUtterance = null;
     };
 
     utterance.onerror = () => {
+      if (currentUtterance !== utterance) return;
       stopLipSync();
       currentUtterance = null;
     };
@@ -1328,9 +1330,9 @@
    * Stop any ongoing speech and reset doll.
    */
   function stopSpeaking() {
+    currentUtterance = null;
     if (window.speechSynthesis) window.speechSynthesis.cancel();
     stopLipSync();
-    currentUtterance = null;
   }
 
   // Load voices (some browsers load them asynchronously)
@@ -1690,6 +1692,7 @@
       stopVoiceInput({ abort: true });
     }
     clearVoiceStatus();
+    stopSpeaking();
 
     const history = getConversationHistory();
     addMessage(query, "user");

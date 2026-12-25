@@ -28,6 +28,7 @@ from app.schemas import (
     WidgetKeyCreatedResponse,
     WidgetKeyResponse,
 )
+from app.services.admin_controls import check_maintenance_mode, check_tenant_access
 
 router = APIRouter(tags=["Widget Keys"])
 
@@ -115,6 +116,9 @@ async def create_widget_key_endpoint(
     The raw key is returned ONCE — store it immediately; it cannot be recovered.
     """
     require_workspace_role(current_user, {"owner", "admin", "member"})
+    owner_id = get_workspace_owner_id(current_user)
+    tenant = check_tenant_access(db, owner_id, allow_soft_suspended=False)
+    check_maintenance_mode(db, is_write=True, region=tenant.get("region") if tenant else None)
     kb = get_owned_kb_or_404(kb_id, current_user, db)
     env = "live" if kb.environment == "live" else "test"
 
@@ -189,6 +193,9 @@ async def update_widget_key_endpoint(
 ):
     """Update label, allowed origins, rate limit, monthly cap, or expiry on an owned widget key."""
     require_workspace_role(current_user, {"owner", "admin", "member"})
+    owner_id = get_workspace_owner_id(current_user)
+    tenant = check_tenant_access(db, owner_id, allow_soft_suspended=False)
+    check_maintenance_mode(db, is_write=True, region=tenant.get("region") if tenant else None)
     wk = _get_owned_key_or_404(key_id, current_user, db)
     fields_set = body.model_fields_set
     update_cap = "monthly_query_cap" in fields_set
@@ -230,6 +237,9 @@ async def rotate_widget_key_endpoint(
     while keeping the old key valid for the configured grace period.
     """
     require_workspace_role(current_user, {"owner", "admin", "member"})
+    owner_id = get_workspace_owner_id(current_user)
+    tenant = check_tenant_access(db, owner_id, allow_soft_suspended=False)
+    check_maintenance_mode(db, is_write=True, region=tenant.get("region") if tenant else None)
     old_wk = _get_owned_key_or_404(key_id, current_user, db)
     env = "live" if old_wk.environment == "live" else "test"
     raw_key, key_prefix, hashed_key = generate_widget_key(environment=env)
@@ -280,6 +290,9 @@ async def revoke_widget_key_endpoint(
 ):
     """Revoke a widget key. Immediately stops all chat requests using that key."""
     require_workspace_role(current_user, {"owner", "admin", "member"})
+    owner_id = get_workspace_owner_id(current_user)
+    tenant = check_tenant_access(db, owner_id, allow_soft_suspended=False)
+    check_maintenance_mode(db, is_write=True, region=tenant.get("region") if tenant else None)
     kb = get_owned_kb_or_404(kb_id, current_user, db)
     wk = crud.revoke_widget_key(db, key_id, kb.id)
     if not wk:

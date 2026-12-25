@@ -15,9 +15,13 @@ from sqlalchemy.orm import Session
 
 from admin.backend.audit import record_audit_event
 from admin.backend.database import get_admin_db
-from admin.backend.dependencies import StaffContext, require_permission, require_step_up
+from admin.backend.dependencies import (
+    StaffContext,
+    require_fleet_wide_staff,
+    require_permission,
+    require_step_up,
+)
 from admin.backend.models import (
-    Announcement,
     FeatureFlag,
     FeatureFlagHistory,
     MaintenanceWindow,
@@ -35,7 +39,6 @@ from admin.backend.routes.audit_governance import (
     requires_peer_approval,
 )
 from admin.backend.schemas import (
-    AnnouncementCreateRequest,
     CredentialActionRequest,
     FeatureFlagUpdateRequest,
     MaintenanceUpdateRequest,
@@ -59,6 +62,7 @@ async def list_models(
     ctx: StaffContext = Depends(require_permission("config", "R")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     models = db.query(ModelCatalogItem).order_by(ModelCatalogItem.model_type.asc(), ModelCatalogItem.model_id.asc()).all()
     kbs = db.query(KnowledgeBase).all()
     deprecated_ids = {m.model_id for m in models if m.status == "deprecated"}
@@ -101,6 +105,7 @@ async def upsert_model(
     ctx: StaffContext = Depends(require_permission("config", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     item = db.query(ModelCatalogItem).filter(ModelCatalogItem.model_id == body.model_id).first()
     is_new = item is None
     if is_new:
@@ -141,6 +146,7 @@ async def bulk_migrate_model(
     ctx: StaffContext = Depends(require_permission("config", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     src = db.query(ModelCatalogItem).filter(ModelCatalogItem.model_id == body.from_model_id).first()
     dst = db.query(ModelCatalogItem).filter(ModelCatalogItem.model_id == body.to_model_id).first()
     if not src or not dst:
@@ -190,6 +196,7 @@ async def list_pipeline_templates(
     ctx: StaffContext = Depends(require_permission("config", "R")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     templates = db.query(PipelineTemplate).all()
     out = []
     for t in templates:
@@ -230,6 +237,7 @@ async def create_pipeline_template_version(
     ctx: StaffContext = Depends(require_permission("config", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     tpl = None
     if body.template_id:
         tpl = db.query(PipelineTemplate).filter(PipelineTemplate.id == body.template_id).first()
@@ -284,6 +292,7 @@ async def publish_pipeline_version(
     ctx: StaffContext = Depends(require_permission("config", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     ver = db.query(PipelineTemplateVersion).filter(PipelineTemplateVersion.id == version_id).first()
     if not ver:
         raise HTTPException(status_code=404, detail="Pipeline template version not found.")
@@ -332,6 +341,7 @@ async def rollback_pipeline_template(
     ctx: StaffContext = Depends(require_permission("config", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     tpl = db.query(PipelineTemplate).filter(PipelineTemplate.id == template_id).first()
     if not tpl:
         raise HTTPException(status_code=404, detail="Pipeline template not found.")
@@ -383,6 +393,7 @@ async def list_provider_credentials(
     ctx: StaffContext = Depends(require_permission("config", "R")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     creds = db.query(ProviderCredentialRef).order_by(ProviderCredentialRef.priority.asc()).all()
     return {
         "items": [
@@ -411,6 +422,7 @@ async def request_credential_rotation(
     ctx: StaffContext = Depends(require_permission("config", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     cred = db.query(ProviderCredentialRef).filter(ProviderCredentialRef.id == cred_id).first()
     if not cred:
         raise HTTPException(status_code=404, detail="Provider credential reference not found.")
@@ -446,6 +458,7 @@ async def test_provider_credential(
     ctx: StaffContext = Depends(require_permission("config", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     cred = db.query(ProviderCredentialRef).filter(ProviderCredentialRef.id == cred_id).first()
     if not cred:
         raise HTTPException(status_code=404, detail="Credential reference not found.")
@@ -470,6 +483,7 @@ async def list_feature_flags(
     ctx: StaffContext = Depends(require_permission("config", "R")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     flags = db.query(FeatureFlag).order_by(FeatureFlag.key.asc()).all()
     history = db.query(FeatureFlagHistory).order_by(FeatureFlagHistory.created_at.desc()).limit(50).all()
     return {
@@ -507,6 +521,7 @@ async def upsert_feature_flag(
     ctx: StaffContext = Depends(require_permission("config", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     flag = db.query(FeatureFlag).filter(FeatureFlag.key == body.key).first()
     before = (
         {"default_state": flag.default_state, "targeting_mode": flag.targeting_mode}
@@ -561,8 +576,8 @@ async def get_maintenance_and_settings(
     ctx: StaffContext = Depends(require_permission("config", "R")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     windows = db.query(MaintenanceWindow).all()
-    anns = db.query(Announcement).order_by(Announcement.created_at.desc()).limit(25).all()
     rules = db.query(RateLimitRule).all()
     sys_settings = db.query(SystemSetting).all()
     return {
@@ -570,18 +585,7 @@ async def get_maintenance_and_settings(
             {"id": w.id, "scope": w.scope, "mode": w.mode, "enabled": w.enabled, "message": w.message}
             for w in windows
         ],
-        "announcements": [
-            {
-                "id": a.id,
-                "title": a.title,
-                "body": a.body,
-                "severity": a.severity,
-                "target_scope": a.target_scope,
-                "active": a.active,
-                "starts_at": a.starts_at.isoformat(),
-            }
-            for a in anns
-        ],
+        "announcements": [],
         "rate_limits": [
             {
                 "id": r.id,
@@ -605,6 +609,7 @@ async def update_maintenance_mode(
     ctx: StaffContext = Depends(require_permission("config", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     win = db.query(MaintenanceWindow).filter(MaintenanceWindow.scope == body.scope).first()
     before = {"enabled": win.enabled, "mode": win.mode} if win else None
     if not win:
@@ -632,34 +637,3 @@ async def update_maintenance_mode(
         session_id=ctx.session.id,
     )
     return {"id": win.id, "scope": win.scope, "enabled": win.enabled, "mode": win.mode, "message": win.message}
-
-
-@router.post("/admin/announcements", status_code=201)
-async def create_announcement(
-    body: AnnouncementCreateRequest,
-    ctx: StaffContext = Depends(require_permission("config", "W")),
-    db: Session = Depends(get_admin_db),
-):
-    ann = Announcement(
-        title=body.title,
-        body=body.body,
-        severity=body.severity,
-        target_scope=body.target_scope,
-        created_by=ctx.staff.id,
-    )
-    db.add(ann)
-    db.commit()
-    record_audit_event(
-        db,
-        action="config.announcement_created",
-        resource_type="announcement",
-        resource_id=ann.id,
-        actor_id=ctx.staff.id,
-        actor_role=ctx.role,
-        after={"title": ann.title, "severity": ann.severity},
-        reason=body.reason,
-        ip_address=ctx.client_ip,
-        request_id=ctx.request_id,
-        session_id=ctx.session.id,
-    )
-    return {"id": ann.id, "title": ann.title, "severity": ann.severity}

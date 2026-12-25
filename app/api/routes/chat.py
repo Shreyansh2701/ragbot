@@ -16,6 +16,14 @@ from app.core.security import get_current_user, get_current_user_or_widget
 from app.db.session import get_db
 from app.rag.pipeline import chat as rag_chat
 from app.schemas import ChatRequest, ChatResponse, FeedbackRequest, FeedbackResponse, SourceInfo
+from app.services.admin_controls import (
+    check_blocklists,
+    check_maintenance_mode,
+    check_tenant_access,
+    check_tenant_budget,
+    is_feature_enabled,
+    record_usage_and_cost_event,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,8 +75,37 @@ async def chat_endpoint(
 
     deleting_sources = crud.get_deleting_filenames(db, kb.id)
     kb_id, owner_id, collection = kb.id, kb.owner_id, kb.qdrant_col
+    kb_env = kb.environment or "test"
+
+    # Enforce admin controls: tenant status, maintenance mode, IP blocklist, budget cap, feature flags
+    tenant_row = check_tenant_access(db, owner_id, allow_soft_suspended=False)
+    tenant_region = tenant_row.get("region") if tenant_row else None
+    check_maintenance_mode(db, is_write=False, region=tenant_region)
+    client_ip = get_client_ip(request)
+    check_blocklists(db, ip=client_ip)
+    fallback_model = check_tenant_budget(db, owner_id)
+
+    use_cache = is_feature_enabled(
+        db,
+        "semantic_cache_v2",
+        tenant_id=tenant_row["id"] if tenant_row else owner_id,
+        region=tenant_region,
+        default=True,
+    )
+    kill_preview_models = is_feature_enabled(
+        db,
+        "kill_switch_new_models",
+        tenant_id=tenant_row["id"] if tenant_row else owner_id,
+        region=tenant_region,
+        default=False,
+    )
+
     pipeline_cfg = kb.get_pipeline_settings()
     effective_top_k = body.top_k or pipeline_cfg.get("top_k")
+    effective_model = fallback_model or pipeline_cfg.get("llm_model") or settings.GROQ_MODEL
+    if kill_preview_models and ("preview" in effective_model.lower()):
+        effective_model = "llama-3.1-8b-instant"
+
     user_id = user.id if user else None
     widget_key_id = widget_key.id if widget_key else None
     source_filter = body.source_filter if user else None
@@ -81,6 +118,8 @@ async def chat_endpoint(
             "collection_name": collection,
             "history": history_payload,
             "tenant_id": owner_id,
+            "use_cache": use_cache,
+            "model_override": effective_model,
         }
         if deleting_sources:
             rag_kwargs["exclude_sources"] = deleting_sources
@@ -95,7 +134,7 @@ async def chat_endpoint(
         str(s.get("chunk_id") or f"{s.get('file', 'unknown')}#{idx}")
         for idx, s in enumerate(sources_raw)
     ]
-    config_version = f"{settings.GROQ_MODEL}:top_k={effective_top_k or settings.TOP_K}"
+    config_version = f"{effective_model}:top_k={effective_top_k or settings.TOP_K}"
 
     try:
         crud.create_chat_trace(
@@ -111,6 +150,26 @@ async def chat_endpoint(
     except Exception as exc:
         logger.warning("Could not persist chat trace %s: %s", trace_id, exc)
 
+    usage = result.get("usage") or {}
+    in_tok = int(usage.get("input_tokens") or 0)
+    out_tok = int(usage.get("output_tokens") or 0)
+    if in_tok == 0 and out_tok == 0 and not usage.get("cached"):
+        in_tok = max(1, len(body.query) // 4)
+        out_tok = max(1, len(result.get("answer") or "") // 4)
+    record_usage_and_cost_event(
+        db,
+        owner_id=owner_id,
+        kb_id=kb_id,
+        event_type="query",
+        model_id=str(usage.get("model") or effective_model),
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        api_key_id=widget_key_id,
+        user_id=user_id,
+        trace_id=trace_id,
+        environment=kb_env,
+    )
+
     if user_id:
         crud.mark_onboarding_step(db, owner_id, "chat_tested", True)
 
@@ -120,7 +179,7 @@ async def chat_endpoint(
         user_id=user_id,
         widget_key_id=widget_key_id,
         kb_id=kb_id,
-        ip_addr=get_client_ip(request),
+        ip_addr=client_ip,
         extra={"trace_id": trace_id},
     )
 

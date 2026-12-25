@@ -8,17 +8,22 @@ two-person crypto-shredding, emergency kill switch, export, and config cloning.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
+import os
 import secrets
 import uuid
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from admin.backend.audit import record_audit_event
+from admin.backend.config import admin_settings
 from admin.backend.database import get_admin_db, iso_or_none, safe_json_loads
 from admin.backend.dependencies import (
     StaffContext,
@@ -35,6 +40,7 @@ from admin.backend.models import (
     CostEvent,
     EncryptionRecord,
     IsolationTestRun,
+    LegalHold,
     PiiPolicy,
     Tenant,
     TenantBudget,
@@ -195,6 +201,9 @@ async def export_tenants_csv(
 ):
     sync_tenants_from_users(db)
     q = db.query(Tenant)
+    assigned = ctx.staff.get_assigned_tenants()
+    if assigned is not None:
+        q = q.filter(Tenant.id.in_(assigned))
     if status:
         q = q.filter(Tenant.status == status)
     rows = q.order_by(Tenant.created_at.desc()).limit(1000).all()
@@ -666,12 +675,98 @@ async def retry_provisioning_step(
     if not step:
         raise HTTPException(status_code=404, detail="Provisioning step not found.")
     step.attempts += 1
-    step.status = "completed"
-    step.error_message = None
+    owner_id = tenant.owner_user_id or tenant.id
+    step_error: Optional[str] = None
+    step_status = "completed"
+    try:
+        if step_key == "create_tenant":
+            # Tenant row already resolved above
+            pass
+        elif step_key == "create_db_rls":
+            owner_user = db.query(User).filter(User.id == owner_id).first()
+            if not owner_user:
+                raise RuntimeError("Owner user record is missing in database.")
+        elif step_key == "create_vector_ns":
+            from app.rag.vector_store import ensure_collection
+
+            kbs = db.query(KnowledgeBase).filter(KnowledgeBase.owner_id == owner_id).all()
+            for kb in kbs:
+                ensure_collection(kb.qdrant_col)
+        elif step_key == "create_storage_prefix":
+            from app.core.config import settings as app_settings
+
+            prefix_dir = Path(app_settings.UPLOAD_STORAGE_DIR) / f"tenant_{tenant.id}"
+            prefix_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(prefix_dir, 0o700)
+        elif step_key == "create_kms_key":
+            enc = db.query(EncryptionRecord).filter(EncryptionRecord.tenant_id == tenant.id).first()
+            if not enc:
+                kms_id = tenant.kms_key_id or f"kms_gcb_{tenant.id[:12]}"
+                enc_status = "active" if admin_settings.KMS_ENDPOINT else "pending_external_kms"
+                db.add(
+                    EncryptionRecord(
+                        tenant_id=tenant.id,
+                        kms_key_id=kms_id,
+                        status=enc_status,
+                        next_rotation_due=_now() + timedelta(days=90),
+                    )
+                )
+                tenant.kms_key_id = kms_id
+                tenant.kms_key_status = enc_status
+            elif not admin_settings.KMS_ENDPOINT and enc.status == "active":
+                step_status = "completed"
+        elif step_key == "configure_sso":
+            step_status = "skipped"
+        elif step_key == "seed_roles_pipeline":
+            if not db.query(PiiPolicy).filter(PiiPolicy.tenant_id == tenant.id).first():
+                db.add(PiiPolicy(tenant_id=tenant.id))
+        elif step_key == "send_owner_invite":
+            owner_user = db.query(User).filter(User.id == owner_id).first()
+            if not owner_user:
+                raise RuntimeError("Owner user record missing; cannot verify invite target.")
+            if not admin_settings.SMTP_USERNAME or not admin_settings.SMTP_PASSWORD:
+                step_status = "skipped"
+                step_error = "SMTP is not configured; invite email was not sent."
+    except Exception as exc:
+        step_status = "failed"
+        step_error = str(exc)[:500]
+
+    step.status = step_status
+    step.error_message = step_error
     step.finished_at = _now()
+    if step_status == "failed":
+        tenant.status = "provisioning_failed"
+        tenant.status_reason = f"Provisioning step '{step_key}' failed: {step_error}"
+        db.commit()
+        record_audit_event(
+            db,
+            action="tenant.provisioning_retry",
+            resource_type="tenant_provisioning_step",
+            resource_id=step.id,
+            actor_id=ctx.staff.id,
+            actor_role=ctx.role,
+            tenant_id=tenant.id,
+            outcome="failed",
+            after={"step_key": step_key, "attempts": step.attempts, "status": step.status, "error": step_error},
+            reason=body.reason,
+            ip_address=ctx.client_ip,
+            request_id=ctx.request_id,
+            session_id=ctx.session.id,
+        )
+        raise HTTPException(status_code=502, detail=f"Provisioning step '{step_key}' failed: {step_error}")
+
     if tenant.status == "provisioning_failed":
-        tenant.status = "active"
-        tenant.status_reason = f"Provisioning step '{step_key}' retried and recovered"
+        remaining_failed = (
+            db.query(TenantProvisioningStep)
+            .filter(
+                TenantProvisioningStep.tenant_id == tenant.id,
+                TenantProvisioningStep.status.in_(["failed", "pending", "running"]),
+            )
+            .count()
+        )
+        if remaining_failed == 0:
+            tenant.status = "active"
+            tenant.status_reason = f"Provisioning step '{step_key}' retried and recovered"
     db.commit()
 
     record_audit_event(
@@ -688,7 +783,13 @@ async def retry_provisioning_step(
         request_id=ctx.request_id,
         session_id=ctx.session.id,
     )
-    return {"tenant_id": tenant.id, "step_key": step_key, "status": step.status, "attempts": step.attempts}
+    return {
+        "tenant_id": tenant.id,
+        "step_key": step_key,
+        "status": step.status,
+        "attempts": step.attempts,
+        "detail": step_error,
+    }
 
 
 @router.post("/{tenant_id}/suspend")
@@ -732,18 +833,43 @@ async def suspend_tenant(
         return {"status": "pending_approval", "approval_id": approval.approval_id}
 
     now = _now()
+    revoked_keys = 0
     if mode == "soft":
         tenant.status = "soft_suspended"
     else:
         require_typed_confirmation(body.confirmation_phrase, tenant.slug)
+        if not tenant.pre_suspend_state_json:
+            active_user_ids = [
+                u.id
+                for u in db.query(User)
+                .filter((User.id == owner_id) | (User.workspace_owner_id == owner_id), User.is_active.is_(True))
+                .all()
+            ]
+            tenant.pre_suspend_state_json = json.dumps(
+                {
+                    "disabled_user_ids": active_user_ids,
+                    "was_ingestion_paused": bool(tenant.ingestion_paused),
+                    "previous_status": prev_status,
+                    "trigger": "hard_suspend",
+                }
+            )
         tenant.status = "suspended"
-        db.query(User).filter((User.id == owner_id) | (User.workspace_owner_id == owner_id)).update(
-            {"is_active": False}, synchronize_session=False
-        )
-        user_ids = [u.id for u in db.query(User).filter((User.id == owner_id) | (User.workspace_owner_id == owner_id)).all()]
+        all_users = db.query(User).filter((User.id == owner_id) | (User.workspace_owner_id == owner_id)).all()
+        user_ids = [u.id for u in all_users]
         if user_ids:
+            db.query(User).filter(User.id.in_(user_ids), User.is_active.is_(True)).update(
+                {"is_active": False}, synchronize_session=False
+            )
             db.query(RefreshToken).filter(RefreshToken.user_id.in_(user_ids), RefreshToken.revoked_at.is_(None)).update(
                 {"revoked_at": now}, synchronize_session=False
+            )
+        kbs = db.query(KnowledgeBase).filter(KnowledgeBase.owner_id == owner_id).all()
+        kb_ids = [k.id for k in kbs]
+        if kb_ids:
+            revoked_keys = (
+                db.query(WidgetKey)
+                .filter(WidgetKey.kb_id.in_(kb_ids), WidgetKey.revoked_at.is_(None))
+                .update({"revoked_at": now}, synchronize_session=False)
             )
 
     tenant.status_reason = reason
@@ -761,7 +887,7 @@ async def suspend_tenant(
         actor_role=ctx.role,
         tenant_id=tenant.id,
         before={"status": prev_status},
-        after={"status": tenant.status},
+        after={"status": tenant.status, "revoked_widget_keys": revoked_keys},
         reason=reason,
         ticket_ref=body.ticket_ref,
         ip_address=ctx.client_ip,
@@ -782,14 +908,23 @@ async def reactivate_tenant(
     if tenant.status == "deleted":
         raise HTTPException(status_code=400, detail="Tombstoned/deleted tenants cannot be reactivated.")
     prev = tenant.status
-    owner_id = tenant.owner_user_id or tenant.id
+    prev_ingestion_paused = bool(tenant.ingestion_paused)
+    pre_state = safe_json_loads(getattr(tenant, "pre_suspend_state_json", None), None)
+    re_enabled_users = 0
+    if isinstance(pre_state, dict):
+        disabled_ids = [str(uid) for uid in (pre_state.get("disabled_user_ids") or [])]
+        if disabled_ids:
+            re_enabled_users = (
+                db.query(User)
+                .filter(User.id.in_(disabled_ids))
+                .update({"is_active": True}, synchronize_session=False)
+            )
+        tenant.ingestion_paused = bool(pre_state.get("was_ingestion_paused", False))
+        tenant.pre_suspend_state_json = None
     tenant.status = "active"
     tenant.status_reason = body.reason
     tenant.status_changed_at = _now()
     tenant.status_changed_by = ctx.staff.id
-    db.query(User).filter((User.id == owner_id) | (User.workspace_owner_id == owner_id)).update(
-        {"is_active": True}, synchronize_session=False
-    )
     db.add(TenantStatusHistory(tenant_id=tenant.id, from_status=prev, to_status="active", reason=body.reason, changed_by=ctx.staff.id))
     db.commit()
 
@@ -801,8 +936,12 @@ async def reactivate_tenant(
         actor_id=ctx.staff.id,
         actor_role=ctx.role,
         tenant_id=tenant.id,
-        before={"status": prev},
-        after={"status": "active"},
+        before={"status": prev, "ingestion_paused": prev_ingestion_paused},
+        after={
+            "status": "active",
+            "ingestion_paused": tenant.ingestion_paused,
+            "re_enabled_user_count": re_enabled_users,
+        },
         reason=body.reason,
         ip_address=ctx.client_ip,
         request_id=ctx.request_id,
@@ -826,6 +965,21 @@ async def emergency_kill_switch(
     now = _now()
     prev = tenant.status
     owner_id = tenant.owner_user_id or tenant.id
+    if not tenant.pre_suspend_state_json:
+        active_user_ids = [
+            u.id
+            for u in db.query(User)
+            .filter((User.id == owner_id) | (User.workspace_owner_id == owner_id), User.is_active.is_(True))
+            .all()
+        ]
+        tenant.pre_suspend_state_json = json.dumps(
+            {
+                "disabled_user_ids": active_user_ids,
+                "was_ingestion_paused": bool(tenant.ingestion_paused),
+                "previous_status": prev,
+                "trigger": "kill_switch",
+            }
+        )
     kbs = db.query(KnowledgeBase).filter(KnowledgeBase.owner_id == owner_id).all()
     kb_ids = [k.id for k in kbs]
     revoked_keys = 0
@@ -833,9 +987,14 @@ async def emergency_kill_switch(
         revoked_keys = db.query(WidgetKey).filter(WidgetKey.kb_id.in_(kb_ids), WidgetKey.revoked_at.is_(None)).update(
             {"revoked_at": now}, synchronize_session=False
         )
-    db.query(User).filter((User.id == owner_id) | (User.workspace_owner_id == owner_id)).update(
-        {"is_active": False}, synchronize_session=False
-    )
+    all_user_ids = [u.id for u in db.query(User).filter((User.id == owner_id) | (User.workspace_owner_id == owner_id)).all()]
+    if all_user_ids:
+        db.query(User).filter(User.id.in_(all_user_ids), User.is_active.is_(True)).update(
+            {"is_active": False}, synchronize_session=False
+        )
+        db.query(RefreshToken).filter(RefreshToken.user_id.in_(all_user_ids), RefreshToken.revoked_at.is_(None)).update(
+            {"revoked_at": now}, synchronize_session=False
+        )
     tenant.status = "suspended"
     tenant.ingestion_paused = True
     tenant.status_reason = f"EMERGENCY KILL SWITCH: {body.reason}"
@@ -947,6 +1106,29 @@ async def request_permanent_deletion(
     require_step_up(ctx)
     require_typed_confirmation(body.confirmation_phrase, f"DELETE {tenant.slug}")
 
+    active_hold = (
+        db.query(LegalHold)
+        .filter(LegalHold.tenant_id == tenant.id, LegalHold.released_at.is_(None))
+        .first()
+    )
+    if active_hold:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Permanent deletion blocked by active Legal Hold ({active_hold.hold_id}): {active_hold.reason}",
+        )
+
+    now = _now()
+    if not tenant.deletion_scheduled_at:
+        raise HTTPException(
+            status_code=409,
+            detail="Permanent deletion requires scheduling deletion first and completing the grace period.",
+        )
+    if tenant.deletion_scheduled_at > now:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Grace period has not elapsed. Scheduled deletion date: {tenant.deletion_scheduled_at.isoformat()}.",
+        )
+
     if not requires_peer_approval(ctx):
         exec_result = execute_critical_action_directly(
             db,
@@ -981,17 +1163,110 @@ async def trigger_tenant_export_job(
     db: Session = Depends(get_admin_db),
 ):
     tenant = _get_tenant_or_404(db, tenant_id, ctx)
+    owner_id = tenant.owner_user_id or tenant.id
+    artifact_id = f"exp_{uuid.uuid4().hex[:10]}"
+    now = _now()
+
     job = AdminJob(
         job_type="tenant_export",
         tenant_id=tenant.id,
-        status="completed",
-        progress=100,
+        status="running",
+        progress=10,
         payload_json=json.dumps({"metadata_only": True}),
-        result_json=json.dumps({"artifact_id": f"exp_{uuid.uuid4().hex[:10]}", "format": "json_metadata"}),
         requested_by=ctx.staff.id,
-        finished_at=_now(),
     )
     db.add(job)
+    db.flush()
+
+    try:
+        kbs = db.query(KnowledgeBase).filter(KnowledgeBase.owner_id == owner_id).all()
+        docs = db.query(DocumentRecord).filter(DocumentRecord.owner_id == owner_id).all()
+        users = db.query(User).filter((User.id == owner_id) | (User.workspace_owner_id == owner_id)).all()
+        history = db.query(TenantStatusHistory).filter(TenantStatusHistory.tenant_id == tenant.id).all()
+        rollups = db.query(UsageRollup).filter(UsageRollup.tenant_id == tenant.id).all()
+        audit_rows = (
+            db.query(AdminAuditEvent)
+            .filter(AdminAuditEvent.tenant_id == tenant.id)
+            .order_by(AdminAuditEvent.sequence_number.desc())
+            .limit(500)
+            .all()
+        )
+        export_bundle = {
+            "artifact_id": artifact_id,
+            "generated_at": now.isoformat(),
+            "metadata_only": True,
+            "tenant": {
+                "id": tenant.id,
+                "name": tenant.name,
+                "slug": tenant.slug,
+                "status": tenant.status,
+                "region": tenant.region,
+                "isolation_tier": tenant.isolation_tier,
+                "created_at": iso_or_none(tenant.created_at),
+            },
+            "users": [
+                {
+                    "id": u.id,
+                    "email": u.email,
+                    "role": u.role.value if hasattr(u.role, "value") else str(u.role),
+                    "is_active": u.is_active,
+                    "created_at": iso_or_none(u.created_at),
+                }
+                for u in users
+            ],
+            "knowledge_bases": [
+                {"id": k.id, "display_name": k.display_name, "environment": k.environment, "created_at": iso_or_none(k.created_at)}
+                for k in kbs
+            ],
+            "documents": [
+                {"id": d.id, "kb_id": d.kb_id, "filename": d.filename, "stage": d.stage, "size_bytes": d.size_bytes, "chunks_count": d.chunks_count}
+                for d in docs
+            ],
+            "status_history": [
+                {"from_status": h.from_status, "to_status": h.to_status, "reason": h.reason, "created_at": iso_or_none(h.created_at)}
+                for h in history
+            ],
+            "usage_rollups": [
+                {"period_type": r.period_type, "period_key": r.period_key, "queries_count": r.queries_count, "llm_input_tokens": r.llm_input_tokens, "llm_output_tokens": r.llm_output_tokens}
+                for r in rollups
+            ],
+            "audit_events": [
+                {"sequence_number": a.sequence_number, "action": a.action, "outcome": a.outcome, "timestamp": iso_or_none(a.timestamp)}
+                for a in audit_rows
+            ],
+        }
+        export_dir = Path(admin_settings.EXPORT_DIR)
+        export_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(export_dir, 0o700)
+        except OSError:
+            pass
+        raw_bytes = json.dumps(export_bundle, indent=2).encode("utf-8")
+        file_path = export_dir / f"{artifact_id}.json"
+        file_path.write_bytes(raw_bytes)
+        try:
+            os.chmod(file_path, 0o600)
+        except OSError:
+            pass
+        result_meta = {
+            "artifact_id": artifact_id,
+            "format": "json_metadata",
+            "size_bytes": len(raw_bytes),
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "download_url": f"/admin/tenants/{tenant.id}/exports/{job.id}/download",
+        }
+        job.status = "completed"
+        job.progress = 100
+        job.result_json = json.dumps(result_meta)
+        job.finished_at = _now()
+    except Exception as exc:
+        job.status = "failed"
+        job.progress = 0
+        job.error_message = str(exc)[:500]
+        job.finished_at = _now()
+        db.commit()
+        raise HTTPException(status_code=500, detail=f"Tenant export failed: {job.error_message}")
+
     db.commit()
     db.refresh(job)
     record_audit_event(
@@ -1002,12 +1277,50 @@ async def trigger_tenant_export_job(
         actor_id=ctx.staff.id,
         actor_role=ctx.role,
         tenant_id=tenant.id,
+        after={"artifact_id": artifact_id, "size_bytes": result_meta["size_bytes"]},
         reason=body.reason,
         ip_address=ctx.client_ip,
         request_id=ctx.request_id,
         session_id=ctx.session.id,
     )
-    return {"job_id": job.id, "status": job.status, "result": json.loads(job.result_json)}
+    return {"job_id": job.id, "status": job.status, "result": result_meta}
+
+
+@router.get("/{tenant_id}/exports/{job_id}/download")
+async def download_tenant_export(
+    tenant_id: str,
+    job_id: str,
+    ctx: StaffContext = Depends(require_permission("tenants", "R")),
+    db: Session = Depends(get_admin_db),
+):
+    tenant = _get_tenant_or_404(db, tenant_id, ctx)
+    job = (
+        db.query(AdminJob)
+        .filter(AdminJob.id == job_id, AdminJob.tenant_id == tenant.id, AdminJob.job_type == "tenant_export")
+        .first()
+    )
+    if not job or job.status != "completed":
+        raise HTTPException(status_code=404, detail="Completed export job not found.")
+    meta = safe_json_loads(job.result_json, {})
+    artifact_id = str(meta.get("artifact_id") or "")
+    if not artifact_id or "/" in artifact_id or ".." in artifact_id:
+        raise HTTPException(status_code=404, detail="Export artifact unavailable.")
+    file_path = Path(admin_settings.EXPORT_DIR) / f"{artifact_id}.json"
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Export artifact file missing from storage.")
+    record_audit_event(
+        db,
+        action="tenant.export_downloaded",
+        resource_type="admin_job",
+        resource_id=job.id,
+        actor_id=ctx.staff.id,
+        actor_role=ctx.role,
+        tenant_id=tenant.id,
+        ip_address=ctx.client_ip,
+        request_id=ctx.request_id,
+        session_id=ctx.session.id,
+    )
+    return FileResponse(path=str(file_path), media_type="application/json", filename=f"tenant_{tenant.slug}_{artifact_id}.json")
 
 
 @router.post("/{tenant_id}/clone-config")

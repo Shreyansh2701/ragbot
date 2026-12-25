@@ -11,11 +11,11 @@ import logging
 from datetime import datetime
 from typing import Any, Generator
 
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
-from admin.backend.config import admin_settings
+from admin.backend.config import REPO_ROOT, admin_settings
 from app.db.session import Base as AppBase, ensure_schema_compatible, normalize_database_url
 
 logger = logging.getLogger(__name__)
@@ -50,39 +50,34 @@ AdminSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=admin_e
 
 
 def ensure_admin_schema(target_engine: Engine | None = None) -> None:
-    """Create both shared customer tables and super-admin domain tables idempotently."""
+    """Apply Alembic migrations for persistent DBs; use create_all only for in-memory SQLite tests."""
     import app.db.models  # noqa: F401
     import admin.backend.models  # noqa: F401
 
     eng = target_engine or admin_engine
+    url_str = str(eng.url)
+    if url_str.startswith("sqlite") and (":memory:" in url_str or url_str == "sqlite://"):
+        AppBase.metadata.create_all(bind=eng)
+        ensure_schema_compatible(eng)
+        AdminBase.metadata.create_all(bind=eng)
+        return
+
+    alembic_ini = REPO_ROOT / "alembic.ini"
+    if alembic_ini.exists():
+        try:
+            from alembic import command
+            from alembic.config import Config
+
+            cfg = Config(str(alembic_ini))
+            cfg.set_main_option("sqlalchemy.url", url_str)
+            command.upgrade(cfg, "head")
+            return
+        except Exception as exc:
+            logger.warning("Alembic upgrade failed (%s); falling back to metadata sync.", exc)
+
     AppBase.metadata.create_all(bind=eng)
     ensure_schema_compatible(eng)
     AdminBase.metadata.create_all(bind=eng)
-
-    # Ensure critical columns exist if upgrading an older admin DB
-    inspector = inspect(eng)
-    existing_admin_tables = set(inspector.get_table_names())
-    if "admin_audit_events" in existing_admin_tables:
-        cols = {c["name"] for c in inspector.get_columns("admin_audit_events")}
-        if "prev_hash" not in cols:
-            try:
-                with eng.begin() as conn:
-                    conn.execute(text("ALTER TABLE admin_audit_events ADD COLUMN prev_hash VARCHAR(64)"))
-            except Exception as exc:
-                logger.warning("Schema sync warning (admin_audit_events.prev_hash): %s", exc)
-
-    if "approval_requests" in existing_admin_tables:
-        app_cols = {c["name"] for c in inspector.get_columns("approval_requests")}
-        for col_name, col_def in (
-            ("required_approvals", "INTEGER NOT NULL DEFAULT 1"),
-            ("approvals_json", "TEXT"),
-        ):
-            if col_name not in app_cols:
-                try:
-                    with eng.begin() as conn:
-                        conn.execute(text(f"ALTER TABLE approval_requests ADD COLUMN {col_name} {col_def}"))
-                except Exception as exc:
-                    logger.warning("Schema sync warning (approval_requests.%s): %s", col_name, exc)
 
 
 def iso_or_none(dt: datetime | None, fallback: datetime | None = None) -> str | None:

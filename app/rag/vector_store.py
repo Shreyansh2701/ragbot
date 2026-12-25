@@ -335,7 +335,7 @@ def search(
     Returns:
         List of result dicts with keys: text, score, metadata.
     """
-    from qdrant_client.models import FieldCondition, Filter, MatchText, MatchValue
+    from qdrant_client.models import FieldCondition, Filter, MatchText, MatchValue, QueryRequest
 
     target = sanitize_collection_name(collection_name)
     client = get_client()
@@ -430,6 +430,11 @@ def search(
         # (e.g. 'ziffi' instead of 'zifi'), find close spelling matches in the
         # dense/lexical candidate pool (or a bounded sample) and scroll for them.
         effective_keywords = list(keywords)
+        seen = " ".join(d["text"] for d in parsed + lexical_hits).lower()
+        missing_keywords = [
+            kw for kw in missing_keywords
+            if " " not in kw and kw.lower() not in seen
+        ]
         if missing_keywords:
             candidate_texts = [item["text"] for item in parsed] + [
                 item["text"] for item in lexical_hits

@@ -19,8 +19,15 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from admin.backend.audit import record_audit_event
+from admin.backend.config import admin_settings
 from admin.backend.database import get_admin_db
-from admin.backend.dependencies import StaffContext, require_permission, require_step_up
+from admin.backend.dependencies import (
+    StaffContext,
+    enforce_tenant_scope,
+    require_fleet_wide_staff,
+    require_permission,
+    require_step_up,
+)
 from admin.backend.models import (
     ControlEvidence,
     DsarRequest,
@@ -28,7 +35,6 @@ from admin.backend.models import (
     IsolationTestRun,
     LegalHold,
     PiiPolicy,
-    SecurityFinding,
     SubProcessor,
     Tenant,
     _now,
@@ -50,15 +56,29 @@ async def get_security_and_compliance_overview(
     ctx: StaffContext = Depends(require_permission("security_compliance", "R")),
     db: Session = Depends(get_admin_db),
 ):
-    tenants = db.query(Tenant).all()
-    encs = {e.tenant_id: e for e in db.query(EncryptionRecord).all()}
-    iso_runs = db.query(IsolationTestRun).order_by(IsolationTestRun.started_at.desc()).limit(30).all()
-    pii_rows = db.query(PiiPolicy).all()
-    controls = db.query(ControlEvidence).all()
+    assigned = ctx.staff.get_assigned_tenants()
+    t_q = db.query(Tenant)
+    enc_q = db.query(EncryptionRecord)
+    iso_q = db.query(IsolationTestRun)
+    pii_q = db.query(PiiPolicy)
+    holds_q = db.query(LegalHold)
+    dsars_q = db.query(DsarRequest)
+    if assigned is not None:
+        t_q = t_q.filter(Tenant.id.in_(assigned))
+        enc_q = enc_q.filter(EncryptionRecord.tenant_id.in_(assigned))
+        iso_q = iso_q.filter((IsolationTestRun.tenant_a.in_(assigned)) | (IsolationTestRun.tenant_b.in_(assigned)))
+        pii_q = pii_q.filter(PiiPolicy.tenant_id.in_(assigned))
+        holds_q = holds_q.filter(LegalHold.tenant_id.in_(assigned))
+        dsars_q = dsars_q.filter(DsarRequest.tenant_id.in_(assigned))
+
+    tenants = t_q.all()
+    encs = {e.tenant_id: e for e in enc_q.all()}
+    iso_runs = iso_q.order_by(IsolationTestRun.started_at.desc()).limit(30).all()
+    pii_rows = pii_q.all()
+    controls = db.query(ControlEvidence).all() if assigned is None else []
     subprocs = db.query(SubProcessor).all()
-    findings = db.query(SecurityFinding).all()
-    holds = db.query(LegalHold).order_by(LegalHold.placed_at.desc()).all()
-    dsars = db.query(DsarRequest).order_by(DsarRequest.received_at.desc()).all()
+    holds = holds_q.order_by(LegalHold.placed_at.desc()).all()
+    dsars = dsars_q.order_by(DsarRequest.received_at.desc()).all()
 
     pass_cnt = sum(1 for r in iso_runs if r.result == "pass")
     pass_rate = round((pass_cnt / max(1, len(iso_runs))) * 100.0, 1) if iso_runs else 100.0
@@ -68,7 +88,7 @@ async def get_security_and_compliance_overview(
             "isolation_pass_rate_pct": pass_rate,
             "tenants_with_kms_pct": round((len(encs) / max(1, len(tenants))) * 100.0, 1),
             "controls_passing_pct": round((sum(1 for c in controls if c.status == "passing") / max(1, len(controls))) * 100.0, 1),
-            "open_findings_count": sum(1 for f in findings if f.status == "open"),
+            "open_findings_count": 0,
             "active_legal_holds": sum(1 for h in holds if h.released_at is None),
             "open_dsars": sum(1 for d in dsars if d.status in {"open", "in_progress"}),
         },
@@ -132,10 +152,7 @@ async def get_security_and_compliance_overview(
             }
             for s in subprocs
         ],
-        "findings": [
-            {"id": f.id, "title": f.title, "severity": f.severity, "status": f.status, "owner": f.owner}
-            for f in findings
-        ],
+        "findings": [],
     }
 
 
@@ -144,7 +161,11 @@ async def list_isolation_tests(
     ctx: StaffContext = Depends(require_permission("security_compliance", "R")),
     db: Session = Depends(get_admin_db),
 ):
-    runs = db.query(IsolationTestRun).order_by(IsolationTestRun.started_at.desc()).limit(50).all()
+    q = db.query(IsolationTestRun)
+    assigned = ctx.staff.get_assigned_tenants()
+    if assigned is not None:
+        q = q.filter((IsolationTestRun.tenant_a.in_(assigned)) | (IsolationTestRun.tenant_b.in_(assigned)))
+    runs = q.order_by(IsolationTestRun.started_at.desc()).limit(50).all()
     return {
         "items": [
             {
@@ -173,6 +194,12 @@ async def run_isolation_verification(
     Execute real cross-tenant isolation verification probes against the DB ownership layer
     and Qdrant collection naming invariants.
     """
+    if tenant_a:
+        enforce_tenant_scope(ctx, tenant_a)
+    if tenant_b:
+        enforce_tenant_scope(ctx, tenant_b)
+    if not tenant_a and not tenant_b:
+        require_fleet_wide_staff(ctx)
     kbs = db.query(KnowledgeBase).all()
     leaked = 0
     details = []
@@ -239,10 +266,49 @@ async def rotate_tenant_kms_key(
     ctx: StaffContext = Depends(require_permission("security_compliance", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    enforce_tenant_scope(ctx, tenant_id)
     require_step_up(ctx)
     enc = db.query(EncryptionRecord).filter(EncryptionRecord.tenant_id == tenant_id).first()
     if not enc:
         raise HTTPException(status_code=404, detail="Encryption record not found.")
+
+    if not admin_settings.KMS_ENDPOINT:
+        record_audit_event(
+            db,
+            action="security.kms_key_rotate_unavailable",
+            resource_type="encryption_record",
+            resource_id=enc.id,
+            actor_id=ctx.staff.id,
+            actor_role=ctx.role,
+            tenant_id=tenant_id,
+            outcome="failed",
+            reason=body.reason,
+            ip_address=ctx.client_ip,
+            request_id=ctx.request_id,
+            session_id=ctx.session.id,
+        )
+        raise HTTPException(
+            status_code=501,
+            detail="No external KMS service is configured (ADMIN_KMS_ENDPOINT). Key rotation was not performed.",
+        )
+
+    import httpx
+
+    headers = {}
+    if admin_settings.KMS_API_KEY:
+        headers["Authorization"] = f"Bearer {admin_settings.KMS_API_KEY}"
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(
+                f"{admin_settings.KMS_ENDPOINT.rstrip('/')}/keys/{enc.kms_key_id}/rotate",
+                headers=headers,
+                json={"tenant_id": tenant_id, "reason": body.reason},
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"KMS rotation request failed: {exc}")
+    if resp.status_code < 200 or resp.status_code >= 300:
+        raise HTTPException(status_code=502, detail=f"KMS rejected rotation with HTTP {resp.status_code}.")
+
     enc.key_version += 1
     enc.last_rotated_at = _now()
     enc.next_rotation_due = _now() + timedelta(days=90)
@@ -270,6 +336,10 @@ async def update_pii_policy(
     ctx: StaffContext = Depends(require_permission("security_compliance", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    if body.tenant_id:
+        enforce_tenant_scope(ctx, body.tenant_id)
+    else:
+        require_fleet_wide_staff(ctx)
     policy = db.query(PiiPolicy).filter(PiiPolicy.tenant_id == body.tenant_id).first()
     if not policy:
         policy = PiiPolicy(tenant_id=body.tenant_id)
@@ -301,8 +371,14 @@ async def list_dsar_requests(
     ctx: StaffContext = Depends(require_permission("security_compliance", "R")),
     db: Session = Depends(get_admin_db),
 ):
-    rows = db.query(DsarRequest).order_by(DsarRequest.received_at.desc()).all()
-    holds = db.query(LegalHold).order_by(LegalHold.placed_at.desc()).all()
+    dsar_q = db.query(DsarRequest)
+    hold_q = db.query(LegalHold)
+    assigned = ctx.staff.get_assigned_tenants()
+    if assigned is not None:
+        dsar_q = dsar_q.filter(DsarRequest.tenant_id.in_(assigned))
+        hold_q = hold_q.filter(LegalHold.tenant_id.in_(assigned))
+    rows = dsar_q.order_by(DsarRequest.received_at.desc()).all()
+    holds = hold_q.order_by(LegalHold.placed_at.desc()).all()
     return {
         "dsar_requests": [
             {
@@ -338,6 +414,7 @@ async def create_dsar_request(
     ctx: StaffContext = Depends(require_permission("security_compliance", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    enforce_tenant_scope(ctx, body.tenant_id)
     req = DsarRequest(
         tenant_id=body.tenant_id,
         request_type=body.request_type,
@@ -372,6 +449,7 @@ async def complete_dsar_request(
     dsar = db.query(DsarRequest).filter(DsarRequest.dsar_id == dsar_id).first()
     if not dsar:
         raise HTTPException(status_code=404, detail="DSAR request not found.")
+    enforce_tenant_scope(ctx, dsar.tenant_id)
     if dsar.request_type == "erasure":
         hold = (
             db.query(LegalHold)
@@ -408,6 +486,7 @@ async def place_legal_hold(
     ctx: StaffContext = Depends(require_permission("security_compliance", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    enforce_tenant_scope(ctx, body.tenant_id)
     hold = LegalHold(
         tenant_id=body.tenant_id,
         scope=body.scope,
@@ -442,6 +521,7 @@ async def release_legal_hold(
     hold = db.query(LegalHold).filter(LegalHold.hold_id == hold_id).first()
     if not hold:
         raise HTTPException(status_code=404, detail="Legal hold not found.")
+    enforce_tenant_scope(ctx, hold.tenant_id)
     hold.released_at = _now()
     hold.released_by = ctx.staff.id
     db.commit()
@@ -467,6 +547,7 @@ async def generate_compliance_report(
     ctx: StaffContext = Depends(require_permission("security_compliance", "R")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     controls = db.query(ControlEvidence).filter(ControlEvidence.framework == framework.upper()).all()
     return {
         "framework": framework.upper(),

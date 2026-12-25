@@ -1,7 +1,7 @@
 """
 Module 3: Users & Staff Management endpoints.
 - Cross-tenant user directory (metadata-only, never passwords/content)
-- Support-safe user actions (unlock, resend invite, force logout, disable, MFA reset w/ approval)
+- Support-safe user actions (unlock, lock/disable, force logout, MFA reset w/ approval)
 - Staff account CRUD, role change (approval required for Owner), tenant restriction, offboarding
 """
 
@@ -20,6 +20,8 @@ from admin.backend.config import admin_settings
 from admin.backend.database import get_admin_db
 from admin.backend.dependencies import (
     StaffContext,
+    enforce_tenant_scope,
+    require_fleet_wide_staff,
     require_permission,
     require_step_up,
 )
@@ -44,7 +46,7 @@ from admin.backend.schemas import (
     UpdateStaffRequest,
 )
 from admin.backend.security import hash_invite_token, hash_password, has_permission
-from app.db.models import RefreshToken, User, WorkspaceInvite
+from app.db.models import RefreshToken, User
 
 router = APIRouter(tags=["Users & Staff"])
 
@@ -122,6 +124,7 @@ async def unlock_tenant_user(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
+    enforce_tenant_scope(ctx, user.get_workspace_owner_id())
     user.is_active = True
     db.commit()
     record_audit_event(
@@ -152,6 +155,7 @@ async def force_logout_tenant_user(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
+    enforce_tenant_scope(ctx, user.get_workspace_owner_id())
     revoked = (
         db.query(RefreshToken)
         .filter(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
@@ -176,43 +180,6 @@ async def force_logout_tenant_user(
     return {"user_id": user.id, "revoked_sessions": revoked}
 
 
-@router.post("/admin/users/{user_id}/resend-invite")
-async def resend_tenant_user_invite(
-    user_id: str,
-    body: TenantUserActionRequest,
-    ctx: StaffContext = Depends(require_permission("users_staff", {"W", "W_SUPPORT_USER"})),
-    db: Session = Depends(get_admin_db),
-):
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found.")
-    ws_owner = user.get_workspace_owner_id()
-    inv = WorkspaceInvite(
-        workspace_owner_id=ws_owner,
-        email=user.email,
-        role=user.role,
-        token=secrets.token_urlsafe(32),
-        expires_at=_now() + timedelta(days=7),
-    )
-    db.add(inv)
-    db.commit()
-    record_audit_event(
-        db,
-        action="tenant_user.resend_invite",
-        resource_type="workspace_invite",
-        resource_id=inv.id,
-        actor_id=ctx.staff.id,
-        actor_role=ctx.role,
-        tenant_id=ws_owner,
-        reason=body.reason,
-        ticket_ref=body.ticket_ref,
-        ip_address=ctx.client_ip,
-        request_id=ctx.request_id,
-        session_id=ctx.session.id,
-    )
-    return {"user_id": user.id, "invite_id": inv.id, "expires_at": inv.expires_at.isoformat()}
-
-
 @router.post("/admin/users/{user_id}/disable")
 async def disable_tenant_user(
     user_id: str,
@@ -220,9 +187,12 @@ async def disable_tenant_user(
     ctx: StaffContext = Depends(require_permission("users_staff", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    if not has_permission(ctx.role, "users_staff", "A"):
+        raise HTTPException(status_code=403, detail="Only an Owner can disable a customer account.")
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
+    enforce_tenant_scope(ctx, user.get_workspace_owner_id())
     user.is_active = False
     db.query(RefreshToken).filter(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None)).update(
         {"revoked_at": _now()}
@@ -256,6 +226,7 @@ async def request_tenant_user_mfa_reset(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
+    enforce_tenant_scope(ctx, user.get_workspace_owner_id())
     if not requires_peer_approval(ctx):
         exec_result = execute_critical_action_directly(
             db,
@@ -307,6 +278,7 @@ async def list_staff_accounts(
     ctx: StaffContext = Depends(require_permission("users_staff", "R")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     rows = db.query(StaffUser).order_by(StaffUser.created_at.asc()).all()
     mfa_cov = round((sum(1 for r in rows if r.mfa_enabled) / max(1, len(rows))) * 100.0, 1)
     stale_cutoff = _now() - timedelta(days=90)
@@ -376,6 +348,7 @@ async def create_staff_account(
     ctx: StaffContext = Depends(require_permission("users_staff", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     if body.role_id == StaffRole.OWNER.value and not has_permission(ctx.role, "users_staff", "A"):
         raise HTTPException(status_code=403, detail="Only an Owner can provision another Owner account.")
     clean_email = body.email.lower().strip()
@@ -428,6 +401,7 @@ async def resend_staff_invite(
     db: Session = Depends(get_admin_db),
 ):
     """Send a fresh one-time password-setup invite email to an active staff member."""
+    require_fleet_wide_staff(ctx)
     target = db.query(StaffUser).filter(StaffUser.id == staff_id).first()
     if not target:
         raise HTTPException(status_code=404, detail="Staff account not found.")
@@ -463,6 +437,7 @@ async def update_staff_account(
     ctx: StaffContext = Depends(require_permission("users_staff", "W")),
     db: Session = Depends(get_admin_db),
 ):
+    require_fleet_wide_staff(ctx)
     target = db.query(StaffUser).filter(StaffUser.id == staff_id).first()
     if not target:
         raise HTTPException(status_code=404, detail="Staff account not found.")

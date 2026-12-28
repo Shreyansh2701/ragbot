@@ -16,7 +16,7 @@ from app.rag.vector_store import (
     _find_fuzzy_keyword_matches,
     search,
 )
-from app.services.cache import get_cached_answer, set_cached_answer
+from app.services.cache import _INTENT_GROUPS, get_cached_answer, set_cached_answer
 
 if TYPE_CHECKING:
     from groq import Groq
@@ -55,8 +55,9 @@ _QUERY_REWRITE_PROMPT = """Rewrite the user's latest question into a standalone 
 
 RULES:
 1. If the latest question uses pronouns or implicit references (e.g., "this", "it", "that", "they", "how can I buy this", "what is the price", "side effects?"), resolve them using the exact product, medication, or topic from the conversation history.
-2. If the latest question already names a specific product or topic, keep ONLY that new subject and do NOT mix in older topics.
-3. Output ONLY the standalone search query as a single concise line with no quotes or explanation."""
+2. If the latest question already names a specific product or topic, return it verbatim (do NOT paraphrase, expand, or add words like "online", "options", or "tablet").
+3. When resolving a pronoun or missing subject, keep the user's exact wording and ONLY replace the pronoun or append the subject name — do NOT paraphrase or invent extra descriptive words.
+4. Output ONLY the standalone search query as a single concise line with no quotes or explanation."""
 
 _MAX_HISTORY_MESSAGES = 6
 _MAX_HISTORY_MSG_CHARS = 500
@@ -64,6 +65,99 @@ _ANAPHORIC_RE = re.compile(
     r"\b(this|it|that|these|those|them|they|its|their|same|one)\b",
     re.I,
 )
+_NON_ENTITY_QUERY_WORDS = (
+    COMMON_QUERY_STOP_WORDS
+    | set().union(*_INTENT_GROUPS.values())
+    | {
+        "want", "need", "give", "show", "tell", "know", "get", "find", "help",
+        "please", "pls", "check", "much", "many", "long", "often", "more",
+        "else", "also", "again", "another", "other", "option", "options",
+        "online", "yes", "no", "ok", "okay", "thank", "thanks", "sure",
+        "me", "my", "you", "your", "us", "our", "we", "him", "her",
+        "mg", "ml", "mcg", "gm", "kg", "tab", "tablet", "tablets",
+        "cap", "capsule", "capsules", "syrup", "drop", "drops",
+    }
+)
+
+
+def _is_standalone_query(query: str) -> bool:
+    """
+    Return True when a query has no unresolved pronouns and already names a
+    non-intent subject/entity, so calling the LLM rewriter is unnecessary
+    (and would paraphrase wording, hurting semantic cache hit rates).
+    """
+    if _ANAPHORIC_RE.search(query):
+        return False
+    tokens = re.findall(r"[a-zA-Z]+", query.lower())
+    return any(len(tok) >= 2 and tok not in _NON_ENTITY_QUERY_WORDS for tok in tokens)
+
+
+_GREET_PREFIX = r"(?:h+i+|h+e+y+|h+e+l+o+|h+e+l+l+o+|h+o+l+a+|y+o+|namaste|good\s+(?:morning|afternoon|evening))"
+_ADDRESSEE_SUFFIX = r"(?:\s+(?:there|bot|assistant|ai|friend|team))?"
+
+_SMALLTALK_PATTERNS: List[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            rf"^(?:{_GREET_PREFIX}\s+)?(?:how\s+(?:are|r)\s+(?:you|u)(?:\s+(?:doing|today))?|hows?\s+it\s+going|whats?\s+up|sup){_ADDRESSEE_SUFFIX}$"
+        ),
+        "I'm doing great, thanks for asking! How can I help you today?",
+    ),
+    (
+        re.compile(rf"^good\s+morning{_ADDRESSEE_SUFFIX}$"),
+        "Good morning! How can I help you today?",
+    ),
+    (
+        re.compile(rf"^good\s+afternoon{_ADDRESSEE_SUFFIX}$"),
+        "Good afternoon! How can I help you today?",
+    ),
+    (
+        re.compile(rf"^good\s+evening{_ADDRESSEE_SUFFIX}$"),
+        "Good evening! How can I help you today?",
+    ),
+    (
+        re.compile(
+            rf"^(?:b+y+e+|good\s*bye|good\s*night|gn|see\s+(?:you|ya)(?:\s+later)?|cya|take\s+care){_ADDRESSEE_SUFFIX}$"
+        ),
+        "Goodbye! Feel free to reach out anytime if you have more questions.",
+    ),
+    (
+        re.compile(rf"^{_GREET_PREFIX}{_ADDRESSEE_SUFFIX}$"),
+        "Hi! How can I help you today?",
+    ),
+    (
+        re.compile(
+            rf"^(?:thanks?|thank\s+you|thx|ty|tysm|thanks\s+a\s+lot|thank\s+you\s+so\s+much|appreciate\s+it){_ADDRESSEE_SUFFIX}$"
+        ),
+        "You're welcome! Let me know if there's anything else I can help you with.",
+    ),
+    (
+        re.compile(
+            rf"^(?:who\s+are\s+you|what\s+are\s+you|whats?\s+your\s+name|what\s+is\s+your\s+name|what\s+can\s+you\s+do|help|help\s+me){_ADDRESSEE_SUFFIX}$"
+        ),
+        "I'm your AI assistant. Ask me any question about your documents and I'll help you find the answer!",
+    ),
+    (
+        re.compile(
+            r"^(?:o+k+|okay+|okey|cool|great|nice|awesome|got\s+it|sounds\s+good|alright|fine|perfect|noted|understood)$"
+        ),
+        "Got it! Let me know if you have any questions.",
+    ),
+]
+
+
+def _match_smalltalk_reply(query: str) -> Optional[str]:
+    """
+    Return a canned reply for greetings, pleasantries, and simple small talk
+    so we skip embedding, Qdrant retrieval, Redis cache, and LLM calls.
+    """
+    cleaned = re.sub(r"[^\w\s]", " ", (query or "").lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned or len(cleaned) > 60:
+        return None
+    for pattern, reply in _SMALLTALK_PATTERNS:
+        if pattern.fullmatch(cleaned):
+            return reply
+    return None
 
 
 def _normalize_history(
@@ -123,7 +217,7 @@ def _contextualize_query(
     recent_history: List[Dict[str, str]],
 ) -> str:
     """Rewrite a follow-up query into a standalone retrieval query using conversation history."""
-    if not recent_history:
+    if not recent_history or _is_standalone_query(query):
         return query
 
     history_lines = [
@@ -323,6 +417,19 @@ def chat(
         len(recent_history),
         query[:80],
     )
+
+    # Step 0: Fast-path greetings & casual small talk (no embedding, Qdrant, cache, or LLM)
+    smalltalk_reply = _match_smalltalk_reply(query)
+    if smalltalk_reply is not None:
+        logger.info("Handled small-talk query without LLM/retrieval: %s", query[:40])
+        return {
+            "answer": smalltalk_reply,
+            "sources": [],
+            "query": query,
+            "knowledge_base": active_kb,
+            "grounded": True,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "model": "smalltalk", "cached": True},
+        }
 
     # Step 1: Contextualize follow-up queries before retrieval
     retrieval_query = _contextualize_query(query, recent_history) if recent_history else query

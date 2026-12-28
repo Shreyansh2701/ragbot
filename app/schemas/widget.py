@@ -113,6 +113,7 @@ class WidgetKeyResponse(BaseModel):
 class WidgetConfigResponse(BaseModel):
     kb_id: str
     kb_name: str
+    bot_title: Optional[str] = None
     environment: Literal["test", "live"]
     state: str
     ready: bool

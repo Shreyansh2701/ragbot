@@ -34,6 +34,14 @@ class PipelineSettingsInput(BaseModel):
 
     top_k: Optional[int] = Field(None, ge=1, le=20)
     temperature: Optional[float] = Field(None, ge=0.0, le=2.0)
+    bot_title: Optional[str] = Field(None, max_length=60)
+
+    @field_validator("bot_title")
+    @classmethod
+    def validate_bot_title(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return v.strip()
 
 
 class UpdateKBRequest(BaseModel):
@@ -111,6 +119,7 @@ class KBListItem(BaseModel):
     indexed_document_count: int = 0
     failed_document_count: int = 0
     indexing_document_count: int = 0
+    pipeline_settings: Dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     updated_at: Optional[datetime] = None
 

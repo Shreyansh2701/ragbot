@@ -94,13 +94,20 @@ export const EmbedAndKeysTab: React.FC<EmbedAndKeysTabProps> = ({
   // KEY-1: Never place a masked key in the snippet; use YOUR_WIDGET_KEY placeholder or freshly generated key
   const snippetKeyToken = 'YOUR_WIDGET_KEY';
 
+  const rawWidgetTitle = String(kb.pipeline_settings?.bot_title ?? '').trim() || kb.display_name;
+  const widgetTitleAttr = rawWidgetTitle
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
   const widgetSnippet = `<!-- GlobalChatbot Embed Widget -->
 <script
   src="${widgetCdnUrl}/widget.js"
   data-api-key="${snippetKeyToken}"
   data-kb-id="${kb.id}"
   data-api-url="${baseApiUrl}"
-  data-title="${kb.display_name}"
+  data-title="${widgetTitleAttr}"
   data-theme-color="#17171c"
   data-position="bottom-right"
 ></script>`;

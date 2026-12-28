@@ -125,7 +125,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <h2 className="text-sm font-medium text-[#17171c] dark:text-white truncate">AI Assistant</h2>
+              <h2 className="text-sm font-medium text-[#17171c] dark:text-white truncate">
+                {String(kb?.pipeline_settings?.bot_title ?? '').trim() || 'AI Assistant'}
+              </h2>
               {kb && <EnvironmentBadge environment={kb.environment} compact />}
             </div>
             <div className="mt-1">

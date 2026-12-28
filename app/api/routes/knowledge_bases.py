@@ -172,6 +172,7 @@ def _to_kb_list_item(
         indexed_document_count=metrics["indexed_document_count"],
         failed_document_count=metrics["failed_document_count"],
         indexing_document_count=metrics["indexing_document_count"],
+        pipeline_settings=kb.get_pipeline_settings(),
         created_at=kb.created_at,
         updated_at=kb.updated_at,
     )

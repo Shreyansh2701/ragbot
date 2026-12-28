@@ -207,12 +207,19 @@ export const KBSettingsTab: React.FC<{
   onDeleteKb,
 }) => {
   const [name, setName] = useState(kb.display_name);
+  const [botTitle, setBotTitle] = useState(String(kb.pipeline_settings?.bot_title ?? ''));
   const [topK, setTopK] = useState(Number(kb.pipeline_settings?.top_k ?? 5));
   const [saving, setSaving] = useState(false);
   const [promoting, setPromoting] = useState(false);
   const [promoteName, setPromoteName] = useState(kb.display_name);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setName(kb.display_name);
+    setBotTitle(String(kb.pipeline_settings?.bot_title ?? ''));
+    setTopK(Number(kb.pipeline_settings?.top_k ?? 5));
+  }, [kb.id, kb.display_name, kb.pipeline_settings?.bot_title, kb.pipeline_settings?.top_k]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -226,7 +233,7 @@ export const KBSettingsTab: React.FC<{
     try {
       await onUpdateKb({
         display_name: name.trim(),
-        pipeline_settings: { top_k: topK },
+        pipeline_settings: { top_k: topK, bot_title: botTitle.trim() },
       });
       setMsg('Knowledge base settings saved.');
     } catch (err: unknown) {
@@ -300,6 +307,26 @@ export const KBSettingsTab: React.FC<{
             onChange={(e) => setName(e.target.value)}
             className="w-full bg-white dark:bg-[#111115] border border-[#d9d9dd] dark:border-[#2c2c35] rounded-[4px] px-3 py-2 text-xs"
           />
+        </div>
+        <div>
+          <label
+            htmlFor="kb-bot-title"
+            className="block font-mono text-[11px] uppercase tracking-[0.03em] mb-1"
+          >
+            Bot Title
+          </label>
+          <input
+            id="kb-bot-title"
+            type="text"
+            value={botTitle}
+            maxLength={60}
+            placeholder={kb.display_name}
+            onChange={(e) => setBotTitle(e.target.value)}
+            className="w-full bg-white dark:bg-[#111115] border border-[#d9d9dd] dark:border-[#2c2c35] rounded-[4px] px-3 py-2 text-xs"
+          />
+          <p className="mt-1 text-[11px] text-[#6e6e7a] dark:text-[#9898a6]">
+            Displayed as the heading in the chat widget and test chat. Leave blank to use the knowledge base name.
+          </p>
         </div>
         <div>
           <label className="block font-mono text-[11px] uppercase tracking-[0.03em] mb-1">

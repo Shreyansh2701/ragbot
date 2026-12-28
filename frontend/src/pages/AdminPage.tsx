@@ -1109,7 +1109,13 @@ export const AdminPage: React.FC = () => {
                       userRole={role}
                       onUpdateKb={async (payload) => {
                         const res = await kbApi.update(selectedKb.id, payload);
-                        await fetchKbs(res.data.id);
+                        const updated = res.data;
+                        setKbs((prev) =>
+                          prev.map((k) => (k.id === updated.id ? { ...k, ...updated } : k))
+                        );
+                        setSelectedKb((prev) =>
+                          prev && prev.id === updated.id ? { ...prev, ...updated } : updated
+                        );
                       }}
                       onPromoteToLive={async (targetName) => {
                         const res = await kbApi.promote(selectedKb.id, { target_name: targetName });

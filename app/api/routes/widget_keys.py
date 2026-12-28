@@ -383,9 +383,11 @@ async def get_widget_config(
 
     metrics = crud.compute_kb_metrics(db, kb)
     origin = str(request.base_url).rstrip("/")
+    bot_title = (str(kb.get_pipeline_settings().get("bot_title") or "")).strip() or None
     return WidgetConfigResponse(
         kb_id=kb.id,
         kb_name=kb.display_name,
+        bot_title=bot_title,
         environment="live" if kb.environment == "live" else "test",
         state=metrics["state"],
         ready=metrics["indexed_document_count"] > 0,

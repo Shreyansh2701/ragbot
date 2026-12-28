@@ -1876,4 +1876,28 @@
       sendMessage();
     }
   });
+
+  // Load KB-configured bot heading (overrides script data-title when set in Settings)
+  async function loadWidgetConfig() {
+    if (!API_URL || !WIDGET_KEY) return;
+    try {
+      const qs = KB_ID ? `?kb_id=${encodeURIComponent(KB_ID)}` : "";
+      const res = await fetch(`${API_URL}/widget/config${qs}`, {
+        method: "GET",
+        headers: {
+          "X-Widget-Key": WIDGET_KEY,
+        },
+      });
+      if (!res.ok) return;
+      const cfg = await res.json();
+      const configuredTitle =
+        typeof cfg?.bot_title === "string" ? cfg.bot_title.trim() : "";
+      if (configuredTitle) {
+        headerTitle.textContent = configuredTitle;
+      }
+    } catch {
+      // Silently keep fallback data-title when config fetch fails
+    }
+  }
+  loadWidgetConfig();
 })();

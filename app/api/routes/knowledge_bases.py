@@ -12,10 +12,11 @@ import time
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 import app.db.crud as crud
@@ -70,14 +71,18 @@ _collection_exists_cache: Dict[str, float] = {}
 _COLLECTION_EXISTS_TTL_SECONDS = 15.0
 
 
-def _cached_collection_exists(qdrant_col: str) -> bool:
-    """Check Qdrant collection existence with a brief TTL cache for repeated KB list loads."""
+def _cached_collection_exists(qdrant_col: str) -> Optional[bool]:
+    """Check Qdrant collection existence with a brief TTL cache. Returns None on transport error."""
     now = time.monotonic()
     with _collection_exists_lock:
         expires_at = _collection_exists_cache.get(qdrant_col)
         if expires_at is not None and now < expires_at:
             return True
-    exists = collection_exists(qdrant_col)
+    try:
+        exists = collection_exists(qdrant_col, raise_on_error=True)
+    except Exception as exc:
+        logger.warning("Qdrant existence check failed for '%s': %s", qdrant_col, exc)
+        return None
     with _collection_exists_lock:
         if exists:
             _collection_exists_cache[qdrant_col] = time.monotonic() + _COLLECTION_EXISTS_TTL_SECONDS
@@ -411,9 +416,17 @@ async def _run_document_ingestion(
     kb: KnowledgeBase,
     doc: DocumentRecord,
     file_path: str,
+    on_progress: Optional[Callable[[str, int], None]] = None,
 ) -> Dict:
     """Execute ingestion through stages and update DocumentRecord."""
     from app.db.session import SessionLocal
+
+    def _emit(stage: str, pct: int) -> None:
+        if on_progress:
+            try:
+                on_progress(stage, pct)
+            except Exception:
+                pass
 
     def _progress(stage: str, pct: int) -> None:
         s = SessionLocal()
@@ -421,9 +434,11 @@ async def _run_document_ingestion(
             crud.update_document_stage(s, doc.id, stage, progress=pct)
         finally:
             s.close()
+        _emit(stage, pct)
 
     try:
         crud.update_document_stage(db, doc.id, "parsing", progress=25)
+        _emit("parsing", 25)
         async with _ingest_semaphore:
             result = await run_in_threadpool(
                 ingest_file,
@@ -494,23 +509,23 @@ async def list_knowledge_bases(
         *(run_in_threadpool(_cached_collection_exists, kb.qdrant_col) for kb in kbs)
     )
 
-    live_kbs: List[KnowledgeBase] = []
+    # Never auto-delete DB rows inside a GET endpoint — transient Qdrant errors or
+    # missing collections only log warnings so customer data is never wiped.
+    missing_col_ids = set()
     for kb, exists in zip(kbs, exists_flags):
-        if not exists:
+        if exists is False:
             logger.warning(
-                "Orphaned KB '%s' (id=%s): Qdrant collection '%s' missing. Auto-deleting.",
+                "KB '%s' (id=%s): Qdrant collection '%s' reported missing; keeping DB record.",
                 kb.display_name,
                 kb.id,
                 kb.qdrant_col,
             )
-            invalidate_kb_cache(kb.qdrant_col)
-            _invalidate_collection_exists_cache(kb.qdrant_col)
-            crud.delete_kb(db, kb)
-            continue
-        live_kbs.append(kb)
+            missing_col_ids.add(kb.id)
+        elif exists is None:
+            missing_col_ids.add(kb.id)
 
     # Only query Qdrant vector counts for KBs without SQL DocumentRecord rows (legacy collections)
-    empty_doc_kbs = [kb for kb in live_kbs if not docs_by_kb.get(kb.id)]
+    empty_doc_kbs = [kb for kb in kbs if not docs_by_kb.get(kb.id) and kb.id not in missing_col_ids]
     vec_counts_by_id: Dict[str, int] = {}
     if empty_doc_kbs:
         vec_counts = await asyncio.gather(
@@ -525,7 +540,7 @@ async def list_knowledge_bases(
             docs=docs_by_kb.get(kb.id, []),
             qdrant_vectors_count=vec_counts_by_id.get(kb.id, 0),
         )
-        for kb in live_kbs
+        for kb in kbs
     ]
 
 
@@ -731,15 +746,38 @@ async def delete_knowledge_base(
 # Upload & Sample Document
 # ---------------------------------------------------------------------------
 
-async def _handle_upload_internal(
+_UPLOAD_STAGE_LABELS = {
+    "queued": "Queued",
+    "uploading": "Uploading",
+    "parsing": "Parsing",
+    "chunking": "Chunking",
+    "embedding": "Embedding",
+    "indexed": "Indexed",
+    "failed": "Failed",
+}
+
+
+def _stage_status_label(stage: str, progress: int) -> str:
+    if stage == "embedding" and progress >= 94:
+        return "Uploading vectors"
+    return _UPLOAD_STAGE_LABELS.get(stage, stage.title())
+
+
+def _wants_ndjson_stream(request: Request, stream: int = 0) -> bool:
+    if stream == 1:
+        return True
+    accept = (request.headers.get("accept") or "").lower()
+    return "application/x-ndjson" in accept
+
+
+def _prepare_upload_record(
     *,
-    request: Request,
     file: UploadFile,
     kb: KnowledgeBase,
     current_user: User,
     db: Session,
-    raise_on_ingest_error: bool,
-) -> UploadResponse:
+) -> Tuple[str, str, str, int, int]:
+    """Validate permissions, type, and quota before streaming or indexing."""
     require_workspace_role(current_user, {"owner", "admin", "member"})
     owner_id = get_workspace_owner_id(current_user)
     check_ingestion_allowed(db, owner_id)
@@ -752,7 +790,6 @@ async def _handle_upload_internal(
             detail=f"Unsupported file type '{suffix}'. Allowed: {', '.join(sorted(ALLOWED_UPLOAD_EXTENSIONS))}",
         )
 
-    owner_id = get_workspace_owner_id(current_user)
     doc_id = str(uuid.uuid4())
     req_id = f"req_{uuid.uuid4().hex[:12]}"
     max_bytes = settings.QUOTA_MAX_UPLOAD_MB * 1024 * 1024
@@ -768,38 +805,27 @@ async def _handle_upload_internal(
         .all()
     )
     remaining_storage = max(0, max_storage_bytes - used_storage_bytes)
+    return safe_filename, doc_id, req_id, max_bytes, remaining_storage
 
-    stored_path, total, content_hash = await _save_upload_to_disk(
-        file,
-        kb.id,
-        doc_id,
-        safe_filename,
-        max_bytes,
-        remaining_storage_bytes=remaining_storage,
-    )
-    size_label = _format_size_label(total)
 
-    doc = DocumentRecord(
-        id=doc_id,
-        kb_id=kb.id,
-        owner_id=get_workspace_owner_id(current_user),
-        filename=safe_filename,
-        content_hash=content_hash,
-        size_bytes=total,
-        size_label=size_label,
-        stage="uploading",
-        progress=15,
-        is_sample=False,
-        uploaded_by=current_user.email,
-        request_id=req_id,
-        storage_path=stored_path,
-    )
-    db.add(doc)
-    db.commit()
-    db.refresh(doc)
-
+async def _ingest_and_finalize_upload(
+    *,
+    request: Request,
+    kb: KnowledgeBase,
+    doc: DocumentRecord,
+    stored_path: str,
+    safe_filename: str,
+    size_label: str,
+    req_id: str,
+    current_user: User,
+    db: Session,
+    raise_on_ingest_error: bool,
+    on_progress: Optional[Callable[[str, int], None]] = None,
+) -> UploadResponse:
     try:
-        result = await _run_document_ingestion(db, kb, doc, stored_path)
+        result = await _run_document_ingestion(
+            db, kb, doc, stored_path, on_progress=on_progress
+        )
     except IngestionError as exc:
         if raise_on_ingest_error:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -871,6 +897,61 @@ async def _handle_upload_internal(
     )
 
 
+async def _handle_upload_internal(
+    *,
+    request: Request,
+    file: UploadFile,
+    kb: KnowledgeBase,
+    current_user: User,
+    db: Session,
+    raise_on_ingest_error: bool,
+) -> UploadResponse:
+    safe_filename, doc_id, req_id, max_bytes, remaining_storage = _prepare_upload_record(
+        file=file, kb=kb, current_user=current_user, db=db
+    )
+    stored_path, total, content_hash = await _save_upload_to_disk(
+        file,
+        kb.id,
+        doc_id,
+        safe_filename,
+        max_bytes,
+        remaining_storage_bytes=remaining_storage,
+    )
+    size_label = _format_size_label(total)
+
+    doc = DocumentRecord(
+        id=doc_id,
+        kb_id=kb.id,
+        owner_id=get_workspace_owner_id(current_user),
+        filename=safe_filename,
+        content_hash=content_hash,
+        size_bytes=total,
+        size_label=size_label,
+        stage="uploading",
+        progress=15,
+        is_sample=False,
+        uploaded_by=current_user.email,
+        request_id=req_id,
+        storage_path=stored_path,
+    )
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+
+    return await _ingest_and_finalize_upload(
+        request=request,
+        kb=kb,
+        doc=doc,
+        stored_path=stored_path,
+        safe_filename=safe_filename,
+        size_label=size_label,
+        req_id=req_id,
+        current_user=current_user,
+        db=db,
+        raise_on_ingest_error=raise_on_ingest_error,
+    )
+
+
 @router.post("/upload", response_model=UploadResponse, tags=["Ingestion"])
 @limiter.limit(settings.RATE_LIMIT_API)
 async def upload_file(
@@ -904,18 +985,133 @@ async def upload_kb_document(
     kb_id: str,
     request: Request,
     file: UploadFile = File(...),
+    stream: int = Query(0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Upload and ingest a document into a specific owned KB, recording failed stages for retry."""
+    """
+    Upload and ingest a document into a specific owned KB, recording failed stages for retry.
+    Pass `?stream=1` or `Accept: application/x-ndjson` to receive live NDJSON stage progress
+    events without client polling.
+    """
     kb = get_owned_kb_or_404(kb_id, current_user, db)
-    return await _handle_upload_internal(
-        request=request,
-        file=file,
-        kb=kb,
-        current_user=current_user,
-        db=db,
-        raise_on_ingest_error=False,
+    if not _wants_ndjson_stream(request, stream=stream):
+        return await _handle_upload_internal(
+            request=request,
+            file=file,
+            kb=kb,
+            current_user=current_user,
+            db=db,
+            raise_on_ingest_error=False,
+        )
+
+    safe_filename, doc_id, req_id, max_bytes, remaining_storage = _prepare_upload_record(
+        file=file, kb=kb, current_user=current_user, db=db
+    )
+    stored_path, total, content_hash = await _save_upload_to_disk(
+        file,
+        kb.id,
+        doc_id,
+        safe_filename,
+        max_bytes,
+        remaining_storage_bytes=remaining_storage,
+    )
+    size_label = _format_size_label(total)
+
+    doc = DocumentRecord(
+        id=doc_id,
+        kb_id=kb.id,
+        owner_id=get_workspace_owner_id(current_user),
+        filename=safe_filename,
+        content_hash=content_hash,
+        size_bytes=total,
+        size_label=size_label,
+        stage="uploading",
+        progress=15,
+        is_sample=False,
+        uploaded_by=current_user.email,
+        request_id=req_id,
+        storage_path=stored_path,
+    )
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+
+    kb_id_val = kb.id
+    user_id_val = current_user.id
+
+    async def _event_stream():
+        from app.db.session import SessionLocal
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[Optional[Dict]] = asyncio.Queue()
+
+        def _on_progress(stage: str, pct: int) -> None:
+            loop.call_soon_threadsafe(
+                queue.put_nowait,
+                {
+                    "type": "progress",
+                    "document_id": doc_id,
+                    "stage": stage,
+                    "status": _stage_status_label(stage, pct),
+                    "progress": pct,
+                },
+            )
+
+        async def _worker() -> None:
+            s = SessionLocal()
+            try:
+                worker_kb = s.query(KnowledgeBase).filter_by(id=kb_id_val).first()
+                worker_doc = s.query(DocumentRecord).filter_by(id=doc_id).first()
+                worker_user = s.query(User).filter_by(id=user_id_val).first()
+                if not worker_kb or not worker_doc or not worker_user:
+                    await queue.put({"type": "error", "detail": "Upload record not found."})
+                    return
+                resp = await _ingest_and_finalize_upload(
+                    request=request,
+                    kb=worker_kb,
+                    doc=worker_doc,
+                    stored_path=stored_path,
+                    safe_filename=safe_filename,
+                    size_label=size_label,
+                    req_id=req_id,
+                    current_user=worker_user,
+                    db=s,
+                    raise_on_ingest_error=False,
+                    on_progress=_on_progress,
+                )
+                await queue.put({"type": "complete", "result": resp.model_dump()})
+            except Exception as exc:
+                logger.error("Streaming upload failed for doc %s: %s", doc_id, exc, exc_info=True)
+                await queue.put({"type": "error", "detail": "Failed to process the file."})
+            finally:
+                s.close()
+                await queue.put(None)
+
+        task = asyncio.create_task(_worker())
+        yield json.dumps(
+            {
+                "type": "progress",
+                "document_id": doc_id,
+                "stage": "uploading",
+                "status": "Uploading",
+                "progress": 20,
+            }
+        ) + "\n"
+        try:
+            while True:
+                event = await queue.get()
+                if event is None:
+                    break
+                yield json.dumps(event) + "\n"
+        finally:
+            if not task.done():
+                await task
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
@@ -1120,46 +1316,8 @@ async def list_kb_documents(
     doc_rows = crud.list_documents_for_kb(db, kb.id, get_workspace_owner_id(current_user))
 
     items: List[DocumentItemResponse] = [_to_doc_response(d) for d in doc_rows]
-    seen_filenames = {d.filename for d in doc_rows}
-    expected_files: Dict[str, int] = {
-        d.filename: d.chunks_count or 0
-        for d in doc_rows
-        if d.stage == "indexed"
-    }
-
-    # Include legacy audit-logged docs if no DocumentRecord rows existed for them
-    logs = (
-        db.query(AuditLog)
-        .filter(AuditLog.kb_id == kb.id, AuditLog.action == "UPLOAD")
-        .order_by(AuditLog.created_at.desc())
-        .all()
-    )
-    for log in logs:
-        if log.extra:
-            try:
-                data = json.loads(log.extra)
-                fn = data.get("filename")
-                if fn and fn not in seen_filenames:
-                    seen_filenames.add(fn)
-                    chunks = int(data.get("chunks", 1) or 0)
-                    expected_files[fn] = chunks
-                    items.append(
-                        DocumentItemResponse(
-                            id=f"legacy:{fn}",
-                            kb_id=kb.id,
-                            filename=fn,
-                            status="Indexed",
-                            stage="indexed",
-                            progress=100,
-                            chunks=chunks,
-                            size=data.get("size", "—"),
-                            added=log.created_at.strftime("%b %d, %Y"),
-                        )
-                    )
-            except Exception:
-                pass
-
-    # When SQL already tracks documents for this KB, skip expensive Qdrant scans
+    # When SQL tracks documents for this KB, skip Qdrant scans and never resurrect
+    # deleted/missing documents from audit_log.
     if items:
         return items
 
@@ -1169,18 +1327,53 @@ async def list_kb_documents(
         qdrant_file_counts = await run_in_threadpool(
             _get_qdrant_file_counts,
             qdrant_col,
-            expected_files or None,
+            None,
         )
     except Exception as exc:
         logger.debug("Could not count Qdrant files for KB %s: %s", kb.id, exc)
 
-    for item in items:
-        if item.stage == "indexed" and item.filename in qdrant_file_counts:
-            item.chunks = qdrant_file_counts[item.filename]
+    if not qdrant_file_counts:
+        return []
+
+    # Only enrich files that actually exist in Qdrant with legacy upload metadata.
+    audit_meta_by_filename: Dict[str, Tuple[str, str]] = {}
+    logs = (
+        db.query(AuditLog)
+        .filter(AuditLog.kb_id == kb.id, AuditLog.action == "UPLOAD")
+        .order_by(AuditLog.created_at.desc())
+        .all()
+    )
+    for log in logs:
+        if not log.extra:
+            continue
+        try:
+            data = json.loads(log.extra)
+            fn = data.get("filename")
+            if fn and fn not in audit_meta_by_filename:
+                audit_meta_by_filename[fn] = (
+                    data.get("size", "—"),
+                    log.created_at.strftime("%b %d, %Y"),
+                )
+        except Exception:
+            pass
 
     for fn, count in qdrant_file_counts.items():
-        if fn not in seen_filenames:
-            seen_filenames.add(fn)
+        if fn in audit_meta_by_filename:
+            size_label, added_label = audit_meta_by_filename[fn]
+            items.append(
+                DocumentItemResponse(
+                    id=f"legacy:{fn}",
+                    kb_id=kb.id,
+                    filename=fn,
+                    status="Indexed",
+                    stage="indexed",
+                    progress=100,
+                    chunks=count,
+                    size=size_label,
+                    added=added_label,
+                )
+            )
+        else:
             items.append(
                 DocumentItemResponse(
                     id=f"qdrant:{fn}",

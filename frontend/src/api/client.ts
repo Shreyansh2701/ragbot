@@ -112,7 +112,9 @@ api.interceptors.response.use(
       !originalRequest._retry &&
       !originalRequest.url?.includes('/auth/login') &&
       !originalRequest.url?.includes('/auth/register') &&
-      !originalRequest.url?.includes('/auth/refresh')
+      !originalRequest.url?.includes('/auth/refresh') &&
+      !originalRequest.url?.includes('/auth/forgot-password') &&
+      !originalRequest.url?.includes('/auth/reset-password')
     ) {
       originalRequest._retry = true;
 
@@ -144,6 +146,14 @@ export const authApi = {
     }),
   login: (email: string, password: string) =>
     api.post<{ access_token: string }>('/auth/login', { email, password }),
+  forgotPassword: (email: string) =>
+    api.post<{ message: string }>('/auth/forgot-password', { email }),
+  previewResetToken: (token: string) =>
+    api.get<{ valid: boolean; email: string; expires_at: string }>(
+      `/auth/reset-password/${encodeURIComponent(token)}`
+    ),
+  resetPassword: (token: string, password: string) =>
+    api.post<{ message: string }>('/auth/reset-password', { token, password }),
   logout: () => api.post('/auth/logout'),
   me: () => api.get<User>('/auth/me'),
 };
@@ -233,16 +243,90 @@ export const widgetKeyApi = {
     api.delete(`/widget-keys/${keyId}`),
 };
 
+export interface UploadStageEvent {
+  type: 'progress';
+  document_id?: string;
+  stage: string;
+  status: string;
+  progress: number;
+}
+
 export const uploadApi = {
-  upload: (
+  upload: async (
     file: File,
     kbId: string,
-    onUploadProgress?: (percent: number) => void
-  ) => {
+    onUploadProgress?: (percent: number) => void,
+    onStage?: (event: UploadStageEvent) => void
+  ): Promise<{ data: UploadResult }> => {
     const formData = new FormData();
     formData.append('file', file);
-    return api.post<UploadResult>(`/kbs/${kbId}/documents`, formData, {
-      headers: { 'Content-Type': 'multipart/form-data' },
+
+    if (!onStage) {
+      return api.post<UploadResult>(`/kbs/${kbId}/documents`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        onUploadProgress: (evt) => {
+          if (!onUploadProgress) return;
+          const total = evt.total || file.size || 0;
+          if (total > 0) {
+            const pct = Math.min(100, Math.max(0, Math.round((evt.loaded / total) * 100)));
+            onUploadProgress(pct);
+          }
+        },
+      });
+    }
+
+    let parsedOffset = 0;
+    let finalResult: UploadResult | null = null;
+    let streamError: string | null = null;
+
+    const consumeLines = (raw: string, flush = false) => {
+      const slice = raw.slice(parsedOffset);
+      if (!slice) return;
+      const lines = slice.split('\n');
+      const completeCount = flush ? lines.length : lines.length - 1;
+      let consumed = 0;
+      for (let i = 0; i < completeCount; i++) {
+        const line = lines[i];
+        consumed += line.length + (i < lines.length - 1 ? 1 : 0);
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const evt = JSON.parse(trimmed) as {
+            type?: string;
+            document_id?: string;
+            stage?: string;
+            status?: string;
+            progress?: number;
+            result?: UploadResult;
+            detail?: string;
+          };
+          if (evt.type === 'progress') {
+            onStage({
+              type: 'progress',
+              document_id: evt.document_id,
+              stage: evt.stage || 'processing',
+              status: evt.status || 'Processing',
+              progress: typeof evt.progress === 'number' ? evt.progress : 0,
+            });
+          } else if (evt.type === 'complete' && evt.result) {
+            finalResult = evt.result;
+          } else if (evt.type === 'error') {
+            streamError = evt.detail || 'Upload failed.';
+          }
+        } catch {
+          // Ignore incomplete or non-NDJSON chunk
+        }
+      }
+      parsedOffset += consumed;
+    };
+
+    const res = await api.post<string>(`/kbs/${kbId}/documents?stream=1`, formData, {
+      headers: {
+        'Content-Type': 'multipart/form-data',
+        Accept: 'application/x-ndjson',
+      },
+      responseType: 'text',
+      transformResponse: [(data) => data],
       onUploadProgress: (evt) => {
         if (!onUploadProgress) return;
         const total = evt.total || file.size || 0;
@@ -251,7 +335,26 @@ export const uploadApi = {
           onUploadProgress(pct);
         }
       },
+      onDownloadProgress: (evt) => {
+        const xhr = evt.event?.target as XMLHttpRequest | undefined;
+        const text = typeof xhr?.responseText === 'string' ? xhr.responseText : '';
+        if (text) consumeLines(text, false);
+      },
     });
+
+    const rawBody = typeof res.data === 'string' ? res.data : '';
+    if (rawBody) {
+      consumeLines(rawBody, true);
+    }
+
+    if (streamError) {
+      throw new Error(streamError);
+    }
+    if (finalResult) {
+      return { data: finalResult };
+    }
+    // Fallback if server responded with standard JSON instead of NDJSON
+    return { data: JSON.parse(rawBody) as UploadResult };
   },
 };
 

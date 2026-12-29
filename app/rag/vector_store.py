@@ -40,7 +40,9 @@ def get_client() -> QdrantClient:
         kwargs = {"url": settings.QDRANT_URL}
         if settings.QDRANT_API_KEY:
             kwargs["api_key"] = settings.QDRANT_API_KEY
-            
+
+        # import httpx
+        # kwargs["transport"] = httpx.HTTPTransport(local_address="0.0.0.0")
         _client = QdrantClient(**kwargs)
         logger.info("Qdrant client connected successfully.")
     return _client
@@ -227,6 +229,7 @@ COMMON_QUERY_STOP_WORDS = {
     "used", "using", "use", "uses", "contain", "contains", "containing", "ingredient",
     "ingredients", "detail", "details", "information", "info", "data", "file", "document",
     "item", "items", "record", "records", "row", "rows", "table", "content", "contents",
+    "tablet", "tablets", "related"
 }
 
 
@@ -341,12 +344,12 @@ def search(
     client = get_client()
     
     # Check if collection exists first to prevent 404 errors on fresh/empty KBs
-    try:
-        if not _collection_exists(client, target):
-            logger.warning(f"Collection '{target}' does not exist in vector store.")
-            return []
-    except Exception as e:
-        logger.warning(f"Error checking existence for collection '{target}': {e}")
+    # try:
+    #     if not _collection_exists(client, target):
+    #         logger.warning(f"Collection '{target}' does not exist in vector store.")
+    #         return []
+    # except Exception as e:
+    #     logger.warning(f"Error checking existence for collection '{target}': {e}")
 
     k = top_k or settings.TOP_K
     dense_limit = max(k * 3, 30)
@@ -538,12 +541,13 @@ def get_collection_info(collection_name: Optional[str] = None) -> Dict[str, Any]
         return {"name": target, "error": str(e)}
 
 
-def collection_exists(collection_name: str) -> bool:
+def collection_exists(collection_name: str, *, raise_on_error: bool = False) -> bool:
     """
     Check whether a Qdrant collection exists.
 
     Args:
         collection_name: Name of the collection to check.
+        raise_on_error: If True, propagate transport/server errors instead of returning False.
 
     Returns:
         True if the collection exists in Qdrant, False otherwise.
@@ -554,6 +558,8 @@ def collection_exists(collection_name: str) -> bool:
         return _collection_exists(client, target)
     except Exception as e:
         logger.error(f"Error checking if collection '{target}' exists: {e}")
+        if raise_on_error:
+            raise
         return False
 
 

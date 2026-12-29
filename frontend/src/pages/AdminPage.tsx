@@ -32,7 +32,7 @@ import {
 import { buildChatHistory } from '../utils/chatHistory';
 import { BrandMark } from '../components/BrandMark';
 import { ThemeToggle } from '../components/ThemeToggle';
-import { ChatPanel } from '../components/ChatPanel';
+import { ChatPanel, QueuedChatQuery } from '../components/ChatPanel';
 import { CreateKbModal } from '../components/CreateKbModal';
 import { DocumentsTab } from '../components/DocumentsTab';
 import { EmbedAndKeysTab } from '../components/EmbedAndKeysTab';
@@ -105,7 +105,7 @@ function writeUrlState(
 
 export const AdminPage: React.FC = () => {
   let user: { id: string; email: string } | null = null;
-  let logout: () => void = () => {};
+  let logout: () => void = () => { };
   try {
     const auth = useAuth();
     user = auth.user;
@@ -159,6 +159,7 @@ export const AdminPage: React.FC = () => {
   // Chat state
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [sendingChat, setSendingChat] = useState(false);
+  const [queuedQueries, setQueuedQueries] = useState<QueuedChatQuery[]>([]);
 
   // Responsive drawer state
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -171,8 +172,33 @@ export const AdminPage: React.FC = () => {
   const requestedKbIdRef = useRef<string | null>(initialRoute.kbId);
   const kbsRef = useRef<KnowledgeBase[]>(kbs);
   const selectedKbRef = useRef<KnowledgeBase | null>(selectedKb);
+  const chatMessagesRef = useRef<ChatMessage[]>(chatMessages);
+  const sendingChatRef = useRef(false);
+  const chatQueueRef = useRef<QueuedChatQuery[]>([]);
+  const chatQueueSeqRef = useRef(0);
+  const chatSessionGenRef = useRef(0);
   kbsRef.current = kbs;
   selectedKbRef.current = selectedKb;
+  chatMessagesRef.current = chatMessages;
+
+  const replaceChatMessages = (next: ChatMessage[]) => {
+    chatMessagesRef.current = next;
+    setChatMessages(next);
+  };
+
+  const appendChatMessage = (msg: ChatMessage) => {
+    const next = [...chatMessagesRef.current, msg];
+    chatMessagesRef.current = next;
+    setChatMessages(next);
+  };
+
+  const resetChatQueueAndSession = () => {
+    chatSessionGenRef.current += 1;
+    chatQueueRef.current = [];
+    setQueuedQueries([]);
+    sendingChatRef.current = false;
+    setSendingChat(false);
+  };
 
   const refreshWorkspace = async () => {
     try {
@@ -289,7 +315,8 @@ export const AdminPage: React.FC = () => {
       if (cachedDocs !== undefined) setLoadingDocs(false);
       fetchDocuments(selectedKb.id, cachedDocs !== undefined);
       fetchWidgetKeys(selectedKb.id);
-      setChatMessages([
+      resetChatQueueAndSession();
+      replaceChatMessages([
         {
           id: 'welcome',
           role: 'bot',
@@ -304,6 +331,7 @@ export const AdminPage: React.FC = () => {
         keysAbortRef.current?.abort();
       };
     } else {
+      resetChatQueueAndSession();
       setDocuments([]);
       setWidgetKeys([]);
       setLoadingDocs(false);
@@ -311,8 +339,9 @@ export const AdminPage: React.FC = () => {
   }, [selectedKb?.id]);
 
   // DOC-1: Poll live status while any document is actively indexing or deleting
+  // (skipped while an active upload stream is already pushing stage updates)
   useEffect(() => {
-    if (!selectedKb) return;
+    if (!selectedKb || uploading) return;
     const active = documents.some((d) =>
       ['queued', 'uploading', 'parsing', 'chunking', 'embedding', 'deleting'].includes(d.stage)
     );
@@ -322,7 +351,7 @@ export const AdminPage: React.FC = () => {
       fetchKbs(selectedKb.id);
     }, 2000);
     return () => clearInterval(timer);
-  }, [selectedKb?.id, documents]);
+  }, [selectedKb?.id, documents, uploading]);
 
   const fetchMembers = async () => {
     setLoadingMembers(true);
@@ -338,10 +367,10 @@ export const AdminPage: React.FC = () => {
 
   useEffect(() => {
     if (activeNav === 'api') {
-      widgetKeyApi.listAll().then((r) => setAllWorkspaceKeys(r.data || [])).catch(() => {});
+      widgetKeyApi.listAll().then((r) => setAllWorkspaceKeys(r.data || [])).catch(() => { });
     } else if (activeNav === 'activity') {
-      workspaceApi.activity().then((r) => setActivityEvents(r.data || [])).catch(() => {});
-      workspaceApi.feedback().then((r) => setFeedbackItems(r.data || [])).catch(() => {});
+      workspaceApi.activity().then((r) => setActivityEvents(r.data || [])).catch(() => { });
+      workspaceApi.feedback().then((r) => setFeedbackItems(r.data || [])).catch(() => { });
     } else if (activeNav === 'members') {
       fetchMembers();
     }
@@ -487,43 +516,35 @@ export const AdminPage: React.FC = () => {
       stageLabel: 'Uploading',
     });
 
-    // Poll server-side parsing/chunking/embedding progress while upload/ingestion runs
-    const pollTimer = setInterval(async () => {
-      try {
-        const listRes = await kbApi.listDocuments(kbId);
-        const docs = listRes.data || [];
-        setDocuments(docs);
-        const match = docs.find((d) => d.filename === file.name);
-        if (match) {
+    try {
+      const res = await uploadApi.upload(
+        file,
+        kbId,
+        (transferPct) => {
+          // Map HTTP byte transfer to 1%..25% so streamed server stages carry 25%..100%
+          const scaled = Math.max(1, Math.min(25, Math.round(transferPct * 0.25)));
           setUploadState((prev) =>
             prev
               ? {
-                  ...prev,
-                  percent: Math.max(prev.percent, match.progress || 0),
-                  stageLabel: match.status || prev.stageLabel,
-                }
-              : null
-          );
-        }
-      } catch {
-        // Ignore transient poll errors during upload
-      }
-    }, 500);
-
-    try {
-      const res = await uploadApi.upload(file, kbId, (transferPct) => {
-        // Map HTTP byte transfer to 1%..35% so server stages smoothly carry 35%..100%
-        const scaled = Math.max(1, Math.min(35, Math.round(transferPct * 0.35)));
-        setUploadState((prev) =>
-          prev
-            ? {
                 ...prev,
                 percent: Math.max(prev.percent, scaled),
                 stageLabel: transferPct < 100 ? 'Uploading' : 'Processing',
               }
-            : null
-        );
-      });
+              : null
+          );
+        },
+        (stageEvt) => {
+          setUploadState((prev) =>
+            prev
+              ? {
+                ...prev,
+                percent: Math.max(prev.percent, stageEvt.progress || 0),
+                stageLabel: stageEvt.status || prev.stageLabel,
+              }
+              : null
+          );
+        }
+      );
       setUploadState((prev) => (prev ? { ...prev, percent: 100, stageLabel: 'Indexed' } : null));
       await Promise.all([
         fetchDocuments(kbId),
@@ -545,7 +566,6 @@ export const AdminPage: React.FC = () => {
       const axiosErr = err as { response?: { data?: { detail?: string } }; message?: string };
       setError(axiosErr.response?.data?.detail || axiosErr.message || 'Upload failed.');
     } finally {
-      clearInterval(pollTimer);
       setUploading(false);
       setUploadState(null);
     }
@@ -597,45 +617,87 @@ export const AdminPage: React.FC = () => {
     }
   };
 
+  const handleRemoveQueuedQuery = (id: string) => {
+    const next = chatQueueRef.current.filter((item) => item.id !== id);
+    chatQueueRef.current = next;
+    setQueuedQueries(next);
+  };
+
   const handleSendMessage = async (queryText: string) => {
     if (!selectedKb) return;
-    const history = buildChatHistory(chatMessages);
-    setChatMessages((prev) => [
-      ...prev,
-      { id: String(Date.now()), role: 'user', content: queryText, timestamp: 'Just now' },
-    ]);
+    const kbId = selectedKb.id;
+
+    if (sendingChatRef.current) {
+      chatQueueSeqRef.current += 1;
+      const queuedItem: QueuedChatQuery = {
+        id: `q-${chatQueueSeqRef.current}`,
+        text: queryText,
+      };
+      const nextQueue = [...chatQueueRef.current, queuedItem];
+      chatQueueRef.current = nextQueue;
+      setQueuedQueries(nextQueue);
+      return;
+    }
+
+    const sessionGen = chatSessionGenRef.current;
+    sendingChatRef.current = true;
     setSendingChat(true);
+
+    let currentQuery: string | undefined = queryText;
     try {
-      const res =
-        history.length > 0
-          ? await chatApi.send(queryText, selectedKb.id, undefined, history)
-          : await chatApi.send(queryText, selectedKb.id);
-      setChatMessages((prev) => [
-        ...prev,
-        {
-          id: String(Date.now() + 1),
-          role: 'bot',
-          content: res.data.answer,
-          sources: res.data.sources,
-          trace_id: res.data.trace_id,
-          grounded: res.data.grounded,
+      while (currentQuery !== undefined) {
+        if (chatSessionGenRef.current !== sessionGen) return;
+
+        const history = buildChatHistory(chatMessagesRef.current);
+        appendChatMessage({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          role: 'user',
+          content: currentQuery,
           timestamp: 'Just now',
-        },
-      ]);
-      refreshWorkspace();
-    } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { detail?: string } } };
-      setChatMessages((prev) => [
-        ...prev,
-        {
-          id: String(Date.now() + 1),
-          role: 'system',
-          content: `Error: ${axiosErr.response?.data?.detail || 'Failed to get answer.'}`,
-          timestamp: 'Just now',
-        },
-      ]);
+        });
+
+        try {
+          const res =
+            history.length > 0
+              ? await chatApi.send(currentQuery, kbId, undefined, history)
+              : await chatApi.send(currentQuery, kbId);
+          if (chatSessionGenRef.current !== sessionGen) return;
+          appendChatMessage({
+            id: `${Date.now() + 1}-${Math.random().toString(36).slice(2, 7)}`,
+            role: 'bot',
+            content: res.data.answer,
+            sources: res.data.sources,
+            trace_id: res.data.trace_id,
+            grounded: res.data.grounded,
+            timestamp: 'Just now',
+          });
+          refreshWorkspace();
+        } catch (err: unknown) {
+          if (chatSessionGenRef.current !== sessionGen) return;
+          const axiosErr = err as { response?: { data?: { detail?: string } } };
+          appendChatMessage({
+            id: `${Date.now() + 1}-${Math.random().toString(36).slice(2, 7)}`,
+            role: 'system',
+            content: `Error: ${axiosErr.response?.data?.detail || 'Failed to get answer.'}`,
+            timestamp: 'Just now',
+          });
+        }
+
+        if (chatSessionGenRef.current !== sessionGen) return;
+        const [nextItem, ...rest] = chatQueueRef.current;
+        if (nextItem) {
+          chatQueueRef.current = rest;
+          setQueuedQueries(rest);
+          currentQuery = nextItem.text;
+        } else {
+          currentQuery = undefined;
+        }
+      }
     } finally {
-      setSendingChat(false);
+      if (chatSessionGenRef.current === sessionGen) {
+        sendingChatRef.current = false;
+        setSendingChat(false);
+      }
     }
   };
 
@@ -663,14 +725,14 @@ export const AdminPage: React.FC = () => {
     icon: React.ReactNode;
     visible: boolean;
   }> = [
-    { id: 'kbs', label: 'Knowledge Bases', icon: <BookOpen className="w-3.5 h-3.5" />, visible: true },
-    { id: 'usage', label: 'Usage', icon: <BarChart3 className="w-3.5 h-3.5" />, visible: true },
-    { id: 'members', label: 'Members', icon: <Users className="w-3.5 h-3.5" />, visible: isOwnerOrAdmin },
-    { id: 'api', label: 'API & Webhooks', icon: <Webhook className="w-3.5 h-3.5" />, visible: true },
-    { id: 'activity', label: 'Activity', icon: <Activity className="w-3.5 h-3.5" />, visible: isOwnerOrAdmin },
-    { id: 'support', label: 'Support', icon: <LifeBuoy className="w-3.5 h-3.5" />, visible: true },
-    { id: 'settings', label: 'Settings', icon: <Settings className="w-3.5 h-3.5" />, visible: true },
-  ];
+      { id: 'kbs', label: 'Knowledge Bases', icon: <BookOpen className="w-3.5 h-3.5" />, visible: true },
+      { id: 'usage', label: 'Usage', icon: <BarChart3 className="w-3.5 h-3.5" />, visible: true },
+      { id: 'members', label: 'Members', icon: <Users className="w-3.5 h-3.5" />, visible: isOwnerOrAdmin },
+      { id: 'api', label: 'API & Webhooks', icon: <Webhook className="w-3.5 h-3.5" />, visible: true },
+      { id: 'activity', label: 'Activity', icon: <Activity className="w-3.5 h-3.5" />, visible: isOwnerOrAdmin },
+      { id: 'support', label: 'Support', icon: <LifeBuoy className="w-3.5 h-3.5" />, visible: true },
+      { id: 'settings', label: 'Settings', icon: <Settings className="w-3.5 h-3.5" />, visible: true },
+    ];
 
   const workspaceUrls = workspace?.urls || {
     environment: 'development',
@@ -692,17 +754,20 @@ export const AdminPage: React.FC = () => {
       userEmail={user?.email}
       messages={chatMessages}
       sending={sendingChat}
+      queuedQueries={queuedQueries}
+      onRemoveQueuedQuery={handleRemoveQueuedQuery}
       onSendMessage={handleSendMessage}
-      onResetChat={() =>
-        setChatMessages([
+      onResetChat={() => {
+        resetChatQueueAndSession();
+        replaceChatMessages([
           {
             id: String(Date.now()),
             role: 'bot',
             content: 'Chat refreshed. How can I help you with your documents?',
             timestamp: 'Just now',
           },
-        ])
-      }
+        ]);
+      }}
       onSubmitFeedback={handleSubmitFeedback}
       onOpenDocumentsErrors={() => {
         if (isRightDrawer && selectedKb) {
@@ -729,9 +794,8 @@ export const AdminPage: React.FC = () => {
       {/* 1. LEFT SIDEBAR                                                   */}
       {/* ================================================================= */}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 w-72 lg:w-64 flex-shrink-0 bg-[#eeece7] dark:bg-[#111115] border-r border-[#d9d9dd] dark:border-[#2c2c35] flex flex-col min-h-0 overflow-hidden transition-transform duration-300 ease-in-out lg:static lg:translate-x-0 ${
-          mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full'
-        }`}
+        className={`fixed inset-y-0 left-0 z-50 w-72 lg:w-64 flex-shrink-0 bg-[#eeece7] dark:bg-[#111115] border-r border-[#d9d9dd] dark:border-[#2c2c35] flex flex-col min-h-0 overflow-hidden transition-transform duration-300 ease-in-out lg:static lg:z-auto lg:translate-x-0 ${mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full'
+          }`}
       >
         {/* Brand Header */}
         <div className="flex-shrink-0 flex items-center justify-between px-4 py-4 border-b border-[#d9d9dd] dark:border-[#2c2c35]">
@@ -799,11 +863,10 @@ export const AdminPage: React.FC = () => {
                     key={item.id}
                     type="button"
                     onClick={() => navigateToNav(item.id)}
-                    className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded-[32px] text-xs font-medium transition-colors ${
-                      isActive
+                    className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded-[32px] text-xs font-medium transition-colors ${isActive
                         ? 'bg-[#17171c] text-white dark:bg-white dark:text-[#17171c]'
                         : 'text-[#212121] dark:text-[#d9d9dd] hover:bg-black/5 dark:hover:bg-white/10'
-                    }`}
+                      }`}
                   >
                     {item.icon}
                     <span>{item.label}</span>
@@ -843,11 +906,10 @@ export const AdminPage: React.FC = () => {
                       key={kb.id}
                       type="button"
                       onClick={() => openKbDetail(kb, 'documents')}
-                      className={`w-full flex items-center justify-between px-2.5 py-2 rounded-[8px] text-xs transition-colors ${
-                        isSelected
+                      className={`w-full flex items-center justify-between px-2.5 py-2 rounded-[8px] text-xs transition-colors ${isSelected
                           ? 'bg-white dark:bg-[#1e1e26] text-[#17171c] dark:text-white border border-[#1863dc] dark:border-white/50 font-medium'
                           : 'text-[#212121] dark:text-[#d9d9dd] border border-transparent hover:bg-white/60 dark:hover:bg-white/5'
-                      }`}
+                        }`}
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <StatusDot state={kb.state} />
@@ -880,9 +942,8 @@ export const AdminPage: React.FC = () => {
       {/* 2. MIDDLE PANEL                                                   */}
       {/* ================================================================= */}
       <section
-        className={`flex-1 flex flex-col min-w-0 bg-white dark:bg-[#17171c] p-5 sm:p-8 overflow-y-auto transition-colors ${
-          isViewingChatTab ? '' : 'border-r border-[#d9d9dd] dark:border-[#2c2c35]'
-        }`}
+        className={`flex-1 flex flex-col min-w-0 bg-white dark:bg-[#17171c] p-5 sm:p-8 overflow-y-auto transition-colors ${isViewingChatTab ? '' : 'border-r border-[#d9d9dd] dark:border-[#2c2c35]'
+          }`}
       >
         {/* Mobile Top Bar */}
         <div className="lg:hidden flex items-center justify-between pb-4 mb-5 border-b border-[#d9d9dd] dark:border-[#2c2c35] -mx-5 px-5 sm:-mx-8 sm:px-8">
@@ -1019,113 +1080,112 @@ export const AdminPage: React.FC = () => {
               </div>
 
               <>
-                  <div className="flex items-center gap-1.5 border-b border-[#d9d9dd] dark:border-[#2c2c35] pb-3 overflow-x-auto">
-                    {(
-                      [
-                        { id: 'documents', label: 'Documents' },
-                        { id: 'chat', label: 'Chat / Test' },
-                        { id: 'embed', label: 'Embed' },
-                        { id: 'settings', label: 'Settings' },
-                      ] as const
-                    ).map((tab) => (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => selectKbTab(tab.id)}
-                        className={`px-3.5 py-1.5 rounded-[30px] border text-xs font-medium transition-colors whitespace-nowrap ${
-                          kbTab === tab.id
-                            ? 'bg-[#17171c] text-white border-[#17171c] dark:bg-white dark:text-[#17171c] dark:border-white'
-                            : 'bg-white dark:bg-[#1b1b22] text-[#212121] dark:text-[#d9d9dd] border-[#d9d9dd] dark:border-[#2c2c35]'
+                <div className="flex items-center gap-1.5 border-b border-[#d9d9dd] dark:border-[#2c2c35] pb-3 overflow-x-auto">
+                  {(
+                    [
+                      { id: 'documents', label: 'Documents' },
+                      { id: 'chat', label: 'Chat / Test' },
+                      { id: 'embed', label: 'Embed' },
+                      { id: 'settings', label: 'Settings' },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => selectKbTab(tab.id)}
+                      className={`px-3.5 py-1.5 rounded-[30px] border text-xs font-medium transition-colors whitespace-nowrap ${kbTab === tab.id
+                          ? 'bg-[#17171c] text-white border-[#17171c] dark:bg-white dark:text-[#17171c] dark:border-white'
+                          : 'bg-white dark:bg-[#1b1b22] text-[#212121] dark:text-[#d9d9dd] border-[#d9d9dd] dark:border-[#2c2c35]'
                         }`}
-                      >
-                        {tab.label}
-                      </button>
-                    ))}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {kbTab === 'documents' && (
+                  <DocumentsTab
+                    kb={selectedKb}
+                    kbs={kbs}
+                    documents={documents}
+                    loadingDocs={loadingDocs}
+                    uploading={uploading}
+                    uploadState={uploadState}
+                    deletingDocId={deletingDocId}
+                    retryingDocId={retryingDocId}
+                    usingSample={usingSample}
+                    onSelectKb={(kb) => openKbDetail(kb, 'documents')}
+                    onUploadFiles={handleUploadFiles}
+                    onRetryDoc={handleRetryDoc}
+                    onDeleteDoc={handleDeleteDoc}
+                    onUseSampleDoc={handleUseSampleDocument}
+                  />
+                )}
+
+                {kbTab === 'chat' && (
+                  <div className="h-[560px] rounded-[12px] overflow-hidden border border-[#d9d9dd] dark:border-[#2c2c35]">
+                    {renderChatPanel(false)}
                   </div>
+                )}
 
-                  {kbTab === 'documents' && (
-                    <DocumentsTab
-                      kb={selectedKb}
-                      kbs={kbs}
-                      documents={documents}
-                      loadingDocs={loadingDocs}
-                      uploading={uploading}
-                      uploadState={uploadState}
-                      deletingDocId={deletingDocId}
-                      retryingDocId={retryingDocId}
-                      usingSample={usingSample}
-                      onSelectKb={(kb) => openKbDetail(kb, 'documents')}
-                      onUploadFiles={handleUploadFiles}
-                      onRetryDoc={handleRetryDoc}
-                      onDeleteDoc={handleDeleteDoc}
-                      onUseSampleDoc={handleUseSampleDocument}
-                    />
-                  )}
+                {kbTab === 'embed' && (
+                  <EmbedAndKeysTab
+                    kb={selectedKb}
+                    canEditKb={canEditKb}
+                    userRole={role}
+                    kbsCount={kbs.length}
+                    widgetKeys={widgetKeys}
+                    urls={workspaceUrls}
+                    onCreateKey={async (payload) => {
+                      const res = await widgetKeyApi.create(selectedKb.id, payload);
+                      await Promise.all([fetchWidgetKeys(selectedKb.id), refreshWorkspace()]);
+                      return res.data;
+                    }}
+                    onUpdateKey={async (keyId, payload) => {
+                      await widgetKeyApi.update(keyId, payload);
+                      await fetchWidgetKeys(selectedKb.id);
+                    }}
+                    onRotateKey={async (keyId, graceHours) => {
+                      const res = await widgetKeyApi.rotate(keyId, graceHours);
+                      await fetchWidgetKeys(selectedKb.id);
+                      return res.data;
+                    }}
+                    onRevokeKey={async (keyId) => {
+                      await widgetKeyApi.revoke(selectedKb.id, keyId);
+                      await fetchWidgetKeys(selectedKb.id);
+                    }}
+                    onDeleteKey={async (keyId) => {
+                      await widgetKeyApi.delete(keyId);
+                      await fetchWidgetKeys(selectedKb.id);
+                    }}
+                  />
+                )}
 
-                  {kbTab === 'chat' && (
-                    <div className="h-[560px] rounded-[12px] overflow-hidden border border-[#d9d9dd] dark:border-[#2c2c35]">
-                      {renderChatPanel(false)}
-                    </div>
-                  )}
-
-                  {kbTab === 'embed' && (
-                    <EmbedAndKeysTab
-                      kb={selectedKb}
-                      canEditKb={canEditKb}
-                      userRole={role}
-                      kbsCount={kbs.length}
-                      widgetKeys={widgetKeys}
-                      urls={workspaceUrls}
-                      onCreateKey={async (payload) => {
-                        const res = await widgetKeyApi.create(selectedKb.id, payload);
-                        await Promise.all([fetchWidgetKeys(selectedKb.id), refreshWorkspace()]);
-                        return res.data;
-                      }}
-                      onUpdateKey={async (keyId, payload) => {
-                        await widgetKeyApi.update(keyId, payload);
-                        await fetchWidgetKeys(selectedKb.id);
-                      }}
-                      onRotateKey={async (keyId, graceHours) => {
-                        const res = await widgetKeyApi.rotate(keyId, graceHours);
-                        await fetchWidgetKeys(selectedKb.id);
-                        return res.data;
-                      }}
-                      onRevokeKey={async (keyId) => {
-                        await widgetKeyApi.revoke(selectedKb.id, keyId);
-                        await fetchWidgetKeys(selectedKb.id);
-                      }}
-                      onDeleteKey={async (keyId) => {
-                        await widgetKeyApi.delete(keyId);
-                        await fetchWidgetKeys(selectedKb.id);
-                      }}
-                    />
-                  )}
-
-                  {kbTab === 'settings' && (
-                    <KBSettingsTab
-                      key={selectedKb.id}
-                      kb={selectedKb}
-                      canEditKb={canEditKb}
-                      userRole={role}
-                      onUpdateKb={async (payload) => {
-                        const res = await kbApi.update(selectedKb.id, payload);
-                        const updated = res.data;
-                        setKbs((prev) =>
-                          prev.map((k) => (k.id === updated.id ? { ...k, ...updated } : k))
-                        );
-                        setSelectedKb((prev) =>
-                          prev && prev.id === updated.id ? { ...prev, ...updated } : updated
-                        );
-                      }}
-                      onPromoteToLive={async (targetName) => {
-                        const res = await kbApi.promote(selectedKb.id, { target_name: targetName });
-                        await Promise.all([fetchKbs(res.data.id), refreshWorkspace()]);
-                        openKbDetail(res.data, 'documents');
-                      }}
-                      onDeleteKb={() => handleDeleteKb(selectedKb)}
-                    />
-                  )}
-                </>
+                {kbTab === 'settings' && (
+                  <KBSettingsTab
+                    key={selectedKb.id}
+                    kb={selectedKb}
+                    canEditKb={canEditKb}
+                    userRole={role}
+                    onUpdateKb={async (payload) => {
+                      const res = await kbApi.update(selectedKb.id, payload);
+                      const updated = res.data;
+                      setKbs((prev) =>
+                        prev.map((k) => (k.id === updated.id ? { ...k, ...updated } : k))
+                      );
+                      setSelectedKb((prev) =>
+                        prev && prev.id === updated.id ? { ...prev, ...updated } : updated
+                      );
+                    }}
+                    onPromoteToLive={async (targetName) => {
+                      const res = await kbApi.promote(selectedKb.id, { target_name: targetName });
+                      await Promise.all([fetchKbs(res.data.id), refreshWorkspace()]);
+                      openKbDetail(res.data, 'documents');
+                    }}
+                    onDeleteKb={() => handleDeleteKb(selectedKb)}
+                  />
+                )}
+              </>
             </div>
           )
         ) : activeNav !== 'activity' && !workspace ? (
@@ -1204,9 +1264,8 @@ export const AdminPage: React.FC = () => {
       {/* ================================================================= */}
       {!isViewingChatTab && (
         <section
-          className={`fixed inset-y-0 right-0 z-50 w-full sm:w-96 xl:w-[400px] flex-shrink-0 border-l border-[#d9d9dd] dark:border-[#2c2c35] transition-transform duration-300 ease-in-out xl:static xl:translate-x-0 ${
-            mobileChatOpen ? 'translate-x-0' : 'translate-x-full xl:translate-x-0'
-          }`}
+          className={`fixed inset-y-0 right-0 z-50 w-full sm:w-96 xl:w-[400px] flex-shrink-0 border-l border-[#d9d9dd] dark:border-[#2c2c35] transition-transform duration-300 ease-in-out xl:static xl:z-auto xl:translate-x-0 ${mobileChatOpen ? 'translate-x-0' : 'translate-x-full xl:translate-x-0'
+            }`}
         >
           {renderChatPanel(true)}
         </section>

@@ -6,6 +6,8 @@ import { AdminShell } from './components/AdminShell';
 import { LoadingSkeleton } from './components/Primitives';
 import { LoginPage } from './pages/LoginPage';
 import { AcceptInvitePage } from './pages/AcceptInvitePage';
+import { ForgotPasswordPage } from './pages/ForgotPasswordPage';
+import { ResetPasswordPage } from './pages/ResetPasswordPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { TenantsPage } from './pages/TenantsPage';
 import { UsersStaffPage } from './pages/UsersStaffPage';
@@ -60,6 +62,8 @@ export const App: React.FC = () => (
         <Routes>
           <Route path="/login" element={<LoginPage />} />
           <Route path="/accept-invite" element={<AcceptInvitePage />} />
+          <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+          <Route path="/reset-password" element={<ResetPasswordPage />} />
           <Route element={<RequireStaffAuth />}>
             <Route element={<AdminShell />}>
               <Route path="/overview" element={<RequireModule module="overview"><OverviewPage /></RequireModule>} />

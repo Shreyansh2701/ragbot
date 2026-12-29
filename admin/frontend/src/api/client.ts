@@ -50,7 +50,9 @@ adminApi.interceptors.response.use(
       !original.url?.includes('/admin/auth/login') &&
       !original.url?.includes('/admin/auth/mfa') &&
       !original.url?.includes('/admin/auth/refresh') &&
-      !original.url?.includes('/admin/auth/bootstrap')
+      !original.url?.includes('/admin/auth/bootstrap') &&
+      !original.url?.includes('/admin/auth/forgot-password') &&
+      !original.url?.includes('/admin/auth/reset-password')
     ) {
       original._retry = true;
       try {
@@ -94,4 +96,12 @@ export const adminAuthApi = {
     ),
   acceptInvite: (token: string, password: string) =>
     adminApi.post('/admin/auth/accept-invite', { token, password }),
+  forgotPassword: (email: string) =>
+    adminApi.post<{ message: string }>('/admin/auth/forgot-password', { email }),
+  previewResetToken: (token: string) =>
+    adminApi.get<{ valid: boolean; email: string; mfa_enabled: boolean; expires_at: string }>(
+      `/admin/auth/reset-password/${encodeURIComponent(token)}`
+    ),
+  resetPassword: (token: string, password: string) =>
+    adminApi.post<{ message: string }>('/admin/auth/reset-password', { token, password }),
 };

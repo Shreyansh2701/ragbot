@@ -49,6 +49,15 @@ class AcceptStaffInviteRequest(StrictSchema):
     password: str = Field(..., min_length=12, max_length=128)
 
 
+class StaffForgotPasswordRequest(StrictSchema):
+    email: EmailStr
+
+
+class StaffResetPasswordRequest(StrictSchema):
+    token: str = Field(..., min_length=16, max_length=256)
+    password: str = Field(..., min_length=12, max_length=128)
+
+
 class StaffProfileResponse(BaseModel):
     id: str
     email: str

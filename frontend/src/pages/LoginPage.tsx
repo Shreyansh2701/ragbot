@@ -149,12 +149,20 @@ export const LoginPage: React.FC = () => {
             </div>
 
             <div>
-              <label
-                htmlFor="login-password"
-                className="block font-mono text-[12px] uppercase tracking-[0.02em] text-[#212121] dark:text-[#d9d9dd] mb-1.5"
-              >
-                Password
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label
+                  htmlFor="login-password"
+                  className="block font-mono text-[12px] uppercase tracking-[0.02em] text-[#212121] dark:text-[#d9d9dd]"
+                >
+                  Password
+                </label>
+                <Link
+                  to="/forgot-password"
+                  className="text-xs font-medium text-[#1863dc] dark:text-[#edfce9] hover:underline underline-offset-4 transition-colors"
+                >
+                  Forgot password?
+                </Link>
+              </div>
               <div className="relative">
                 <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3.5 text-[#75758a] dark:text-[#93939f]">
                   <Lock className="h-4 w-4" />

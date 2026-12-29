@@ -17,13 +17,20 @@ import { useTheme } from '../context/ThemeContext';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { EnvironmentBadge, KBStateBadge, getEffectiveKbState, isKbChatEnabled } from './StatusBadge';
 
+export interface QueuedChatQuery {
+  id: string;
+  text: string;
+}
+
 interface ChatPanelProps {
   kb: KnowledgeBase | null;
   kbsCount: number;
   userEmail?: string;
   messages: ChatMessage[];
   sending: boolean;
-  onSendMessage: (query: string) => Promise<void>;
+  queuedQueries?: QueuedChatQuery[];
+  onRemoveQueuedQuery?: (id: string) => void;
+  onSendMessage: (query: string) => Promise<void> | void;
   onResetChat: () => void;
   onSubmitFeedback: (
     msgId: string,
@@ -42,6 +49,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   userEmail,
   messages,
   sending,
+  queuedQueries = [],
+  onRemoveQueuedQuery,
   onSendMessage,
   onResetChat,
   onSubmitFeedback,
@@ -91,14 +100,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     return '';
   })();
 
-  const handleSubmit = async (e?: React.FormEvent) => {
+  const handleSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!chatEnabled || !inputQuery.trim() || sending) return;
+    if (!chatEnabled || !inputQuery.trim()) return;
     if (voice.isListening) voice.stopListening({ abort: true });
     voice.clearError();
     const q = inputQuery.trim();
     setInputQuery('');
-    await onSendMessage(q);
+    void onSendMessage(q);
   };
 
   const openCitation = async (source: SourceInfo) => {
@@ -363,6 +372,47 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
       {/* Bottom Input Area */}
       <div className="p-4 border-t border-[#d9d9dd] dark:border-white/10 bg-white dark:bg-[#111115] transition-colors">
+        {queuedQueries.length > 0 && (
+          <div
+            data-testid="chat-queue"
+            role="status"
+            aria-live="polite"
+            className="mb-2.5 rounded-[10px] border border-[#003c33]/25 dark:border-[#edfce9]/20 bg-[#eeece7]/60 dark:bg-[#1b1b22] p-2.5 space-y-1.5"
+          >
+            <div className="flex items-center justify-between gap-2 text-[10px] font-mono uppercase tracking-[0.03em] text-[#003c33] dark:text-[#edfce9]">
+              <span>Queued ({queuedQueries.length})</span>
+              <span className="normal-case font-sans text-[#555562] dark:text-[#a8a8b3]">
+                Sends automatically in order
+              </span>
+            </div>
+            <ul className="space-y-1 max-h-24 overflow-y-auto console-scroll">
+              {queuedQueries.map((item, idx) => (
+                <li
+                  key={item.id}
+                  data-testid="chat-queue-item"
+                  className="flex items-center justify-between gap-2 rounded-[6px] bg-white dark:bg-[#111115] border border-[#d9d9dd] dark:border-white/10 px-2.5 py-1.5 text-[11px] text-[#212121] dark:text-[#f2f2f2]"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="font-mono text-[10px] text-[#003c33] dark:text-[#edfce9] flex-shrink-0">
+                      #{idx + 1}
+                    </span>
+                    <span className="truncate">{item.text}</span>
+                  </div>
+                  {onRemoveQueuedQuery && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveQueuedQuery(item.id)}
+                      aria-label={`Remove queued question: ${item.text}`}
+                      className="p-0.5 rounded-[4px] text-[#555562] dark:text-[#93939f] hover:text-[#b30000] dark:hover:text-[#ffad9b] flex-shrink-0"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         {(voice.isListening || voice.error) && (
           <div
             role="status"
@@ -395,13 +445,19 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               }
             }}
             name='chat-box'
-            placeholder={chatEnabled ? 'Ask a question about your documents...' : disabledHint}
+            placeholder={
+              !chatEnabled
+                ? disabledHint
+                : sending
+                ? 'Ask a follow-up (will be queued)...'
+                : 'Ask a question about your documents...'
+            }
             className="flex-1 resize-none bg-[#f7f6f2] dark:bg-[#222229] border border-[#d9d9dd] dark:border-white/15 focus:border-[#003c33] dark:focus:border-[#9b60aa] disabled:opacity-45 disabled:cursor-not-allowed rounded-[20px] py-2.5 px-4 text-xs text-[#212121] dark:text-white placeholder-[#616161] dark:placeholder-[#93939f] focus:outline-none transition-colors min-h-[38px] max-h-28 overflow-hidden leading-relaxed"
           />
           <button
             type="button"
             onClick={voice.toggleListening}
-            disabled={!chatEnabled || sending}
+            disabled={!chatEnabled}
             aria-label={voice.isListening ? 'Stop voice input' : 'Start voice input'}
             className={`w-9 h-9 rounded-full flex items-center justify-center flex-shrink-0 transition-colors disabled:opacity-40 ${
               voice.isListening
@@ -413,9 +469,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           </button>
           <button
             type="submit"
-            disabled={!chatEnabled || !inputQuery.trim() || sending}
+            disabled={!chatEnabled || !inputQuery.trim()}
             className="w-9 h-9 rounded-full bg-[#17171c] hover:bg-[#003c33] text-white dark:bg-white dark:hover:bg-[#edfce9] dark:text-[#17171c] disabled:opacity-40 flex items-center justify-center flex-shrink-0 transition-colors"
-            aria-label="Send query"
+            aria-label={sending ? 'Queue query' : 'Send query'}
+            title={sending ? 'Queue query' : 'Send query'}
           >
             <Send className="w-3.5 h-3.5" />
           </button>

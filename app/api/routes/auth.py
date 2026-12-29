@@ -18,25 +18,57 @@ from app.core.security import (
     create_refresh_jwt,
     decode_token,
     get_current_user,
+    hash_password,
+    mask_email,
     normalize_origin,
     set_refresh_cookie,
     verify_password,
 )
 from app.db.models import User, _now
 from app.db.session import get_db
-from app.schemas import InvitePreviewResponse, LoginRequest, RegisterRequest, TokenResponse, UserResponse
+from app.schemas import (
+    ForgotPasswordRequest,
+    InvitePreviewResponse,
+    LoginRequest,
+    MessageResponse,
+    RegisterRequest,
+    ResetPasswordRequest,
+    ResetTokenPreviewResponse,
+    TokenResponse,
+    UserResponse,
+)
 from app.services.admin_controls import check_blocklists, check_maintenance_mode, check_tenant_access
+from app.services.email import send_password_reset_email
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
+_GENERIC_RESET_MESSAGE = (
+    "If an active account exists for that email address, a password reset link has been sent."
+)
+
+
+def _resolve_reset_base_url(request: Request) -> str:
+    """Resolve the customer reset link origin without trusting unvalidated Host/Origin headers."""
+    if settings.FRONTEND_URL:
+        return settings.FRONTEND_URL
+    if settings.PUBLIC_API_URL:
+        return settings.resolve_public_api_url()
+    raw_origin = request.headers.get("origin", "").strip()
+    if raw_origin:
+        norm_origin = normalize_origin(raw_origin)
+        allowed = {normalize_origin(o) for o in settings.allowed_origins_list() if o and o != "*"}
+        if norm_origin and norm_origin in allowed:
+            return norm_origin
+    return settings.resolve_public_api_url(str(request.base_url).rstrip("/"))
+
 
 def _verify_refresh_csrf(request: Request) -> None:
     """Reject cross-site cookie refresh requests using Sec-Fetch-Site and Origin/Referer."""
     sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
-    if sec_fetch_site == "cross-site":
-        logger.warning("CSRF check rejected /auth/refresh (Sec-Fetch-Site=cross-site)")
+    if sec_fetch_site and sec_fetch_site not in {"same-origin", "same-site", "none"}:
+        logger.warning("CSRF check rejected /auth/refresh (Sec-Fetch-Site=%s)", sec_fetch_site)
         raise HTTPException(status_code=403, detail="Cross-site refresh request blocked.")
 
     raw_origin = request.headers.get("origin", "").strip()
@@ -48,6 +80,9 @@ def _verify_refresh_csrf(request: Request) -> None:
                 raw_origin = f"{parsed.scheme}://{parsed.netloc}"
 
     if not raw_origin:
+        if settings.is_production and not sec_fetch_site:
+            logger.warning("CSRF check rejected /auth/refresh missing Origin/Referer/Sec-Fetch-Site")
+            raise HTTPException(status_code=403, detail="Refresh request origin required.")
         return
 
     req_origin = normalize_origin(raw_origin)
@@ -236,3 +271,98 @@ async def logout(
 async def get_me(current_user: User = Depends(get_current_user)):
     """Return the current user's profile."""
     return current_user
+
+
+@router.post("/forgot-password", response_model=MessageResponse)
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+async def forgot_password(
+    request: Request,
+    body: ForgotPasswordRequest,
+    db: Session = Depends(get_db),
+):
+    """Send a one-time password reset link. Always returns a generic response to prevent enumeration."""
+    ip = get_client_ip(request)
+    email = body.email.lower().strip()
+    user = crud.get_user_by_email(db, email)
+
+    if user and user.is_active:
+        _, raw_token = crud.create_password_reset_token(
+            db,
+            user_id=user.id,
+            requested_ip=ip,
+            expires_minutes=settings.PASSWORD_RESET_TTL_MINUTES,
+        )
+        base_url = _resolve_reset_base_url(request)
+        reset_url = f"{base_url}/app/reset-password?token={raw_token}"
+        delivery = send_password_reset_email(
+            to_email=user.email,
+            reset_url=reset_url,
+            expires_minutes=settings.PASSWORD_RESET_TTL_MINUTES,
+        )
+        crud.write_audit(
+            db,
+            "PASSWORD_RESET_REQUESTED",
+            user_id=user.id,
+            ip_addr=ip,
+            extra={
+                "email_sent": bool(delivery["sent"]),
+                "email_provider": delivery["provider"],
+            },
+        )
+    else:
+        logger.info("Password reset requested for non-existent or inactive email=%s from ip=%s", email, ip)
+
+    return MessageResponse(message=_GENERIC_RESET_MESSAGE)
+
+
+@router.get("/reset-password/{token}", response_model=ResetTokenPreviewResponse)
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+async def preview_password_reset(
+    request: Request,
+    token: str,
+    db: Session = Depends(get_db),
+):
+    """Validate a password reset token and return masked account email and expiry."""
+    row = crud.get_valid_password_reset_token(db, token)
+    if not row:
+        raise HTTPException(status_code=404, detail="Password reset link is invalid or has expired.")
+    user = crud.get_user_by_id(db, row.user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Password reset link is invalid or has expired.")
+    return ResetTokenPreviewResponse(
+        valid=True,
+        email=mask_email(user.email),
+        expires_at=row.expires_at,
+    )
+
+
+@router.post("/reset-password", response_model=MessageResponse)
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+async def reset_password(
+    request: Request,
+    response: Response,
+    body: ResetPasswordRequest,
+    db: Session = Depends(get_db),
+):
+    """Consume a valid reset token, update the user's password, and revoke active sessions."""
+    ip = get_client_ip(request)
+    row = crud.get_valid_password_reset_token(db, body.token)
+    user = crud.get_user_by_id(db, row.user_id) if row else None
+    if not row or not user:
+        crud.write_audit(
+            db,
+            "PASSWORD_RESET_FAILED",
+            user_id=row.user_id if row else None,
+            ip_addr=ip,
+        )
+        raise HTTPException(status_code=400, detail="Password reset link is invalid or has expired.")
+
+    crud.complete_password_reset(
+        db,
+        reset_row=row,
+        user=user,
+        new_hashed_pw=hash_password(body.password),
+    )
+    clear_refresh_cookie(response)
+    crud.write_audit(db, "PASSWORD_RESET_COMPLETED", user_id=user.id, ip_addr=ip)
+    return MessageResponse(message="Password updated successfully. You can now sign in with your new password.")

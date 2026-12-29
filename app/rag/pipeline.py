@@ -448,12 +448,19 @@ def chat(
         and _ANAPHORIC_RE.search(query)
     )
     active_model = (model_override or settings.GROQ_MODEL).strip() or settings.GROQ_MODEL
-    if use_cache and not is_ambiguous_unresolved:
+    can_use_cache = (
+        use_cache
+        and not is_ambiguous_unresolved
+        and not source_filter
+        and not exclude_sources
+    )
+    if can_use_cache:
         cache_kwargs = {"tenant_id": tenant_id} if tenant_id else {}
         cached = get_cached_answer(
             query=retrieval_query,
             query_embedding=query_embedding,
             kb_id=active_kb,
+            model_name=active_model,
             **cache_kwargs,
         )
         if cached is not None:
@@ -603,7 +610,7 @@ def chat(
         })
 
     # ----- Write to Semantic Cache -----
-    if use_cache and not is_ambiguous_unresolved:
+    if can_use_cache:
         set_kwargs = {"tenant_id": tenant_id} if tenant_id else {}
         set_cached_answer(
             query=retrieval_query,
@@ -611,6 +618,7 @@ def chat(
             kb_id=active_kb,
             answer=answer,
             sources=sources,
+            model_name=active_model,
             **set_kwargs,
         )
     # -----------------------------------
@@ -650,7 +658,7 @@ chat = _timed(chat)
 from app.rag import vector_store as _vs
 
 _qc = _vs.get_client()
-for _name in ("query_batch_points", "query_points", "scroll"):
+for _name in ("query_batch_points", "query_points", "scroll", "collection_exists"):
     setattr(_qc, _name, _timed(getattr(_qc, _name)))
 _vs._find_fuzzy_keyword_matches = _timed(_vs._find_fuzzy_keyword_matches)
 

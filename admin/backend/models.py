@@ -130,6 +130,23 @@ class StaffInvite(AdminBase):
     created_at = Column(DateTime, default=_now, nullable=False)
 
 
+class StaffPasswordResetToken(AdminBase):
+    __tablename__ = "staff_password_reset_tokens"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    staff_id = Column(String(36), ForeignKey("staff_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    used_at = Column(DateTime, nullable=True)
+    revoked_at = Column(DateTime, nullable=True)
+    requested_ip = Column(String(64), nullable=True)
+    created_at = Column(DateTime, default=_now, nullable=False)
+
+    @property
+    def is_valid(self) -> bool:
+        return self.used_at is None and self.revoked_at is None and self.expires_at > _now()
+
+
 # ---------------------------------------------------------------------------
 # 2. Tenancy & Provisioning
 # ---------------------------------------------------------------------------

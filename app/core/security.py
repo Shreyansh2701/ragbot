@@ -10,6 +10,8 @@ Responsibilities:
     origin verification, scope checking, expiry/grace/rate-limit enforcement
 """
 
+import hashlib
+import hmac
 import logging
 import secrets
 import threading
@@ -22,6 +24,7 @@ from urllib.parse import urlparse
 from fastapi import Depends, Header, HTTPException, Request, status
 from jose import ExpiredSignatureError, JWTError, jwt
 from passlib.context import CryptContext
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -46,6 +49,26 @@ def hash_password(plain: str) -> str:
 def verify_password(plain: str, hashed: str) -> bool:
     """Return True if *plain* matches *hashed*."""
     return _pwd_ctx.verify(plain, hashed)
+
+
+def hash_reset_token(raw_token: str) -> str:
+    """SHA-256 hash a raw password reset token so plaintext tokens are never stored."""
+    return hashlib.sha256((raw_token or "").strip().encode("utf-8")).hexdigest()
+
+
+def mask_email(email: str) -> str:
+    """Mask an email address for unauthenticated reset-token previews (e.g. a***@example.com)."""
+    clean = (email or "").strip()
+    if "@" not in clean:
+        return "***"
+    local, domain = clean.split("@", 1)
+    if len(local) <= 1:
+        masked_local = "*"
+    elif len(local) == 2:
+        masked_local = local[0] + "*"
+    else:
+        masked_local = local[0] + ("*" * min(4, len(local) - 2)) + local[-1]
+    return f"{masked_local}@{domain}"
 
 
 # ---------------------------------------------------------------------------
@@ -147,29 +170,78 @@ _ENV_RAND_PREFIX_LEN = 8  # "wk_test_" (8) + 8 = 16 chars stored as key_prefix
 
 _rate_lock = threading.Lock()
 _key_request_windows: Dict[str, Deque[float]] = defaultdict(deque)
+_MAX_RATE_LIMIT_KEYS = 2000
+_redis_rpm_backoff_until = 0.0
+_WIDGET_KEY_SHA256_PREFIX = "sha256:"
+
+
+def _prune_rate_windows_locked(cutoff: float) -> None:
+    """Drop expired timestamps and empty key entries so memory stays bounded."""
+    stale_keys = []
+    for k, dq in _key_request_windows.items():
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if not dq:
+            stale_keys.append(k)
+    for k in stale_keys:
+        del _key_request_windows[k]
+
+
+def _check_widget_key_rpm_redis(key_id: str, limit: int) -> Optional[bool]:
+    """Check per-key RPM via Redis (shared across workers). Returns None if Redis unavailable."""
+    global _redis_rpm_backoff_until
+    if time.monotonic() < _redis_rpm_backoff_until:
+        return None
+    try:
+        from app.services.cache import _get_client
+
+        bucket = int(time.time()) // 60
+        rkey = f"wkrpm:{key_id}:{bucket}"
+        client = _get_client()
+        pipe = client.pipeline(transaction=True)
+        pipe.incr(rkey)
+        pipe.expire(rkey, 65)
+        count = int(pipe.execute()[0])
+        return count <= limit
+    except Exception:
+        _redis_rpm_backoff_until = time.monotonic() + 30.0
+        return None
 
 
 def _check_widget_key_rate_limit(wk: WidgetKey, db: Session) -> None:
-    """Enforce per-key sliding-window RPM and optional monthly query cap."""
-    if wk.monthly_query_cap is not None and wk.monthly_queries_used >= wk.monthly_query_cap:
+    """Enforce per-key RPM (Redis-backed when available, bounded in-memory fallback)."""
+    limit = max(1, int(wk.rate_limit or 60))
+
+    redis_allowed = _check_widget_key_rpm_redis(wk.id, limit)
+    if redis_allowed is False:
         logger.warning(
-            "Widget key monthly cap exceeded: key_id=%s prefix=%s",
+            "Widget key RPM rate limit exceeded (%d/min): key_id=%s prefix=%s",
+            limit,
             wk.id,
             wk.key_prefix,
         )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Widget key monthly query cap exceeded.",
+            detail=f"Widget key rate limit exceeded ({limit}/min).",
         )
+    if redis_allowed is True:
+        return
 
-    limit = max(1, int(wk.rate_limit or 60))
     now_ts = time.monotonic()
     cutoff = now_ts - 60.0
 
     with _rate_lock:
+        if len(_key_request_windows) > _MAX_RATE_LIMIT_KEYS:
+            _prune_rate_windows_locked(cutoff)
         dq = _key_request_windows[wk.id]
         while dq and dq[0] < cutoff:
             dq.popleft()
+        if not dq and len(_key_request_windows) > _MAX_RATE_LIMIT_KEYS:
+            del _key_request_windows[wk.id]
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limiter busy; please retry.",
+            )
         if len(dq) >= limit:
             logger.warning(
                 "Widget key RPM rate limit exceeded (%d/min): key_id=%s prefix=%s",
@@ -184,6 +256,11 @@ def _check_widget_key_rate_limit(wk: WidgetKey, db: Session) -> None:
         dq.append(now_ts)
 
 
+def _hash_widget_key(raw_key: str) -> str:
+    """Fast SHA-256 digest for high-entropy random widget keys."""
+    return _WIDGET_KEY_SHA256_PREFIX + hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
 def generate_widget_key(environment: str = "test") -> Tuple[str, str, str]:
     """
     Generate a new environment-prefixed widget key.
@@ -191,19 +268,26 @@ def generate_widget_key(environment: str = "test") -> Tuple[str, str, str]:
         (raw_key, key_prefix, hashed_key)
         raw_key    – shown ONCE to the user, never stored plain
         key_prefix – e.g. 'wk_test_AbCd1234' (stored plain for UI & lookup)
-        hashed_key – Argon2id hash of raw_key (stored in DB)
+        hashed_key – SHA-256 hash of raw_key (stored in DB; high-entropy token)
     """
     env = "live" if environment == "live" else "test"
     env_prefix = _ENV_PREFIX_MAP[env]
     random_part = secrets.token_urlsafe(32)
     raw_key = env_prefix + random_part
     key_prefix = raw_key[: len(env_prefix) + _ENV_RAND_PREFIX_LEN]
-    hashed_key = _pwd_ctx.hash(raw_key)
+    hashed_key = _hash_widget_key(raw_key)
     return raw_key, key_prefix, hashed_key
 
 
 def verify_widget_key(raw_key: str, hashed: str) -> bool:
-    """Return True if raw_key matches hashed."""
+    """Verify widget key using constant-time SHA-256 (with Argon2id fallback for legacy keys)."""
+    if not raw_key or not hashed:
+        return False
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+    if hashed.startswith(_WIDGET_KEY_SHA256_PREFIX):
+        return hmac.compare_digest(hashed[len(_WIDGET_KEY_SHA256_PREFIX):], digest)
+    if len(hashed) == 64 and all(c in "0123456789abcdefABCDEF" for c in hashed):
+        return hmac.compare_digest(hashed.lower(), digest)
     return _pwd_ctx.verify(raw_key, hashed)
 
 
@@ -397,9 +481,11 @@ def resolve_widget_key(
         region=tenant.get("region") if tenant else None,
     )
 
+    from app.api.dependencies import get_client_ip
+
     req_origin = request.headers.get("origin", "").strip() or request.headers.get("referer", "").strip()
-    peer_ip = request.client.host if request.client else "unknown"
-    check_blocklists(db, ip=peer_ip, widget_origin=req_origin or None)
+    client_ip = get_client_ip(request)
+    check_blocklists(db, ip=client_ip, widget_origin=req_origin or None)
 
     scopes = matched.get_scopes()
     if required_scope and required_scope not in scopes:
@@ -410,10 +496,43 @@ def resolve_widget_key(
 
     if enforce_rate_limit:
         _check_widget_key_rate_limit(matched, db)
-        matched.last_used_at = _now()
-        matched.monthly_queries_used = (matched.monthly_queries_used or 0) + 1
+        now = _now()
         try:
+            if matched.monthly_query_cap is not None:
+                res = db.execute(
+                    update(WidgetKey)
+                    .where(
+                        WidgetKey.id == matched.id,
+                        WidgetKey.monthly_queries_used < matched.monthly_query_cap,
+                    )
+                    .values(
+                        monthly_queries_used=WidgetKey.monthly_queries_used + 1,
+                        last_used_at=now,
+                    )
+                )
+                if res.rowcount == 0:
+                    db.rollback()
+                    logger.warning(
+                        "Widget key monthly cap exceeded: key_id=%s prefix=%s",
+                        matched.id,
+                        matched.key_prefix,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        detail="Widget key monthly query cap exceeded.",
+                    )
+            else:
+                db.execute(
+                    update(WidgetKey)
+                    .where(WidgetKey.id == matched.id)
+                    .values(
+                        monthly_queries_used=WidgetKey.monthly_queries_used + 1,
+                        last_used_at=now,
+                    )
+                )
             db.commit()
+        except HTTPException:
+            raise
         except Exception:
             db.rollback()
 

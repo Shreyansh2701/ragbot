@@ -9,16 +9,27 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
+import time
 import uuid
+import weakref
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from fastapi import HTTPException, status
 from sqlalchemy import inspect, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
+
+_table_cache_lock = threading.Lock()
+_table_exists_cache: "weakref.WeakKeyDictionary[Engine, Dict[str, Tuple[bool, float]]]" = (
+    weakref.WeakKeyDictionary()
+)
+_TABLE_EXISTS_TRUE_TTL = 300.0
+_TABLE_EXISTS_FALSE_TTL = 60.0
 
 
 def _now() -> datetime:
@@ -27,7 +38,21 @@ def _now() -> datetime:
 
 def _has_table(db: Session, name: str) -> bool:
     try:
-        return inspect(db.connection()).has_table(name)
+        bind = db.get_bind()
+        engine = bind.engine if hasattr(bind, "engine") else bind
+        now = time.monotonic()
+        with _table_cache_lock:
+            per_engine = _table_exists_cache.get(engine)
+            if per_engine is not None:
+                entry = per_engine.get(name)
+                if entry is not None and now < entry[1]:
+                    return entry[0]
+        exists = bool(inspect(db.connection()).has_table(name))
+        ttl = _TABLE_EXISTS_TRUE_TTL if exists else _TABLE_EXISTS_FALSE_TTL
+        with _table_cache_lock:
+            per_engine = _table_exists_cache.setdefault(engine, {})
+            per_engine[name] = (exists, now + ttl)
+        return exists
     except Exception:
         return False
 

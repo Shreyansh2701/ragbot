@@ -174,13 +174,19 @@ def _is_semantically_compatible(query_a: str, query_b: str) -> bool:
     return _extract_query_intents(query_a) == _extract_query_intents(query_b)
 
 
-def _cache_key(normalized_query: str, kb_id: str, tenant_id: Optional[str] = None) -> str:
+def _cache_key(
+    normalized_query: str,
+    kb_id: str,
+    tenant_id: Optional[str] = None,
+    model_name: Optional[str] = None,
+) -> str:
     """
     SHA-256 hash scoped to (tenant_id, query, kb_id, prompt_version, model_version).
     Returns the full Redis key string.
     """
+    effective_model = (model_name or settings.GROQ_MODEL).strip() or settings.GROQ_MODEL
     scope = f"{tenant_id}:{kb_id}" if tenant_id else kb_id
-    composite = f"{scope}:{_PROMPT_VERSION}:{settings.GROQ_MODEL}:{normalized_query}"
+    composite = f"{scope}:{_PROMPT_VERSION}:{effective_model}:{normalized_query}"
     h = hashlib.sha256(composite.encode("utf-8")).hexdigest()
     if tenant_id:
         return f"{_PREFIX}:exact:{tenant_id}:{kb_id}:{h}"
@@ -249,6 +255,7 @@ def get_cached_answer(
     query_embedding: List[float],
     kb_id: str,
     tenant_id: Optional[str] = None,
+    model_name: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Look up a cached answer using the two-level strategy.
@@ -263,10 +270,11 @@ def get_cached_answer(
     if not settings.SEMANTIC_CACHE_ENABLED:
         return None
 
+    effective_model = (model_name or settings.GROQ_MODEL).strip() or settings.GROQ_MODEL
     try:
         r = _get_client()
         norm = normalize_query(query)
-        exact_key = _cache_key(norm, kb_id, tenant_id=tenant_id)
+        exact_key = _cache_key(norm, kb_id, tenant_id=tenant_id, model_name=effective_model)
 
         # --- Level 1: Exact Match ---
         data = r.hgetall(exact_key)
@@ -301,7 +309,7 @@ def get_cached_answer(
         best_key = None
         expired_keys = []
         expected_prompt_ver = _PROMPT_VERSION.encode("utf-8")
-        expected_model_ver = settings.GROQ_MODEL.encode("utf-8")
+        expected_model_ver = effective_model.encode("utf-8")
 
         for key, row in zip(keys_to_scan, raw_rows):
             if not row:
@@ -365,6 +373,7 @@ def set_cached_answer(
     sources: List[Dict[str, Any]],
     doc_version: Optional[str] = None,
     tenant_id: Optional[str] = None,
+    model_name: Optional[str] = None,
 ) -> bool:
     """
     Write a new answer to the cache.
@@ -379,10 +388,11 @@ def set_cached_answer(
     if not _is_cacheable(query, answer):
         return False
 
+    effective_model = (model_name or settings.GROQ_MODEL).strip() or settings.GROQ_MODEL
     try:
         r = _get_client()
         norm = normalize_query(query)
-        exact_key = _cache_key(norm, kb_id, tenant_id=tenant_id)
+        exact_key = _cache_key(norm, kb_id, tenant_id=tenant_id, model_name=effective_model)
         index_key = _index_key(kb_id, tenant_id=tenant_id)
 
         entry: Dict[str, bytes] = {
@@ -391,7 +401,7 @@ def set_cached_answer(
             "embedding": _embedding_to_bytes(query_embedding),
             "query_normalized": norm.encode("utf-8"),
             "kb_id": kb_id.encode("utf-8"),
-            "model_version": settings.GROQ_MODEL.encode("utf-8"),
+            "model_version": effective_model.encode("utf-8"),
             "prompt_version": _PROMPT_VERSION.encode("utf-8"),
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ").encode("utf-8"),
         }

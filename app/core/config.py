@@ -55,6 +55,18 @@ class Settings:
     FORCE_HTTPS: bool = os.getenv("FORCE_HTTPS", "false").lower() == "true"
     WIDGET_CDN_URL: str = os.getenv("WIDGET_CDN_URL", "")
     PUBLIC_API_URL: str = os.getenv("PUBLIC_API_URL", "")
+    FRONTEND_URL: str = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+    PASSWORD_RESET_TTL_MINUTES: int = max(5, int(os.getenv("PASSWORD_RESET_TTL_MINUTES", "30")))
+
+    # --- Outbound SMTP Email (password resets) ---
+    SMTP_HOST: str = os.getenv("SMTP_HOST", "").strip()
+    SMTP_PORT: int = int(os.getenv("SMTP_PORT", "587"))
+    SMTP_USERNAME: str = os.getenv("SMTP_USERNAME", "").strip()
+    SMTP_PASSWORD: str = os.getenv("SMTP_PASSWORD", "")
+    SMTP_FROM_EMAIL: str = os.getenv("SMTP_FROM_EMAIL", "").strip()
+    SMTP_FROM_NAME: str = os.getenv("SMTP_FROM_NAME", "GlobalChatbot").strip()
+    SMTP_USE_TLS: bool = os.getenv("SMTP_USE_TLS", "true").lower() == "true"
+    SMTP_USE_SSL: bool = os.getenv("SMTP_USE_SSL", "false").lower() == "true"
 
     # --- App Metadata ---
     APP_TITLE: str = os.getenv("APP_TITLE", "GlobalChatbot")

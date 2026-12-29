@@ -19,15 +19,25 @@ from admin.backend.audit import record_audit_event
 from admin.backend.config import admin_settings
 from admin.backend.database import get_admin_db
 from admin.backend.dependencies import StaffContext, get_client_ip, get_current_staff_ctx, get_request_id
-from admin.backend.models import StaffInvite, StaffRole, StaffSession, StaffUser, _now
+from admin.backend.email import send_staff_password_reset_email
+from admin.backend.models import (
+    StaffInvite,
+    StaffPasswordResetToken,
+    StaffRole,
+    StaffSession,
+    StaffUser,
+    _now,
+)
 from admin.backend.rate_limit import admin_limiter
 from admin.backend.schemas import (
     AcceptStaffInviteRequest,
     BootstrapOwnerRequest,
     MfaEnrollConfirmRequest,
     MfaVerifyRequest,
+    StaffForgotPasswordRequest,
     StaffLoginRequest,
     StaffProfileResponse,
+    StaffResetPasswordRequest,
     StepUpRequest,
 )
 from admin.backend.security import (
@@ -50,9 +60,15 @@ from admin.backend.security import (
     verify_password,
     verify_totp_code,
 )
+from app.core.security import mask_email
+import secrets
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin/auth", tags=["Admin Auth"])
+
+_GENERIC_STAFF_RESET_MESSAGE = (
+    "If an active staff account exists for that email address, a password reset link has been sent."
+)
 
 
 def _check_staff_lockout(staff: StaffUser, db: Session, request: Request, action: str) -> None:
@@ -305,8 +321,14 @@ async def accept_staff_invite(
     )
 
     if not staff.mfa_enabled or not staff.mfa_secret_enc:
-        secret = decrypt_totp_secret(staff.mfa_secret_enc) if staff.mfa_secret_enc else generate_totp_secret()
-        if not staff.mfa_secret_enc:
+        secret = None
+        if staff.mfa_secret_enc:
+            try:
+                secret = decrypt_totp_secret(staff.mfa_secret_enc)
+            except ValueError:
+                logger.warning("Regenerating undecryptable pending MFA secret for staff_id=%s", staff.id)
+        if not secret:
+            secret = generate_totp_secret()
             staff.mfa_secret_enc = encrypt_totp_secret(secret)
         challenge_token = create_mfa_challenge_token(staff.id, "admin_mfa_setup")
         response_payload = {
@@ -382,8 +404,14 @@ async def staff_login(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid staff email or password.")
 
     if not staff.mfa_enabled or not staff.mfa_secret_enc:
-        secret = decrypt_totp_secret(staff.mfa_secret_enc) if staff.mfa_secret_enc else generate_totp_secret()
-        if not staff.mfa_secret_enc:
+        secret = None
+        if staff.mfa_secret_enc:
+            try:
+                secret = decrypt_totp_secret(staff.mfa_secret_enc)
+            except ValueError:
+                logger.warning("Regenerating undecryptable pending MFA secret for staff_id=%s", staff.id)
+        if not secret:
+            secret = generate_totp_secret()
             staff.mfa_secret_enc = encrypt_totp_secret(secret)
             db.commit()
         challenge_token = create_mfa_challenge_token(staff.id, "admin_mfa_setup")
@@ -418,7 +446,14 @@ async def confirm_mfa_enrollment(
         raise HTTPException(status_code=401, detail="Staff account unavailable for MFA enrollment.")
     _check_staff_lockout(staff, db, request, "staff.mfa_enroll")
 
-    secret = decrypt_totp_secret(staff.mfa_secret_enc)
+    try:
+        secret = decrypt_totp_secret(staff.mfa_secret_enc)
+    except ValueError:
+        logger.error("Failed to decrypt pending MFA secret during enrollment for staff_id=%s", staff.id)
+        raise HTTPException(
+            status_code=409,
+            detail="Stored MFA setup secret could not be decrypted. Please sign in again to generate a new QR code.",
+        )
     if not verify_totp_code(secret, body.totp_code):
         locked_now = _record_failed_attempt(staff, db)
         if locked_now:
@@ -469,7 +504,31 @@ async def verify_mfa_login(
     method_used = "totp"
     verified = False
     if body.totp_code:
-        secret = decrypt_totp_secret(staff.mfa_secret_enc)
+        try:
+            secret = decrypt_totp_secret(staff.mfa_secret_enc)
+        except ValueError:
+            logger.error(
+                "Failed to decrypt MFA secret for staff_id=%s (ADMIN_ENCRYPTION_KEY or ADMIN_JWT_SECRET_KEY changed).",
+                staff.id,
+            )
+            record_audit_event(
+                db,
+                action="staff.mfa_decrypt_failed",
+                resource_type="staff_user",
+                resource_id=staff.id,
+                actor_id=staff.id,
+                actor_role=staff.role_id,
+                outcome="failed",
+                ip_address=get_client_ip(request),
+                request_id=get_request_id(request),
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Stored MFA secret could not be decrypted because the admin encryption key changed. "
+                    "Use a one-time recovery code to sign in, or ask a Platform Owner to reset your MFA."
+                ),
+            )
         verified = verify_totp_code(secret, body.totp_code)
     elif body.recovery_code:
         ok, updated_hashes = consume_recovery_code(body.recovery_code, staff.recovery_codes_hash)
@@ -515,10 +574,16 @@ async def step_up_auth(
     """Re-authenticate with password + TOTP before destructive/financial actions."""
     _check_staff_lockout(ctx.staff, db, request, "staff.step_up")
     pw_ok = verify_password(body.password, ctx.staff.hashed_pw)
-    totp_ok = bool(
-        ctx.staff.mfa_secret_enc
-        and verify_totp_code(decrypt_totp_secret(ctx.staff.mfa_secret_enc), body.totp_code)
-    )
+    totp_ok = False
+    if ctx.staff.mfa_secret_enc:
+        try:
+            totp_ok = verify_totp_code(decrypt_totp_secret(ctx.staff.mfa_secret_enc), body.totp_code)
+        except ValueError:
+            logger.error("Failed to decrypt MFA secret during step-up for staff_id=%s", ctx.staff.id)
+            raise HTTPException(
+                status_code=409,
+                detail="Stored MFA secret could not be decrypted because the admin encryption key changed.",
+            )
     if not pw_ok or not totp_ok:
         locked_now = _record_failed_attempt(ctx.staff, db)
         if locked_now:
@@ -672,3 +737,158 @@ async def get_staff_me(ctx: StaffContext = Depends(get_current_staff_ctx)):
         idle_expires_at=ctx.session.idle_expires_at,
         step_up_valid_until=step_up_until,
     )
+
+
+def _get_valid_staff_reset_token(db: Session, raw_token: str) -> tuple[StaffPasswordResetToken, StaffUser]:
+    token_hash = hash_invite_token(raw_token)
+    row = db.query(StaffPasswordResetToken).filter(StaffPasswordResetToken.token_hash == token_hash).first()
+    if not row or not row.is_valid:
+        raise HTTPException(status_code=404, detail="Password reset link is invalid or has expired.")
+    staff = db.query(StaffUser).filter(StaffUser.id == row.staff_id, StaffUser.status == "active").first()
+    if not staff:
+        raise HTTPException(status_code=404, detail="Password reset link is invalid or has expired.")
+    return row, staff
+
+
+@router.post("/forgot-password")
+@admin_limiter.limit(admin_settings.RATE_LIMIT_AUTH)
+async def staff_forgot_password(
+    request: Request,
+    body: StaffForgotPasswordRequest,
+    db: Session = Depends(get_admin_db),
+):
+    """Send a one-time Super Admin password reset email without leaking account existence."""
+    client_ip = get_client_ip(request)
+    if not is_ip_allowed(client_ip):
+        raise HTTPException(status_code=403, detail="Access restricted to approved corporate VPN / IP allowlist.")
+
+    email = body.email.lower().strip()
+    staff = db.query(StaffUser).filter(StaffUser.email == email).first()
+    if staff and staff.status == "active":
+        now = _now()
+        db.query(StaffPasswordResetToken).filter(
+            StaffPasswordResetToken.staff_id == staff.id,
+            StaffPasswordResetToken.used_at.is_(None),
+            StaffPasswordResetToken.revoked_at.is_(None),
+        ).update({"revoked_at": now})
+
+        raw_token = secrets.token_urlsafe(32)
+        expires_minutes = admin_settings.PASSWORD_RESET_TTL_MINUTES
+        reset_row = StaffPasswordResetToken(
+            staff_id=staff.id,
+            token_hash=hash_invite_token(raw_token),
+            expires_at=now + timedelta(minutes=expires_minutes),
+            requested_ip=client_ip,
+        )
+        db.add(reset_row)
+        db.commit()
+
+        reset_url = f"{admin_settings.PANEL_URL}/reset-password?token={raw_token}"
+        delivery = send_staff_password_reset_email(
+            to_email=staff.email,
+            recipient_name=staff.name,
+            reset_url=reset_url,
+            expires_minutes=expires_minutes,
+        )
+        record_audit_event(
+            db,
+            action="staff.password_reset_requested",
+            resource_type="staff_user",
+            resource_id=staff.id,
+            actor_id=staff.id,
+            actor_role=staff.role_id,
+            after={
+                "email_sent": bool(delivery["sent"]),
+                "email_provider": delivery["provider"],
+            },
+            ip_address=client_ip,
+            request_id=get_request_id(request),
+        )
+    else:
+        logger.info("Staff password reset requested for non-existent or inactive email=%s from ip=%s", email, client_ip)
+
+    return {"message": _GENERIC_STAFF_RESET_MESSAGE}
+
+
+@router.get("/reset-password/{token}")
+@admin_limiter.limit(admin_settings.RATE_LIMIT_AUTH)
+async def preview_staff_password_reset(
+    token: str,
+    request: Request,
+    db: Session = Depends(get_admin_db),
+):
+    """Validate a one-time staff password reset token and return masked metadata."""
+    if not is_ip_allowed(get_client_ip(request)):
+        raise HTTPException(status_code=403, detail="Access restricted to approved corporate VPN / IP allowlist.")
+    row, staff = _get_valid_staff_reset_token(db, token)
+    return {
+        "valid": True,
+        "email": mask_email(staff.email),
+        "mfa_enabled": staff.mfa_enabled,
+        "expires_at": row.expires_at.isoformat(),
+    }
+
+
+@router.post("/reset-password")
+@admin_limiter.limit(admin_settings.RATE_LIMIT_AUTH)
+async def staff_reset_password(
+    request: Request,
+    response: Response,
+    body: StaffResetPasswordRequest,
+    db: Session = Depends(get_admin_db),
+):
+    """Reset a staff member's password while preserving mandatory TOTP MFA and revoking all sessions."""
+    client_ip = get_client_ip(request)
+    if not is_ip_allowed(client_ip):
+        raise HTTPException(status_code=403, detail="Access restricted to approved corporate VPN / IP allowlist.")
+
+    token_hash = hash_invite_token(body.token)
+    row = db.query(StaffPasswordResetToken).filter(StaffPasswordResetToken.token_hash == token_hash).first()
+    staff = (
+        db.query(StaffUser).filter(StaffUser.id == row.staff_id, StaffUser.status == "active").first()
+        if row and row.is_valid
+        else None
+    )
+    if not row or not staff:
+        record_audit_event(
+            db,
+            action="staff.password_reset_failed",
+            resource_type="staff_user",
+            resource_id=row.staff_id if row else None,
+            outcome="failed",
+            ip_address=client_ip,
+            request_id=get_request_id(request),
+        )
+        raise HTTPException(status_code=400, detail="Password reset link is invalid or has expired.")
+
+    now = _now()
+    staff.hashed_pw = hash_password(body.password)
+    _clear_failed_attempts(staff)
+    row.used_at = now
+    db.query(StaffPasswordResetToken).filter(
+        StaffPasswordResetToken.staff_id == staff.id,
+        StaffPasswordResetToken.id != row.id,
+        StaffPasswordResetToken.used_at.is_(None),
+        StaffPasswordResetToken.revoked_at.is_(None),
+    ).update({"revoked_at": now})
+    db.query(StaffSession).filter(
+        StaffSession.staff_id == staff.id,
+        StaffSession.revoked_at.is_(None),
+    ).update({"revoked_at": now})
+    db.commit()
+
+    clear_admin_refresh_cookie(response)
+    record_audit_event(
+        db,
+        action="staff.password_reset_completed",
+        resource_type="staff_user",
+        resource_id=staff.id,
+        actor_id=staff.id,
+        actor_role=staff.role_id,
+        after={"mfa_preserved": bool(staff.mfa_enabled)},
+        ip_address=client_ip,
+        request_id=get_request_id(request),
+    )
+    return {
+        "message": "Password updated successfully. Sign in with your new password and authenticator app."
+    }

@@ -679,6 +679,90 @@
       40% { transform: scale(1); opacity: 1; }
     }
 
+    /* ========== QUEUED QUESTIONS ========== */
+    #gcb-queue-container {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 14px;
+      border-top: 1px solid #d9d9dd;
+      background: #f7f6f2;
+    }
+    #gcb-queue-container.show {
+      display: flex;
+    }
+    .gcb-queue-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #003c33;
+      font-weight: 600;
+    }
+    .gcb-queue-hint {
+      text-transform: none;
+      letter-spacing: 0;
+      font-weight: 400;
+      color: #616161;
+    }
+    .gcb-queue-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 92px;
+      overflow-y: auto;
+    }
+    .gcb-queue-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: #ffffff;
+      border: 1px solid #d9d9dd;
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 12px;
+      color: #212121;
+    }
+    .gcb-queue-item-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .gcb-queue-index {
+      font-size: 10px;
+      font-weight: 600;
+      color: #003c33;
+      flex-shrink: 0;
+    }
+    .gcb-queue-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .gcb-queue-remove {
+      background: transparent;
+      border: none;
+      color: #616161;
+      cursor: pointer;
+      width: 20px;
+      height: 20px;
+      border-radius: 4px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      font-size: 14px;
+      line-height: 1;
+    }
+    .gcb-queue-remove:hover {
+      background: #fff5f5;
+      color: #b30000;
+    }
+
     /* ========== VOICE STATUS ========== */
     #gcb-voice-status {
       display: none;
@@ -1007,6 +1091,12 @@
   greetRow.appendChild(greetBubble);
   messagesDiv.appendChild(greetRow);
 
+  // Queued follow-up questions (displayed safely with textContent)
+  const queueContainerEl = document.createElement("div");
+  queueContainerEl.id = "gcb-queue-container";
+  queueContainerEl.setAttribute("role", "status");
+  queueContainerEl.setAttribute("aria-live", "polite");
+
   // Voice status banner (transient, never persisted)
   const voiceStatusEl = document.createElement("div");
   voiceStatusEl.id = "gcb-voice-status";
@@ -1046,6 +1136,7 @@
 
   chatWindow.appendChild(header);
   chatWindow.appendChild(messagesDiv);
+  chatWindow.appendChild(queueContainerEl);
   chatWindow.appendChild(voiceStatusEl);
   chatWindow.appendChild(inputArea);
 
@@ -1661,8 +1752,76 @@
   });
 
   // =====================================================================
-  //  SEND MESSAGE
+  //  SEND MESSAGE & FIFO QUERY QUEUE
   // =====================================================================
+  let isSending = false;
+  let nextQueueId = 1;
+  const messageQueue = [];
+
+  function renderQueue() {
+    queueContainerEl.replaceChildren();
+    if (messageQueue.length === 0) {
+      queueContainerEl.classList.remove("show");
+      return;
+    }
+
+    const headerEl = document.createElement("div");
+    headerEl.className = "gcb-queue-header";
+    const countSpan = document.createElement("span");
+    countSpan.textContent = `Queued (${messageQueue.length})`;
+    const hintSpan = document.createElement("span");
+    hintSpan.className = "gcb-queue-hint";
+    hintSpan.textContent = "Sends automatically in order";
+    headerEl.appendChild(countSpan);
+    headerEl.appendChild(hintSpan);
+
+    const listEl = document.createElement("div");
+    listEl.className = "gcb-queue-list";
+
+    messageQueue.forEach((item, idx) => {
+      const row = document.createElement("div");
+      row.className = "gcb-queue-item";
+
+      const left = document.createElement("div");
+      left.className = "gcb-queue-item-left";
+      const num = document.createElement("span");
+      num.className = "gcb-queue-index";
+      num.textContent = `#${idx + 1}`;
+      const textEl = document.createElement("span");
+      textEl.className = "gcb-queue-text";
+      textEl.textContent = item.text;
+      left.appendChild(num);
+      left.appendChild(textEl);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "gcb-queue-remove";
+      removeBtn.setAttribute("aria-label", `Remove queued question: ${item.text}`);
+      removeBtn.textContent = "\u00d7";
+      removeBtn.addEventListener("click", () => {
+        const pos = messageQueue.findIndex((q) => q.id === item.id);
+        if (pos !== -1) {
+          messageQueue.splice(pos, 1);
+          renderQueue();
+        }
+      });
+
+      row.appendChild(left);
+      row.appendChild(removeBtn);
+      listEl.appendChild(row);
+    });
+
+    queueContainerEl.appendChild(headerEl);
+    queueContainerEl.appendChild(listEl);
+    queueContainerEl.classList.add("show");
+  }
+
+  function updateSendingInputState(busy) {
+    sendBtn.setAttribute("aria-label", busy ? "Queue question" : "Send question");
+    sendBtn.title = busy ? "Queue question" : "Send question";
+    inputEl.placeholder = busy ? "Ask a follow-up (queued)..." : "Ask a question...";
+  }
+
   function getConversationHistory() {
     const history = [];
     const rows = messagesDiv.querySelectorAll(".gcb-msg-row");
@@ -1684,22 +1843,9 @@
     return history.slice(-6);
   }
 
-  async function sendMessage() {
-    const query = inputEl.value.trim();
-    if (!query) return;
-
-    if (isListening) {
-      stopVoiceInput({ abort: true });
-    }
-    clearVoiceStatus();
-    stopSpeaking();
-
+  async function executeChatQuery(query) {
     const history = getConversationHistory();
     addMessage(query, "user");
-    inputEl.value = "";
-    resizeInput();
-    sendBtn.disabled = true;
-    micBtn.disabled = true;
 
     // Typing indicator
     const typingRow = document.createElement("div");
@@ -1752,11 +1898,47 @@
       if (typingEl) typingEl.remove();
       addMessage(`Error: ${err.message}`, "bot");
       setMouthViseme("smile");
+    }
+  }
+
+  async function drainMessageQueue(initialQuery) {
+    isSending = true;
+    updateSendingInputState(true);
+    let nextQuery = initialQuery;
+    try {
+      while (typeof nextQuery === "string") {
+        await executeChatQuery(nextQuery);
+        const queuedItem = messageQueue.shift();
+        renderQueue();
+        nextQuery = queuedItem ? queuedItem.text : null;
+      }
     } finally {
-      sendBtn.disabled = false;
-      micBtn.disabled = false;
+      isSending = false;
+      updateSendingInputState(false);
       inputEl.focus();
     }
+  }
+
+  function sendMessage() {
+    const query = inputEl.value.trim();
+    if (!query) return;
+
+    if (isListening) {
+      stopVoiceInput({ abort: true });
+    }
+    clearVoiceStatus();
+    inputEl.value = "";
+    resizeInput();
+
+    if (isSending) {
+      messageQueue.push({ id: nextQueueId++, text: query });
+      renderQueue();
+      inputEl.focus();
+      return;
+    }
+
+    stopSpeaking();
+    void drainMessageQueue(query);
   }
 
   function isSafeHttpUrl(rawUrl) {

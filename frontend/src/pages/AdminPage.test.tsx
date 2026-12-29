@@ -3,7 +3,7 @@ import '@testing-library/jest-dom/vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ThemeProvider } from '../context/ThemeContext';
 import { AdminPage } from '../pages/AdminPage';
-import { kbApi, uploadApi, widgetKeyApi, workspaceApi } from '../api/client';
+import { chatApi, kbApi, uploadApi, widgetKeyApi, workspaceApi } from '../api/client';
 import { KnowledgeBase, Workspace } from '../types';
 
 vi.mock('../api/client', async () => {
@@ -47,6 +47,10 @@ vi.mock('../api/client', async () => {
     },
     uploadApi: {
       upload: vi.fn(),
+    },
+    chatApi: {
+      send: vi.fn(),
+      feedback: vi.fn(),
     },
   };
 });
@@ -258,7 +262,7 @@ describe('AdminPage P0/P1 invariants', () => {
     });
   });
 
-  it('shows live percentage loading while uploading a document', async () => {
+  it('shows live percentage loading via upload stream without polling GET /documents', async () => {
     const emptyKb: KnowledgeBase = {
       id: 'kb-upload',
       display_name: 'Upload KB',
@@ -275,8 +279,16 @@ describe('AdminPage P0/P1 invariants', () => {
     vi.mocked(kbApi.list).mockResolvedValue({ data: [emptyKb] } as never);
 
     let resolveUpload!: (val: unknown) => void;
-    vi.mocked(uploadApi.upload).mockImplementation((_file, _kbId, onProgress) => {
-      onProgress?.(58); // 58% transfer -> 20% overall
+    let emitStage!: (evt: {
+      type: 'progress';
+      document_id: string;
+      stage: string;
+      status: string;
+      progress: number;
+    }) => void;
+    vi.mocked(uploadApi.upload).mockImplementation((_file, _kbId, onProgress, onStage) => {
+      onProgress?.(60); // 60% transfer -> 15% overall
+      if (onStage) emitStage = onStage as typeof emitStage;
       return new Promise((resolve) => {
         resolveUpload = resolve;
       }) as never;
@@ -288,14 +300,35 @@ describe('AdminPage P0/P1 invariants', () => {
     });
     fireEvent.click(screen.getAllByText('Upload KB')[0]);
 
+    await waitFor(() => {
+      expect(kbApi.listDocuments).toHaveBeenCalledTimes(1);
+    });
+
     const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
     const testFile = new File(['hello world'], 'guide.txt', { type: 'text/plain' });
     fireEvent.change(fileInput, { target: { files: [testFile] } });
 
     await waitFor(() => {
-      expect(screen.getByText('20%')).toBeInTheDocument();
-      expect(screen.getByText(/Uploading · 20%/i)).toBeInTheDocument();
+      expect(screen.getByText('15%')).toBeInTheDocument();
+      expect(screen.getByText(/Uploading · 15%/i)).toBeInTheDocument();
     });
+
+    // Server streams embedding/upsert progress directly without polling GET /documents
+    emitStage({
+      type: 'progress',
+      document_id: 'doc-1',
+      stage: 'embedding',
+      status: 'Uploading vectors',
+      progress: 94,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('94%')).toBeInTheDocument();
+      expect(screen.getAllByText(/Uploading vectors/i).length).toBeGreaterThanOrEqual(2);
+    });
+
+    // Still ZERO extra polling calls while uploading!
+    expect(kbApi.listDocuments).toHaveBeenCalledTimes(1);
 
     resolveUpload({
       data: {
@@ -306,6 +339,10 @@ describe('AdminPage P0/P1 invariants', () => {
         status: 'success',
         stage: 'indexed',
       },
+    });
+
+    await waitFor(() => {
+      expect(kbApi.listDocuments).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -661,5 +698,243 @@ describe('AdminPage P0/P1 invariants', () => {
       expect(replyTicketMock).toHaveBeenCalledWith('tk-1', 'Attached trace details.');
       expect(screen.getByText('Attached trace details.')).toBeInTheDocument();
     });
+  });
+
+  it('queues follow-up questions while a chat response is in flight and drains them strictly FIFO', async () => {
+    const readyKb: KnowledgeBase = {
+      id: 'kb-queue',
+      display_name: 'Queue KB',
+      environment: 'live',
+      state: 'ready',
+      vectors_count: 10,
+      chunk_count: 10,
+      document_count: 1,
+      indexed_document_count: 1,
+      failed_document_count: 0,
+      indexing_document_count: 0,
+      created_at: new Date().toISOString(),
+    };
+    vi.mocked(kbApi.list).mockResolvedValue({ data: [readyKb] } as never);
+
+    const pending: Array<(val: unknown) => void> = [];
+    vi.mocked(chatApi.send).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          pending.push(resolve);
+        }) as never
+    );
+
+    renderAdmin();
+    await waitFor(() => {
+      expect(screen.getAllByText('Queue KB').length).toBeGreaterThan(0);
+    });
+    fireEvent.click(screen.getAllByText('Queue KB')[0]);
+
+    const input = await screen.findByPlaceholderText(/Ask a question about your documents/i);
+    expect(input).not.toBeDisabled();
+
+    // Send first question (stays in flight)
+    fireEvent.change(input, { target: { value: 'First question' } });
+    fireEvent.submit(input.closest('form')!);
+
+    await waitFor(() => {
+      expect(chatApi.send).toHaveBeenCalledTimes(1);
+    });
+    expect(chatApi.send).toHaveBeenNthCalledWith(1, 'First question', 'kb-queue');
+
+    // Ask two more questions while first is still processing
+    const queuedInput = screen.getByPlaceholderText(/Ask a follow-up \(will be queued\)/i);
+    fireEvent.change(queuedInput, { target: { value: 'Second question' } });
+    fireEvent.submit(queuedInput.closest('form')!);
+
+    fireEvent.change(queuedInput, { target: { value: 'Third question (remove me)' } });
+    fireEvent.submit(queuedInput.closest('form')!);
+
+    fireEvent.change(queuedInput, { target: { value: 'Fourth question' } });
+    fireEvent.submit(queuedInput.closest('form')!);
+
+    // Still only 1 in-flight request; 3 stored in queue
+    expect(chatApi.send).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('chat-queue')).toBeInTheDocument();
+    expect(screen.getAllByTestId('chat-queue-item')).toHaveLength(3);
+    expect(screen.getByText('Queued (3)')).toBeInTheDocument();
+
+    // Remove the middle queued item before it sends
+    fireEvent.click(screen.getByRole('button', { name: 'Remove queued question: Third question (remove me)' }));
+    expect(screen.getAllByTestId('chat-queue-item')).toHaveLength(2);
+
+    // Resolve first answer -> Second question sends automatically with Q1 + A1 history
+    pending[0]({
+      data: {
+        answer: 'First answer',
+        sources: [],
+        query: 'First question',
+        kb_id: 'kb-queue',
+        trace_id: 'tr_1',
+        grounded: true,
+      },
+    });
+
+    await waitFor(() => {
+      expect(chatApi.send).toHaveBeenCalledTimes(2);
+    });
+    expect(chatApi.send).toHaveBeenNthCalledWith(2, 'Second question', 'kb-queue', undefined, [
+      { role: 'user', content: 'First question' },
+      { role: 'assistant', content: 'First answer' },
+    ]);
+    expect(screen.getAllByTestId('chat-queue-item')).toHaveLength(1);
+
+    // Resolve second answer -> Fourth question sends (Third was removed)
+    pending[1]({
+      data: {
+        answer: 'Second answer',
+        sources: [],
+        query: 'Second question',
+        kb_id: 'kb-queue',
+        trace_id: 'tr_2',
+        grounded: true,
+      },
+    });
+
+    await waitFor(() => {
+      expect(chatApi.send).toHaveBeenCalledTimes(3);
+    });
+    expect(chatApi.send).toHaveBeenNthCalledWith(3, 'Fourth question', 'kb-queue', undefined, [
+      { role: 'user', content: 'First question' },
+      { role: 'assistant', content: 'First answer' },
+      { role: 'user', content: 'Second question' },
+      { role: 'assistant', content: 'Second answer' },
+    ]);
+
+    // Resolve final answer -> queue disappears cleanly
+    pending[2]({
+      data: {
+        answer: 'Fourth answer',
+        sources: [],
+        query: 'Fourth question',
+        kb_id: 'kb-queue',
+        trace_id: 'tr_4',
+        grounded: true,
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('chat-queue')).not.toBeInTheDocument();
+      expect(screen.getByText('Fourth answer')).toBeInTheDocument();
+    });
+  });
+
+  it('clears queued chat questions when resetting chat and ignores stale in-flight replies', async () => {
+    const readyKb: KnowledgeBase = {
+      id: 'kb-reset',
+      display_name: 'Reset KB',
+      environment: 'live',
+      state: 'ready',
+      vectors_count: 5,
+      chunk_count: 5,
+      document_count: 1,
+      indexed_document_count: 1,
+      failed_document_count: 0,
+      indexing_document_count: 0,
+      created_at: new Date().toISOString(),
+    };
+    vi.mocked(kbApi.list).mockResolvedValue({ data: [readyKb] } as never);
+
+    let resolveFirst!: (val: unknown) => void;
+    vi.mocked(chatApi.send).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }) as never
+    );
+
+    renderAdmin();
+    await waitFor(() => {
+      expect(screen.getAllByText('Reset KB').length).toBeGreaterThan(0);
+    });
+    fireEvent.click(screen.getAllByText('Reset KB')[0]);
+
+    const input = await screen.findByPlaceholderText(/Ask a question about your documents/i);
+    fireEvent.change(input, { target: { value: 'Old Q1' } });
+    fireEvent.submit(input.closest('form')!);
+    fireEvent.change(input, { target: { value: 'Old Q2 queued' } });
+    fireEvent.submit(input.closest('form')!);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('chat-queue')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTitle('New Chat'));
+    expect(screen.queryByTestId('chat-queue')).not.toBeInTheDocument();
+
+    // Resolving stale request must NOT append its answer or trigger Old Q2
+    resolveFirst({
+      data: {
+        answer: 'Stale answer',
+        sources: [],
+        query: 'Old Q1',
+        kb_id: 'kb-reset',
+        trace_id: 'tr_stale',
+        grounded: true,
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Chat refreshed. How can I help you with your documents?')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Stale answer')).not.toBeInTheDocument();
+    expect(chatApi.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops z-50 stacking on desktop docked panels so Ingestion Details drawer is not occluded', async () => {
+    const failedKb: KnowledgeBase = {
+      id: 'kb-failed',
+      display_name: 'telyrex-test',
+      environment: 'test',
+      state: 'degraded',
+      vectors_count: 10,
+      chunk_count: 10,
+      document_count: 1,
+      indexed_document_count: 0,
+      failed_document_count: 1,
+      indexing_document_count: 0,
+      created_at: new Date().toISOString(),
+    };
+    vi.mocked(kbApi.list).mockResolvedValue({ data: [failedKb] } as never);
+    vi.mocked(kbApi.listDocuments).mockResolvedValue({
+      data: [
+        {
+          id: 'doc-fail-1',
+          filename: 'labs_test_data.csv',
+          stage: 'failed',
+          chunks: 0,
+          size_bytes: 612 * 1024,
+          error_code: 'embedding_error',
+          error_message: 'Failed to process the file.',
+          request_id: 'req_123',
+          uploaded_by_email: 'dev@example.com',
+          created_at: new Date().toISOString(),
+        },
+      ],
+    } as never);
+
+    const { container } = renderAdmin();
+    await waitFor(() => {
+      expect(screen.getAllByText('telyrex-test').length).toBeGreaterThan(0);
+    });
+    fireEvent.click(screen.getAllByText('telyrex-test')[0]);
+
+    const detailsBtn = await screen.findByRole('button', { name: 'Details' });
+    fireEvent.click(detailsBtn);
+
+    const heading = await screen.findByRole('heading', { name: 'Ingestion Details' });
+    const drawerOverlay = heading.closest('.fixed.inset-0.z-50');
+    expect(drawerOverlay).toBeInTheDocument();
+
+    const sidebar = container.querySelector('aside');
+    expect(sidebar).toHaveClass('lg:static', 'lg:z-auto');
+
+    const chatPanel = screen.getByTestId('chat-panel').closest('section');
+    expect(chatPanel).toHaveClass('xl:static', 'xl:z-auto');
   });
 });

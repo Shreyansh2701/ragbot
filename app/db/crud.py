@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.security import hash_password, normalize_origin
+from app.core.security import hash_password, hash_reset_token, normalize_origin
 from app.db.models import (
     DEFAULT_ONBOARDING_PROGRESS,
     AuditLog,
@@ -23,6 +23,7 @@ from app.db.models import (
     ChatTrace,
     DocumentRecord,
     KnowledgeBase,
+    PasswordResetToken,
     RefreshToken,
     User,
     UserRole,
@@ -269,6 +270,70 @@ def revoke_all_user_refresh_tokens(db: Session, user_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Password reset tokens
+# ---------------------------------------------------------------------------
+
+def create_password_reset_token(
+    db: Session,
+    *,
+    user_id: str,
+    requested_ip: Optional[str] = None,
+    expires_minutes: int = 30,
+) -> Tuple[PasswordResetToken, str]:
+    """Revoke prior pending reset tokens for *user_id* and store a hashed new one."""
+    now = _now()
+    db.query(PasswordResetToken).filter(
+        PasswordResetToken.user_id == user_id,
+        PasswordResetToken.used_at.is_(None),
+        PasswordResetToken.revoked_at.is_(None),
+    ).update({"revoked_at": now})
+
+    raw_token = secrets.token_urlsafe(32)
+    row = PasswordResetToken(
+        user_id=user_id,
+        token_hash=hash_reset_token(raw_token),
+        expires_at=now + timedelta(minutes=expires_minutes),
+        requested_ip=requested_ip,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row, raw_token
+
+
+def get_valid_password_reset_token(db: Session, raw_token: str) -> Optional[PasswordResetToken]:
+    token_hash = hash_reset_token(raw_token)
+    row = db.query(PasswordResetToken).filter_by(token_hash=token_hash).first()
+    if row and row.is_valid:
+        return row
+    return None
+
+
+def complete_password_reset(
+    db: Session,
+    *,
+    reset_row: PasswordResetToken,
+    user: User,
+    new_hashed_pw: str,
+) -> None:
+    """Atomically update password, consume reset token, revoke other reset tokens & sessions."""
+    now = _now()
+    user.hashed_pw = new_hashed_pw
+    reset_row.used_at = now
+    db.query(PasswordResetToken).filter(
+        PasswordResetToken.user_id == user.id,
+        PasswordResetToken.id != reset_row.id,
+        PasswordResetToken.used_at.is_(None),
+        PasswordResetToken.revoked_at.is_(None),
+    ).update({"revoked_at": now})
+    db.query(RefreshToken).filter(
+        RefreshToken.user_id == user.id,
+        RefreshToken.revoked_at.is_(None),
+    ).update({"revoked_at": now})
+    db.commit()
+
+
+# ---------------------------------------------------------------------------
 # Knowledge Bases
 # ---------------------------------------------------------------------------
 
@@ -352,8 +417,7 @@ def update_kb(
 
 
 def delete_kb(db: Session, kb: KnowledgeBase) -> None:
-    """Delete the KB ownership row and associated audit logs. Qdrant collection deletion is done separately."""
-    db.query(AuditLog).filter(AuditLog.kb_id == kb.id).delete(synchronize_session=False)
+    """Delete the KB ownership row while preserving AuditLog history."""
     db.delete(kb)
     db.commit()
 

@@ -110,9 +110,10 @@ class AdminSettings:
     OWNER_NAME: str = os.getenv("ADMIN_OWNER_NAME", "Platform Owner")
     OWNER_PASSWORD: str = os.getenv("ADMIN_OWNER_PASSWORD", "")
 
-    # Public URL of the Super Admin UI (used in staff invite email links)
+    # Public URL of the Super Admin UI (used in staff invite & password reset email links)
     PANEL_URL: str = os.getenv("ADMIN_PANEL_URL", "http://localhost:8002").rstrip("/")
     STAFF_INVITE_TTL_HOURS: int = max(1, int(os.getenv("ADMIN_STAFF_INVITE_TTL_HOURS", "72")))
+    PASSWORD_RESET_TTL_MINUTES: int = max(5, int(os.getenv("ADMIN_PASSWORD_RESET_TTL_MINUTES", "30")))
 
     # Outbound SMTP configuration for staff invitation emails
     SMTP_HOST: str = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
@@ -185,6 +186,13 @@ def validate_admin_settings(cfg: AdminSettings) -> list[str]:
             errors.append("ADMIN_JWT_SECRET_KEY must be explicitly set in production.")
         else:
             cfg.JWT_SECRET_KEY = secrets.token_hex(32)
+            print(
+                "WARNING (Admin): ADMIN_JWT_SECRET_KEY is not set. A random key was generated "
+                "for this process only — restarts will invalidate all admin sessions and any "
+                "TOTP MFA secrets encrypted without ADMIN_ENCRYPTION_KEY. Set persistent "
+                "ADMIN_JWT_SECRET_KEY and ADMIN_ENCRYPTION_KEY in admin/.env.",
+                file=sys.stderr,
+            )
     elif len(admin_secret) < 32:
         errors.append("ADMIN_JWT_SECRET_KEY is too short (minimum 32 characters).")
     elif cfg.is_production and any(m in admin_secret.lower() for m in _PLACEHOLDER_MARKERS):

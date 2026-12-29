@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Navigate, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { Check, Copy, KeyRound, Loader2, Lock, Mail, ShieldCheck } from 'lucide-react';
 import { adminAuthApi } from '../api/client';
 import { useAdminAuth } from '../context/AdminAuthContext';
@@ -274,7 +274,15 @@ export const LoginPage: React.FC = () => {
                 </div>
               </div>
               <div>
-                <label className="block font-mono text-[11px] uppercase tracking-[0.03em] mb-1">Password</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block font-mono text-[11px] uppercase tracking-[0.03em]">Password</label>
+                  <Link
+                    to="/forgot-password"
+                    className="text-xs font-medium text-[#1863dc] dark:text-[#edfce9] hover:underline underline-offset-4"
+                  >
+                    Forgot password?
+                  </Link>
+                </div>
                 <div className="relative">
                   <Lock className="w-4 h-4 text-[#616161] absolute left-3 top-2.5" />
                   <input

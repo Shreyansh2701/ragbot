@@ -937,4 +937,94 @@ describe('AdminPage P0/P1 invariants', () => {
     const chatPanel = screen.getByTestId('chat-panel').closest('section');
     expect(chatPanel).toHaveClass('xl:static', 'xl:z-auto');
   });
+
+  it('disables upload dropzone and shows limit reached when KB hits max_documents', async () => {
+    const fullKb: KnowledgeBase = {
+      id: 'kb-full',
+      display_name: 'FullKB',
+      environment: 'test',
+      state: 'ready',
+      vectors_count: 6,
+      chunk_count: 6,
+      document_count: 3,
+      quota_document_count: 3,
+      max_documents: 3,
+      indexed_document_count: 3,
+      failed_document_count: 0,
+      indexing_document_count: 0,
+      created_at: new Date().toISOString(),
+    };
+    vi.mocked(kbApi.list).mockResolvedValue({ data: [fullKb] } as never);
+    vi.mocked(kbApi.listDocuments).mockResolvedValue({
+      data: [1, 2, 3].map((i) => ({
+        id: `doc-${i}`,
+        kb_id: 'kb-full',
+        filename: `doc${i}.txt`,
+        status: 'Indexed',
+        stage: 'indexed',
+        progress: 100,
+        chunks: 2,
+        size: '1 KB',
+        size_bytes: 1024,
+        is_sample: false,
+        added: 'Today',
+      })),
+    } as never);
+
+    renderAdmin();
+    await waitFor(() => {
+      expect(screen.getAllByText('FullKB').length).toBeGreaterThan(0);
+    });
+    expect(screen.getByText('3 / 3')).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByText('FullKB')[0]);
+    expect(await screen.findByText('Document limit reached (3 / 3)')).toBeInTheDocument();
+    const dropzone = screen.getByText('Document limit reached (3 / 3)').closest('[aria-disabled="true"]');
+    expect(dropzone).toBeInTheDocument();
+  });
+
+  it('shows friendly limit reached status notice instead of raw 403 error on upload response', async () => {
+    const staleKb: KnowledgeBase = {
+      id: 'kb-stale',
+      display_name: 'StaleKB',
+      environment: 'live',
+      state: 'ready',
+      vectors_count: 10,
+      chunk_count: 10,
+      document_count: 2,
+      quota_document_count: 2,
+      max_documents: 3,
+      indexed_document_count: 2,
+      failed_document_count: 0,
+      indexing_document_count: 0,
+      created_at: new Date().toISOString(),
+    };
+    vi.mocked(kbApi.list).mockResolvedValue({ data: [staleKb] } as never);
+    vi.mocked(kbApi.listDocuments).mockResolvedValue({ data: [] } as never);
+    vi.mocked(uploadApi.upload).mockRejectedValue({
+      message: 'Request failed with status code 403',
+      response: {
+        status: 403,
+        data: JSON.stringify({
+          detail:
+            'Document limit reached (3 documents per knowledge base). Delete an existing document or contact your administrator to increase the limit.',
+        }),
+      },
+    });
+
+    const { container } = renderAdmin();
+    await waitFor(() => {
+      expect(screen.getAllByText('StaleKB').length).toBeGreaterThan(0);
+    });
+    fireEvent.click(screen.getAllByText('StaleKB')[0]);
+
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const file = new File(['hello'], 'extra.txt', { type: 'text/plain' });
+    fireEvent.change(fileInput, { target: { files: [file] } });
+
+    const notice = await screen.findByRole('status');
+    expect(notice).toHaveTextContent('Document limit reached (3 documents per knowledge base).');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Request failed with status code 403/i)).not.toBeInTheDocument();
+  });
 });

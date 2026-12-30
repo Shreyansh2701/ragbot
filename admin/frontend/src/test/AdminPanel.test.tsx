@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { LoginPage } from '../pages/LoginPage';
 import { AcceptInvitePage } from '../pages/AcceptInvitePage';
 import { AuditGovernancePage } from '../pages/AuditGovernancePage';
+import { KbOpsPage } from '../pages/KbOpsPage';
 import { SupportPage } from '../pages/SupportPage';
 import { UsersStaffPage } from '../pages/UsersStaffPage';
 import { ConfirmActionModal } from '../components/Primitives';
@@ -585,6 +586,67 @@ describe('Super Admin Frontend Security & UX Invariants', () => {
         reason: 'Moved to billing team',
       });
       expect(screen.getByText("Role updated to 'finance' for shrey271098@gmail.com.")).toBeInTheDocument();
+    });
+  });
+
+  it('allows super admin in KbOpsPage to update per-KB document upload limit', async () => {
+    vi.mocked(adminApi.get).mockImplementation((url: string) => {
+      if (url === '/admin/kbs') {
+        return Promise.resolve({
+          data: {
+            items: [
+              {
+                kb_id: 'kb_123',
+                tenant_id: 'ten_1',
+                tenant_name: 'Acme Workspace',
+                name: 'DocsKB',
+                environment: 'test',
+                status: 'ready',
+                doc_count: 3,
+                quota_doc_count: 3,
+                max_documents: 3,
+                chunk_count: 12,
+                storage_bytes: 2048,
+                failed_doc_count: 0,
+              },
+            ],
+          },
+        } as never);
+      }
+      if (url === '/admin/jobs') {
+        return Promise.resolve({
+          data: { failed_documents: [], deletion_verifications: [] },
+        } as never);
+      }
+      return Promise.resolve({ data: {} } as never);
+    });
+    vi.mocked(adminApi.patch).mockResolvedValue({
+      data: { kb_id: 'kb_123', max_documents: 10 },
+    } as never);
+
+    mockStaffProfile = { id: 'owner_1', role_id: 'owner' };
+    render(<KbOpsPage />);
+
+    expect(await screen.findByText('DocsKB')).toBeInTheDocument();
+    expect(screen.getByText('3 / 3')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Set Limit' }));
+    expect(screen.getByRole('dialog', { name: 'Set Document Upload Limit' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Max Documents Per Knowledge Base'), {
+      target: { value: '10' },
+    });
+    fireEvent.change(screen.getByLabelText('Audit Reason'), {
+      target: { value: 'Approved quota increase TKT-42' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Limit' }));
+
+    await waitFor(() => {
+      expect(adminApi.patch).toHaveBeenCalledWith('/admin/kbs/kb_123/document-limit', {
+        max_documents: 10,
+        reason: 'Approved quota increase TKT-42',
+      });
+      expect(screen.getByText('Document upload limit updated to 10.')).toBeInTheDocument();
     });
   });
 });

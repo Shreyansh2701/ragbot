@@ -93,6 +93,7 @@ class Settings:
     # --- Upload & Storage Safety Limits ---
     QUOTA_MAX_UPLOAD_MB: int = int(os.getenv("QUOTA_MAX_UPLOAD_MB", "100"))
     QUOTA_MAX_STORAGE_MB: int = int(os.getenv("QUOTA_MAX_STORAGE_MB", "500"))
+    QUOTA_DEFAULT_MAX_DOCS_PER_KB: int = max(1, int(os.getenv("QUOTA_DEFAULT_MAX_DOCS_PER_KB", "3")))
     CHAT_TRACE_RETENTION_DAYS: int = max(1, int(os.getenv("CHAT_TRACE_RETENTION_DAYS", "90")))
 
     # --- File Storage (transient staging outside repo; purged immediately after indexing) ---

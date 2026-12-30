@@ -383,6 +383,7 @@ def create_kb(
         environment=env,
         qdrant_col=qdrant_col,
         pipeline_settings=json.dumps(pipeline_settings) if pipeline_settings else None,
+        max_documents=settings.QUOTA_DEFAULT_MAX_DOCS_PER_KB,
     )
     db.add(kb)
     try:
@@ -433,6 +434,7 @@ def compute_kb_metrics_from_docs(
     failed_docs = [d for d in active_docs if d.stage in FAILED_STAGES]
 
     doc_count = len(active_docs)
+    quota_doc_count = sum(1 for d in active_docs if not d.is_sample)
     indexed_count = len(indexed_docs)
     indexing_count = len(indexing_docs)
     failed_count = len(failed_docs)
@@ -462,6 +464,7 @@ def compute_kb_metrics_from_docs(
     return {
         "state": state,
         "document_count": doc_count,
+        "quota_document_count": quota_doc_count,
         "indexed_document_count": indexed_count,
         "indexing_document_count": indexing_count,
         "failed_document_count": failed_count,
@@ -541,6 +544,19 @@ def list_documents_for_kb(db: Session, kb_id: str, owner_id: str) -> List[Docume
         )
         .order_by(DocumentRecord.created_at.desc())
         .all()
+    )
+
+
+def count_quota_documents_for_kb(db: Session, kb_id: str) -> int:
+    """Count non-sample, active (non-purged, non-deleting) documents in a KB."""
+    return (
+        db.query(DocumentRecord)
+        .filter(
+            DocumentRecord.kb_id == kb_id,
+            DocumentRecord.is_sample.is_(False),
+            DocumentRecord.stage.notin_(("purged", "deleting")),
+        )
+        .count()
     )
 
 

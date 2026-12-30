@@ -33,6 +33,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import relationship
 
+from app.core.config import settings
 from app.db.session import Base
 
 
@@ -134,6 +135,12 @@ class KnowledgeBase(Base):
     # Internal Qdrant collection name — NEVER exposed to clients
     qdrant_col = Column(String(100), nullable=False, unique=True)
     pipeline_settings = Column(Text, nullable=True)
+    max_documents = Column(
+        Integer,
+        nullable=False,
+        default=lambda: settings.QUOTA_DEFAULT_MAX_DOCS_PER_KB,
+        server_default="3",
+    )
     created_at = Column(DateTime, default=_now, nullable=False)
     updated_at = Column(DateTime, default=_now, onupdate=_now, nullable=False)
 
@@ -156,6 +163,11 @@ class KnowledgeBase(Base):
         except (json.JSONDecodeError, TypeError):
             pass
         return defaults
+
+    def get_max_documents(self) -> int:
+        if self.max_documents is None:
+            return settings.QUOTA_DEFAULT_MAX_DOCS_PER_KB
+        return max(1, int(self.max_documents))
 
     def __repr__(self) -> str:
         return f"<KnowledgeBase id={self.id} name={self.display_name} env={self.environment}>"

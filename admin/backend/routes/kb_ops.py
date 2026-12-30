@@ -31,7 +31,7 @@ from admin.backend.routes.audit_governance import (
     execute_kb_reindex,
     requires_peer_approval,
 )
-from admin.backend.schemas import ReasonOnlyRequest, ReindexRequest
+from admin.backend.schemas import ReasonOnlyRequest, ReindexRequest, UpdateKBDocumentLimitRequest
 from app.db.models import DocumentRecord, KnowledgeBase
 from app.rag.vector_store import delete_file_chunks
 from app.services.cache import invalidate_kb_cache
@@ -79,6 +79,8 @@ async def list_cross_tenant_kbs(
                 "environment": kb.environment,
                 "status": status,
                 "doc_count": len(docs),
+                "quota_doc_count": sum(1 for d in docs if not d.is_sample and d.stage != "deleting"),
+                "max_documents": kb.get_max_documents(),
                 "chunk_count": sum(d.chunks_count or 0 for d in docs if d.stage == "indexed"),
                 "storage_bytes": sum(d.size_bytes or 0 for d in docs),
                 "failed_doc_count": failed_cnt,
@@ -418,6 +420,43 @@ async def trigger_kb_reindex(
         session_id=ctx.session.id,
     )
     return {**exec_res, "estimated_cost_usd": est_cost}
+
+
+@router.patch("/admin/kbs/{kb_id}/document-limit")
+async def update_kb_document_limit(
+    kb_id: str,
+    body: UpdateKBDocumentLimitRequest,
+    ctx: StaffContext = Depends(require_permission("kb_ops", "W")),
+    db: Session = Depends(get_admin_db),
+):
+    """Set the maximum number of non-sample documents allowed for a specific knowledge base."""
+    kb = db.query(KnowledgeBase).filter(KnowledgeBase.id == kb_id).first()
+    if not kb:
+        raise HTTPException(status_code=404, detail="Knowledge base not found.")
+    enforce_tenant_scope(ctx, kb.owner_id)
+
+    prev_limit = kb.get_max_documents()
+    kb.max_documents = body.max_documents
+    kb.updated_at = _now()
+    db.commit()
+    db.refresh(kb)
+
+    record_audit_event(
+        db,
+        action="kb_ops.document_limit_updated",
+        resource_type="knowledge_base",
+        resource_id=kb.id,
+        actor_id=ctx.staff.id,
+        actor_role=ctx.role,
+        tenant_id=kb.owner_id,
+        before={"max_documents": prev_limit},
+        after={"max_documents": kb.max_documents},
+        reason=body.reason,
+        ip_address=ctx.client_ip,
+        request_id=ctx.request_id,
+        session_id=ctx.session.id,
+    )
+    return {"kb_id": kb.id, "max_documents": kb.get_max_documents()}
 
 
 @router.post("/admin/tenants/{tenant_id}/ingestion-pause")

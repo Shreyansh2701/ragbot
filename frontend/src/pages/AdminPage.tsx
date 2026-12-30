@@ -499,6 +499,18 @@ export const AdminPage: React.FC = () => {
       return;
     }
     setError(null);
+    const maxDocuments = selectedKb.max_documents ?? 3;
+    const quotaDocsUsed = documents.filter(
+      (d) => !d.is_sample && d.stage !== 'deleting' && d.stage !== 'purged'
+    ).length;
+    if (quotaDocsUsed >= maxDocuments) {
+      const noun = maxDocuments === 1 ? 'document' : 'documents';
+      setError(
+        `Document limit reached (${maxDocuments} ${noun} per knowledge base). Delete an existing document or contact your administrator to increase the limit.`
+      );
+      return;
+    }
+
     const file = files[0];
     const MAX_MB = 100;
     if (file.size > MAX_MB * 1024 * 1024) {
@@ -864,8 +876,8 @@ export const AdminPage: React.FC = () => {
                     type="button"
                     onClick={() => navigateToNav(item.id)}
                     className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded-[32px] text-xs font-medium transition-colors ${isActive
-                        ? 'bg-[#17171c] text-white dark:bg-white dark:text-[#17171c]'
-                        : 'text-[#212121] dark:text-[#d9d9dd] hover:bg-black/5 dark:hover:bg-white/10'
+                      ? 'bg-[#17171c] text-white dark:bg-white dark:text-[#17171c]'
+                      : 'text-[#212121] dark:text-[#d9d9dd] hover:bg-black/5 dark:hover:bg-white/10'
                       }`}
                   >
                     {item.icon}
@@ -907,8 +919,8 @@ export const AdminPage: React.FC = () => {
                       type="button"
                       onClick={() => openKbDetail(kb, 'documents')}
                       className={`w-full flex items-center justify-between px-2.5 py-2 rounded-[8px] text-xs transition-colors ${isSelected
-                          ? 'bg-white dark:bg-[#1e1e26] text-[#17171c] dark:text-white border border-[#1863dc] dark:border-white/50 font-medium'
-                          : 'text-[#212121] dark:text-[#d9d9dd] border border-transparent hover:bg-white/60 dark:hover:bg-white/5'
+                        ? 'bg-white dark:bg-[#1e1e26] text-[#17171c] dark:text-white border border-[#1863dc] dark:border-white/50 font-medium'
+                        : 'text-[#212121] dark:text-[#d9d9dd] border border-transparent hover:bg-white/60 dark:hover:bg-white/5'
                         }`}
                     >
                       <div className="flex items-center gap-2 min-w-0">
@@ -1094,8 +1106,8 @@ export const AdminPage: React.FC = () => {
                       type="button"
                       onClick={() => selectKbTab(tab.id)}
                       className={`px-3.5 py-1.5 rounded-[30px] border text-xs font-medium transition-colors whitespace-nowrap ${kbTab === tab.id
-                          ? 'bg-[#17171c] text-white border-[#17171c] dark:bg-white dark:text-[#17171c] dark:border-white'
-                          : 'bg-white dark:bg-[#1b1b22] text-[#212121] dark:text-[#d9d9dd] border-[#d9d9dd] dark:border-[#2c2c35]'
+                        ? 'bg-[#17171c] text-white border-[#17171c] dark:bg-white dark:text-[#17171c] dark:border-white'
+                        : 'bg-white dark:bg-[#1b1b22] text-[#212121] dark:text-[#d9d9dd] border-[#d9d9dd] dark:border-[#2c2c35]'
                         }`}
                     >
                       {tab.label}

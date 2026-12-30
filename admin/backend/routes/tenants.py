@@ -360,6 +360,22 @@ async def get_tenant_detail(
 
     # Tab 4: KBs & documents (metadata-only, qdrant_col NEVER returned)
     kbs = db.query(KnowledgeBase).filter(KnowledgeBase.owner_id == owner_id).all()
+    kb_ids = [kb.id for kb in kbs]
+    quota_counts_by_kb: Dict[str, int] = {}
+    if kb_ids:
+        from sqlalchemy import func
+
+        count_rows = (
+            db.query(DocumentRecord.kb_id, func.count(DocumentRecord.id))
+            .filter(
+                DocumentRecord.kb_id.in_(kb_ids),
+                DocumentRecord.is_sample.is_(False),
+                DocumentRecord.stage.notin_(("purged", "deleting")),
+            )
+            .group_by(DocumentRecord.kb_id)
+            .all()
+        )
+        quota_counts_by_kb = {kid: int(cnt) for kid, cnt in count_rows}
     docs = (
         db.query(DocumentRecord)
         .filter(DocumentRecord.owner_id == owner_id, DocumentRecord.stage != "purged")
@@ -461,6 +477,8 @@ async def get_tenant_detail(
                     "id": kb.id,
                     "display_name": kb.display_name,
                     "environment": kb.environment,
+                    "max_documents": kb.get_max_documents(),
+                    "quota_doc_count": quota_counts_by_kb.get(kb.id, 0),
                     "pipeline_settings": kb.get_pipeline_settings(),
                     "created_at": iso_or_none(kb.created_at),
                     "updated_at": iso_or_none(kb.updated_at, kb.created_at),

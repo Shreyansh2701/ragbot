@@ -208,6 +208,8 @@ def _build_kb_schema(
         vectors_count=metrics["vectors_count"],
         chunk_count=metrics["chunk_count"],
         document_count=metrics["document_count"],
+        quota_document_count=metrics["quota_document_count"],
+        max_documents=kb.get_max_documents(),
         indexed_document_count=metrics["indexed_document_count"],
         failed_document_count=metrics["failed_document_count"],
         indexing_document_count=metrics["indexing_document_count"],
@@ -772,6 +774,21 @@ def _wants_ndjson_stream(request: Request, stream: int = 0) -> bool:
     return "application/x-ndjson" in accept
 
 
+def _enforce_kb_document_limit(db: Session, kb: KnowledgeBase) -> None:
+    """Raise 403 when the KB has reached its configured per-KB document upload limit."""
+    max_docs = kb.get_max_documents()
+    current_docs = crud.count_quota_documents_for_kb(db, kb.id)
+    if current_docs >= max_docs:
+        noun = "document" if max_docs == 1 else "documents"
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Document limit reached ({max_docs} {noun} per knowledge base). "
+                "Delete an existing document or contact your administrator to increase the limit."
+            ),
+        )
+
+
 def _prepare_upload_record(
     *,
     file: UploadFile,
@@ -779,8 +796,9 @@ def _prepare_upload_record(
     current_user: User,
     db: Session,
 ) -> Tuple[str, str, str, int, int]:
-    """Validate permissions, type, and quota before streaming or indexing."""
+    """Validate permissions, document quota, type, and storage before streaming or indexing."""
     owner_id = _require_ingestion_access(db, current_user)
+    _enforce_kb_document_limit(db, kb)
     raw_name = Path(file.filename or "document").name
     safe_filename = re.sub(r"[^a-zA-Z0-9_.\- ]", "_", raw_name).strip().lstrip(".")
     suffix = Path(safe_filename).suffix.lower()
@@ -867,6 +885,15 @@ async def _stage_upload_document(
         storage_path=stored_path,
     )
     try:
+        locked_kb = (
+            db.query(KnowledgeBase)
+            .filter(KnowledgeBase.id == kb.id)
+            .with_for_update()
+            .first()
+        )
+        if not locked_kb:
+            raise HTTPException(status_code=404, detail="Knowledge base not found.")
+        _enforce_kb_document_limit(db, locked_kb)
         db.add(doc)
         db.commit()
         db.refresh(doc)

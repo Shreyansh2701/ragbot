@@ -98,6 +98,8 @@ class KBResponse(BaseModel):
     vectors_count: int = 0
     chunk_count: int = 0
     document_count: int = 0
+    quota_document_count: int = 0
+    max_documents: int = 3
     indexed_document_count: int = 0
     failed_document_count: int = 0
     indexing_document_count: int = 0
@@ -116,6 +118,8 @@ class KBListItem(BaseModel):
     vectors_count: int = 0
     chunk_count: int = 0
     document_count: int = 0
+    quota_document_count: int = 0
+    max_documents: int = 3
     indexed_document_count: int = 0
     failed_document_count: int = 0
     indexing_document_count: int = 0

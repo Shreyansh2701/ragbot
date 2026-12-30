@@ -19,9 +19,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # Find and load .env file from project root
 env_path = PROJECT_ROOT / ".env"
 if env_path.exists():
-    load_dotenv(dotenv_path=env_path, override=True)
+    load_dotenv(dotenv_path=env_path, override=False)
 else:
-    load_dotenv(override=True)
+    load_dotenv(override=False)
 
 
 class Settings:
@@ -93,6 +93,7 @@ class Settings:
     # --- Upload & Storage Safety Limits ---
     QUOTA_MAX_UPLOAD_MB: int = int(os.getenv("QUOTA_MAX_UPLOAD_MB", "100"))
     QUOTA_MAX_STORAGE_MB: int = int(os.getenv("QUOTA_MAX_STORAGE_MB", "500"))
+    CHAT_TRACE_RETENTION_DAYS: int = max(1, int(os.getenv("CHAT_TRACE_RETENTION_DAYS", "90")))
 
     # --- File Storage (transient staging outside repo; purged immediately after indexing) ---
     UPLOAD_STORAGE_DIR: str = os.getenv(
@@ -178,8 +179,8 @@ def validate_runtime_settings(cfg: Settings) -> list[str]:
             )
     elif len(jwt_val) < 32:
         errors.append("JWT_SECRET_KEY is too short (minimum 32 characters).")
-    elif cfg.is_production and any(m in jwt_val.lower() for m in _PLACEHOLDER_MARKERS):
-        errors.append("JWT_SECRET_KEY must not use a placeholder value in production.")
+    elif any(m in jwt_val.lower() for m in _PLACEHOLDER_MARKERS):
+        errors.append("JWT_SECRET_KEY must not use a placeholder value.")
 
     if cfg.is_production:
         admin_pw = cfg.ADMIN_PASSWORD.strip()

@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from admin.backend.audit import record_audit_event
 from admin.backend.config import admin_settings
-from admin.backend.database import get_admin_db, iso_or_none, safe_json_loads
+from admin.backend.database import get_admin_db, iso_or_none, safe_json_loads, sanitize_csv_cell
 from admin.backend.dependencies import (
     StaffContext,
     enforce_tenant_scope,
@@ -214,7 +214,7 @@ async def export_tenants_csv(
     writer.writerow(["tenant_id", "name", "slug", "status", "region", "isolation_tier", "queries_30d", "created_at"])
     for t in rows:
         m = _tenant_metrics(db, t, include_cogs=include_cogs)
-        writer.writerow([m["tenant_id"], m["name"], m["slug"], m["status"], m["region"], m["isolation_tier"], m["queries_30d"], m["created_at"]])
+        writer.writerow([sanitize_csv_cell(v) for v in (m["tenant_id"], m["name"], m["slug"], m["status"], m["region"], m["isolation_tier"], m["queries_30d"], m["created_at"])])
 
     record_audit_event(
         db,

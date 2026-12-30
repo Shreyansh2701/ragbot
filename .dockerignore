@@ -1,0 +1,49 @@
+# Secrets & local configuration
+.env
+.env.*
+!.env.example
+admin/.env
+admin/.env.*
+!admin/.env.example
+
+# Version control & IDE metadata
+.git
+.gitignore
+.github
+.vscode
+.idea
+
+# Databases, logs & runtime data
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+logs/
+data/
+knowledge/
+examples/
+
+# Python environments & caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Node / frontend build artifacts (rebuilt in Docker stage 1)
+node_modules/
+frontend/node_modules/
+frontend/dist/
+admin/frontend/node_modules/
+admin/frontend/dist/
+
+# Tests & docs
+tests/
+graphify-out/
+*.md

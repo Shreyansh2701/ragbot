@@ -96,6 +96,18 @@ def safe_json_loads(raw: str | None, default: Any) -> Any:
         return default
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula injection in exported CSV text cells."""
+    if not isinstance(value, str):
+        return value
+    if value and value.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
 def get_admin_db() -> Generator[Session, None, None]:
     """FastAPI dependency yielding an isolated DB session."""
     db = AdminSessionLocal()

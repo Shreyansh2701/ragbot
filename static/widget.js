@@ -35,6 +35,8 @@
   const KB_ID = scriptTag?.getAttribute("data-kb-id") || "";
   const POSITION = scriptTag?.getAttribute("data-position") || "bottom-right";
   const TITLE = scriptTag?.getAttribute("data-title") || "Chat with us";
+  const PERSIST_CHAT = scriptTag?.getAttribute("data-persist") !== "false";
+  const ALLOW_LINKS = scriptTag?.getAttribute("data-allow-links") !== "false";
 
   // =====================================================================
   //  DOLL SVG (inline string — the full rigged chibi SVG)
@@ -1670,6 +1672,7 @@
 
   /** Save current messages to sessionStorage as plain text (never raw HTML) */
   function saveMessages() {
+    if (!PERSIST_CHAT) return;
     try {
       const rows = messagesDiv.querySelectorAll(".gcb-msg-row");
       const msgs = [];
@@ -1690,6 +1693,7 @@
 
   /** Restore messages from sessionStorage (runs once on load) */
   function restoreMessages() {
+    if (!PERSIST_CHAT) return;
     try {
       const raw = sessionStorage.getItem(STORAGE_KEY);
       if (!raw) return;
@@ -1942,9 +1946,12 @@
   }
 
   function isSafeHttpUrl(rawUrl) {
+    if (!ALLOW_LINKS) return false;
     try {
       const parsed = new URL(rawUrl);
-      return parsed.protocol === "http:" || parsed.protocol === "https:";
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      if (parsed.username || parsed.password) return false;
+      return true;
     } catch (_) {
       return false;
     }
@@ -1963,7 +1970,7 @@
           const a = document.createElement("a");
           a.href = match[2];
           a.target = "_blank";
-          a.rel = "noopener noreferrer";
+          a.rel = "noopener noreferrer nofollow ugc";
           a.textContent = match[1];
           parent.appendChild(a);
         } else {
@@ -1974,7 +1981,7 @@
           const a = document.createElement("a");
           a.href = match[3];
           a.target = "_blank";
-          a.rel = "noopener noreferrer";
+          a.rel = "noopener noreferrer nofollow ugc";
           a.textContent = match[3];
           parent.appendChild(a);
         } else {

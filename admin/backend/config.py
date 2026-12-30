@@ -29,7 +29,7 @@ if _root_env.exists():
 
 _admin_env = ADMIN_ROOT / ".env"
 if _admin_env.exists():
-    load_dotenv(dotenv_path=_admin_env, override=True)
+    load_dotenv(dotenv_path=_admin_env, override=False)
 
 
 _ALLOWED_JWT_ALGORITHMS = {"HS256", "HS384", "HS512"}

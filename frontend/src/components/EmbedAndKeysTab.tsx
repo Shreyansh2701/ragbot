@@ -387,6 +387,11 @@ console.log(data.answer);`;
                 Replace <span className="font-mono">YOUR_WIDGET_KEY</span> with the secret key copied when you created <span className="font-mono">{activeKey.key_prefix}...</span>. Full secrets are never stored or displayed again.
                 {kb.environment === 'test' && ' Test widget keys are limited to 10 queries/month; promote the KB to live before deploying to production.'}
               </p>
+              {activeSnippetTab === 'widget' && (
+                <p className="text-xs text-[#555562] dark:text-[#a8a8b3]">
+                  Optional privacy/security attributes: <span className="font-mono">data-persist=&quot;false&quot;</span> (disables <span className="font-mono">sessionStorage</span> chat history) and <span className="font-mono">data-allow-links=&quot;false&quot;</span> (renders URLs as plain text instead of clickable links).
+                </p>
+              )}
             </div>
           )}
         </div>

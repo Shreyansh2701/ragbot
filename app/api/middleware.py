@@ -1,11 +1,13 @@
 """HTTP middleware and global exception handling."""
 
 import logging
+import os
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 
+from app.api.dependencies import _ip_in_trusted
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -37,7 +39,11 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
                 request.url.path,
                 exc.detail,
             )
-        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=getattr(exc, "headers", None) or {},
+        )
     logger.error(
         "Unhandled server exception on %s %s: %s",
         request.method,
@@ -60,7 +66,12 @@ async def add_security_headers(request: Request, call_next):
           * Admin, auth, SPA & API routes: frame-ancestors 'none' (prevents clickjacking)
           * Public widget routes: frame-ancestors * (permits embedding where intended)
     """
-    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    peer_ip = request.client.host if request.client else ""
+    raw_trusted = os.getenv("TRUSTED_PROXIES", "")
+    trusted = [x.strip() for x in raw_trusted.split(",") if x.strip()]
+    forwarded_proto = ""
+    if trusted and peer_ip and _ip_in_trusted(peer_ip, trusted):
+        forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
     if settings.https_redirect_enabled and request.url.path != "/health":
         is_http_forwarded = forwarded_proto == "http"
         is_direct_http_nonlocal = (

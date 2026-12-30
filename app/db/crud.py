@@ -754,6 +754,20 @@ def get_owned_chat_trace(db: Session, trace_id: str, owner_id: str) -> Optional[
     return db.query(ChatTrace).filter_by(id=trace_id, owner_id=owner_id).first()
 
 
+def purge_expired_chat_traces(db: Session, retention_days: Optional[int] = None) -> int:
+    """Delete chat traces older than retention_days to limit stored PII/query history."""
+    days = max(1, int(retention_days if retention_days is not None else settings.CHAT_TRACE_RETENTION_DAYS))
+    cutoff = _now() - timedelta(days=days)
+    deleted = (
+        db.query(ChatTrace)
+        .filter(ChatTrace.created_at < cutoff)
+        .delete(synchronize_session=False)
+    )
+    if deleted:
+        db.commit()
+    return int(deleted or 0)
+
+
 def create_feedback(
     db: Session,
     *,

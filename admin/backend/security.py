@@ -381,18 +381,6 @@ ROLE_MATRIX: Dict[str, Dict[str, set[str]]] = {
     },
 }
 
-# Section 2.4 Actions requiring two-person approval
-TWO_PERSON_APPROVAL_ACTIONS = {
-    "tenant.permanent_delete",
-    "tenant.hard_suspend_purge",
-    "credential.rotate_provider_key",
-    "break_glass.grant",
-    "keys.global_emergency_revoke",
-    "audit.modify_retention",
-    "staff.grant_or_change_owner",
-}
-
-
 def get_role_permissions_summary(role: str) -> Dict[str, list[str]]:
     matrix = ROLE_MATRIX.get(role, {})
     return {mod: sorted(perms) for mod, perms in matrix.items()}

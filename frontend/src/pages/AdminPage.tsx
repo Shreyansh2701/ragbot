@@ -679,6 +679,7 @@ export const AdminPage: React.FC = () => {
             id: `${Date.now() + 1}-${Math.random().toString(36).slice(2, 7)}`,
             role: 'system',
             content: `Error: ${axiosErr.response?.data?.detail || 'Failed to get answer.'}`,
+            retryQuery: currentQuery,
             timestamp: 'Just now',
           });
         }
@@ -699,6 +700,21 @@ export const AdminPage: React.FC = () => {
         setSendingChat(false);
       }
     }
+  };
+
+  const handleRetryMessage = async (errorMessageId: string, queryText: string) => {
+    const current = chatMessagesRef.current;
+    const errIdx = current.findIndex((m) => m.id === errorMessageId);
+    if (errIdx >= 0) {
+      const next = [...current];
+      const removeStart =
+        errIdx > 0 && current[errIdx - 1].role === 'user' && current[errIdx - 1].content === queryText
+          ? errIdx - 1
+          : errIdx;
+      next.splice(removeStart, errIdx - removeStart + 1);
+      replaceChatMessages(next);
+    }
+    await handleSendMessage(queryText);
   };
 
   const handleSubmitFeedback = async (
@@ -757,6 +773,7 @@ export const AdminPage: React.FC = () => {
       queuedQueries={queuedQueries}
       onRemoveQueuedQuery={handleRemoveQueuedQuery}
       onSendMessage={handleSendMessage}
+      onRetryMessage={handleRetryMessage}
       onResetChat={() => {
         resetChatQueueAndSession();
         replaceChatMessages([

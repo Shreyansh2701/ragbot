@@ -937,4 +937,57 @@ describe('AdminPage P0/P1 invariants', () => {
     const chatPanel = screen.getByTestId('chat-panel').closest('section');
     expect(chatPanel).toHaveClass('xl:static', 'xl:z-auto');
   });
+
+  it('retries a failed chat query without duplicating the user turn and renders markdown answer', async () => {
+    const readyKb: KnowledgeBase = {
+      id: 'kb-retry',
+      display_name: 'Retry KB',
+      environment: 'live',
+      state: 'ready',
+      vectors_count: 4,
+      chunk_count: 4,
+      document_count: 1,
+      indexed_document_count: 1,
+      failed_document_count: 0,
+      indexing_document_count: 0,
+      created_at: new Date().toISOString(),
+    };
+    vi.mocked(kbApi.list).mockResolvedValue({ data: [readyKb] } as never);
+    vi.mocked(chatApi.send)
+      .mockRejectedValueOnce({ response: { data: { detail: 'Service temporarily unavailable.' } } })
+      .mockResolvedValueOnce({
+        data: {
+          answer: 'Use **support@example.com** for help.',
+          sources: [],
+          query: 'How do I contact support?',
+          kb_id: 'kb-retry',
+          trace_id: 'tr_retry',
+          grounded: true,
+        },
+      } as never);
+
+    renderAdmin();
+    await waitFor(() => {
+      expect(screen.getAllByText('Retry KB').length).toBeGreaterThan(0);
+    });
+    fireEvent.click(screen.getAllByText('Retry KB')[0]);
+
+    const input = await screen.findByPlaceholderText(/Ask a question about your documents/i);
+    fireEvent.change(input, { target: { value: 'How do I contact support?' } });
+    fireEvent.submit(input.closest('form')!);
+
+    expect(await screen.findByText('Error: Service temporarily unavailable.')).toBeInTheDocument();
+    expect(screen.getAllByText('How do I contact support?')).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => {
+      expect(chatApi.send).toHaveBeenCalledTimes(2);
+      const emailLink = screen.getByRole('link', { name: 'support@example.com' });
+      expect(emailLink).toHaveAttribute('href', 'mailto:support@example.com');
+      expect(emailLink.closest('strong')).not.toBeNull();
+    });
+    expect(screen.queryByText('Error: Service temporarily unavailable.')).not.toBeInTheDocument();
+    expect(screen.getAllByText('How do I contact support?')).toHaveLength(1);
+  });
 });

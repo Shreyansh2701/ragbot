@@ -92,6 +92,14 @@ _REFUSAL_PATTERNS = [
     "chat processing error",
 ]
 
+# Patterns indicating potential prompt-injection or unsafe output that should never be cached
+_UNSAFE_CACHE_PATTERNS = [
+    "<retrieved_context",
+    "</retrieved_context",
+    "javascript:",
+    "data:text/html",
+]
+
 _MAX_QUERY_LEN = 2000
 _MAX_ANSWER_LEN = 50_000
 
@@ -242,6 +250,8 @@ def _is_cacheable(query: str, answer: str) -> bool:
         return False
     answer_lower = answer.lower()
     if any(pat in answer_lower for pat in _REFUSAL_PATTERNS):
+        return False
+    if any(pat in answer_lower for pat in _UNSAFE_CACHE_PATTERNS):
         return False
     return True
 

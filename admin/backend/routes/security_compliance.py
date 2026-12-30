@@ -294,13 +294,20 @@ async def rotate_tenant_kms_key(
 
     import httpx
 
+    endpoint = admin_settings.KMS_ENDPOINT.rstrip("/")
+    if admin_settings.is_production and not endpoint.startswith("https://"):
+        raise HTTPException(
+            status_code=500,
+            detail="ADMIN_KMS_ENDPOINT must use https:// in production.",
+        )
+
     headers = {}
     if admin_settings.KMS_API_KEY:
         headers["Authorization"] = f"Bearer {admin_settings.KMS_API_KEY}"
     try:
         with httpx.Client(timeout=10.0) as client:
             resp = client.post(
-                f"{admin_settings.KMS_ENDPOINT.rstrip('/')}/keys/{enc.kms_key_id}/rotate",
+                f"{endpoint}/keys/{enc.kms_key_id}/rotate",
                 headers=headers,
                 json={"tenant_id": tenant_id, "reason": body.reason},
             )

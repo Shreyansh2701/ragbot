@@ -176,7 +176,6 @@ export interface ChatMessage {
   sources?: SourceInfo[];
   trace_id?: string;
   grounded?: boolean;
-  retryQuery?: string;
   feedback?: {
     rating: 'up' | 'down';
     reason_code?: string;

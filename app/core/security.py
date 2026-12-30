@@ -533,7 +533,12 @@ def resolve_widget_key(
             db.commit()
         except HTTPException:
             raise
-        except Exception:
+        except Exception as exc:
             db.rollback()
+            logger.error("Failed to enforce widget key monthly quota for key_id=%s: %s", matched.id, exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Quota verification temporarily unavailable. Please retry.",
+            )
 
     return matched

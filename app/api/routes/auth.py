@@ -61,7 +61,13 @@ def _resolve_reset_base_url(request: Request) -> str:
         allowed = {normalize_origin(o) for o in settings.allowed_origins_list() if o and o != "*"}
         if norm_origin and norm_origin in allowed:
             return norm_origin
-    return settings.resolve_public_api_url(str(request.base_url).rstrip("/"))
+    host = (request.base_url.hostname or "").lower() if request.base_url else ""
+    if not settings.is_production and host in {"localhost", "127.0.0.1", "::1", "testserver"}:
+        return settings.resolve_public_api_url(str(request.base_url).rstrip("/"))
+    raise HTTPException(
+        status_code=503,
+        detail="FRONTEND_URL or PUBLIC_API_URL must be configured to generate password reset links.",
+    )
 
 
 def _verify_refresh_csrf(request: Request) -> None:

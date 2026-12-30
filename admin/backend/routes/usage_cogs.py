@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session
 
 from admin.backend.audit import record_audit_event
-from admin.backend.database import get_admin_db
+from admin.backend.database import get_admin_db, sanitize_csv_cell
 from admin.backend.dependencies import StaffContext, enforce_tenant_scope, require_permission
 from admin.backend.models import (
     CostEvent,
@@ -228,7 +228,7 @@ async def export_usage_csv(
         header.append("cogs_cents")
     writer.writerow(header)
     for r in rollups:
-        row = [r.tenant_id, r.period_type, r.period_key, r.queries_count, r.llm_input_tokens, r.llm_output_tokens, r.storage_gb]
+        row = [sanitize_csv_cell(v) for v in (r.tenant_id, r.period_type, r.period_key, r.queries_count, r.llm_input_tokens, r.llm_output_tokens, r.storage_gb)]
         if include_cogs:
             row.append(r.cogs_cents)
         writer.writerow(row)

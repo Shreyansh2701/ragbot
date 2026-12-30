@@ -45,28 +45,33 @@ def get_client() -> QdrantClient:
         if settings.QDRANT_API_KEY:
             kwargs["api_key"] = settings.QDRANT_API_KEY
 
-        # import httpx
-        # kwargs["transport"] = httpx.HTTPTransport(local_address="0.0.0.0")
         _client = QdrantClient(**kwargs)
         logger.info("Qdrant client connected successfully.")
     return _client
 
 
-def sanitize_collection_name(name: Optional[str]) -> str:
+def sanitize_collection_name(name: Optional[str], *, allow_default: bool = True) -> str:
     """
     Sanitize collection / knowledge base name for Qdrant compatibility.
     Qdrant collections must be non-empty strings of valid characters (alphanumeric, _, -).
     
     Args:
         name: Desired collection or knowledge base name.
+        allow_default: When False, raise ValueError instead of falling back to the global default collection.
         
     Returns:
-        Sanitized collection name, falling back to settings.QDRANT_COLLECTION if empty.
+        Sanitized collection name, falling back to settings.QDRANT_COLLECTION if empty and allowed.
     """
     if not name or not str(name).strip():
+        if not allow_default:
+            raise ValueError("Collection name is required for multi-tenant operations.")
         return settings.QDRANT_COLLECTION
     cleaned = re.sub(r"[^a-zA-Z0-9_\-]", "_", str(name).strip()).strip("_")
-    return cleaned if cleaned else settings.QDRANT_COLLECTION
+    if not cleaned:
+        if not allow_default:
+            raise ValueError("Collection name contains no valid characters.")
+        return settings.QDRANT_COLLECTION
+    return cleaned
 
 
 def _collection_exists(client: QdrantClient, target: str) -> bool:
@@ -274,22 +279,12 @@ def _extract_query_keywords(query: str) -> List[str]:
     variants: List[str] = []
     for w in raw_words:
         variants.append(w)
-        if w.endswith("ed") and len(w) > 4:
-            stem = w[:-2]
-            if stem not in COMMON_QUERY_STOP_WORDS:
-                variants.append(stem)
-        elif w.endswith("ing") and len(w) > 5:
-            stem = w[:-3]
-            if stem not in COMMON_QUERY_STOP_WORDS:
-                variants.append(stem)
-        elif w.endswith("es") and len(w) > 4:
-            stem = w[:-2]
-            if stem not in COMMON_QUERY_STOP_WORDS:
-                variants.append(stem)
-        elif w.endswith("s") and len(w) > 3:
-            stem = w[:-1]
-            if stem not in COMMON_QUERY_STOP_WORDS:
-                variants.append(stem)
+        for suffix, min_len in (("ed", 4), ("ing", 5), ("es", 4), ("s", 3)):
+            if w.endswith(suffix) and len(w) > min_len:
+                stem = w[: -len(suffix)]
+                if stem not in COMMON_QUERY_STOP_WORDS:
+                    variants.append(stem)
+                break
 
     # Also detect multi-word capitalized phrases (e.g., "Anovate Cream", "Dolo 650")
     phrases = re.findall(r"\b[A-Z][a-zA-Z0-9]*(?:\s+[A-Za-z0-9]+){1,3}\b", query)
@@ -347,6 +342,66 @@ def _find_fuzzy_keyword_matches(
     return discovered
 
 
+def _fuse_rrf_results(
+    dense_hits: List[Dict[str, Any]],
+    lexical_hits: List[Dict[str, Any]],
+    effective_keywords: List[str],
+    top_k: int,
+) -> List[Dict[str, Any]]:
+    """Fuse dense and lexical hits via Reciprocal Rank Fusion plus keyword bonuses."""
+    rrf_scores: Dict[str, float] = {}
+    docs_by_text: Dict[str, Dict[str, Any]] = {}
+
+    for group in (dense_hits, lexical_hits):
+        for rank, item in enumerate(group, 1):
+            text = item["text"].strip()
+            if not text:
+                continue
+            docs_by_text.setdefault(text, item)
+            rrf_scores[text] = rrf_scores.get(text, 0.0) + (1.0 / (60.0 + rank))
+
+    # Weight alphabetic entity terms higher than pure numeric qualifiers
+    # (e.g. 'zifi' > '200') so generic numbers never crowd out the target entity.
+    for text in docs_by_text:
+        text_lower = text.lower()
+        for kw in effective_keywords:
+            if kw.lower() in text_lower:
+                rrf_scores[text] += 0.06 if any(ch.isalpha() for ch in kw) else 0.02
+
+    sorted_texts = sorted(rrf_scores, key=rrf_scores.__getitem__, reverse=True)
+    fused: List[Dict[str, Any]] = []
+    for text in sorted_texts[:top_k]:
+        doc = docs_by_text[text]
+        doc["score"] = round(rrf_scores[text], 4)
+        fused.append(doc)
+    return fused
+
+
+def _find_fuzzy_keywords(
+    client: QdrantClient,
+    target: str,
+    query_filter: Any,
+    missing_keywords: List[str],
+    candidate_texts: List[str],
+) -> List[str]:
+    """Find close spelling matches in candidate hits, falling back to a bounded scroll sample."""
+    fuzzy_keywords = _find_fuzzy_keyword_matches(missing_keywords, candidate_texts)
+    if fuzzy_keywords:
+        return fuzzy_keywords
+    try:
+        sample_pts, _ = client.scroll(
+            collection_name=target,
+            scroll_filter=query_filter,
+            limit=150,
+            with_payload=True,
+        )
+        sample_texts = [(pt.payload or {}).get("text", "") for pt in sample_pts]
+        return _find_fuzzy_keyword_matches(missing_keywords, sample_texts)
+    except Exception as exc:
+        logger.debug(f"Bounded fuzzy sample scroll failed on '{target}': {exc}")
+        return []
+
+
 def search(
     query_embedding: List[float],
     top_k: Optional[int] = None,
@@ -372,19 +427,10 @@ def search(
 
     target = sanitize_collection_name(collection_name)
     client = get_client()
-    
-    # Check if collection exists first to prevent 404 errors on fresh/empty KBs
-    # try:
-    #     if not _collection_exists(client, target):
-    #         logger.warning(f"Collection '{target}' does not exist in vector store.")
-    #         return []
-    # except Exception as e:
-    #     logger.warning(f"Error checking existence for collection '{target}': {e}")
 
     k = top_k or settings.TOP_K
     dense_limit = max(k * 3, 30)
-    
-    # Build optional metadata filter
+
     query_filter = None
     if source_filter:
         query_filter = Filter(
@@ -395,156 +441,176 @@ def search(
                 )
             ]
         )
-    
-    parsed = []
-    hits = []
-    # 1. Semantic vector search (fetch a wider pool before RRF fusion)
-    try:
-        if hasattr(client, "query_points"):
-            res = client.query_points(
+
+    keywords = _extract_query_keywords(query_text) if query_text else []
+    target_keywords = keywords[:5]
+    scroll_limit_per_kw = min(max(k, 5), 15)
+
+    def _kw_filter(kw: str) -> Filter:
+        conditions = [FieldCondition(key="text", match=MatchText(text=kw))]
+        if source_filter:
+            conditions.append(
+                FieldCondition(key="source_file", match=MatchValue(value=source_filter))
+            )
+        return Filter(must=conditions)
+
+    def _scroll(kw: str):
+        try:
+            pts, _ = client.scroll(
                 collection_name=target,
-                query=query_embedding,
-                limit=dense_limit,
-                query_filter=query_filter,
+                scroll_filter=_kw_filter(kw),
+                limit=scroll_limit_per_kw,
                 with_payload=True,
             )
-            hits = res.points
-        else:
-            hits = client.search(
-                collection_name=target,
-                query_vector=query_embedding,
-                limit=dense_limit,
-                query_filter=query_filter,
+            return pts
+        except Exception as exc:
+            logger.debug(f"Lexical scroll for '{kw}' on '{target}' failed: {exc}")
+            return []
+
+    def _kw_query_requests(kws: List[str]) -> List[QueryRequest]:
+        return [
+            QueryRequest(
+                filter=_kw_filter(kw),
+                limit=scroll_limit_per_kw,
+                with_payload=True,
             )
-    except Exception as e:
-        logger.error(f"Search failed in collection '{target}': {e}")
-        return []
-        
-    parsed = _points_to_docs(hits)
+            for kw in kws
+        ]
 
-    # 2. Hybrid Lexical Search: if query_text has distinct keywords, fetch exact text matches
-    if query_text:
-        keywords = _extract_query_keywords(query_text)
-        if not keywords:
-            return parsed[:k]
-
-        lexical_hits: List[Dict[str, Any]] = []
-        # Scroll up to min(k, 15) matches per distinct keyword (focus on precision, not flooding)
-        scroll_limit_per_kw = min(max(k, 5), 15)
-        def _scroll(kw: str):
-            conditions = [FieldCondition(key="text", match=MatchText(text=kw))]
-            if source_filter:
-                conditions.append(
-                    FieldCondition(key="source_file", match=MatchValue(value=source_filter))
-                )
+    def _fetch_keyword_hits(kws: List[str], *, use_batch: bool = True) -> List[Any]:
+        if not kws:
+            return []
+        if use_batch:
             try:
-                pts, _ = client.scroll(
+                batch_res = client.query_batch_points(
                     collection_name=target,
-                    scroll_filter=Filter(must=conditions),
-                    limit=scroll_limit_per_kw,
+                    requests=_kw_query_requests(kws),
+                )
+                return [r.points for r in batch_res]
+            except Exception as exc:
+                logger.debug(f"Batched lexical lookup on '{target}' failed: {exc}")
+        with ThreadPoolExecutor(max_workers=min(len(kws), 5)) as pool:
+            return list(pool.map(_scroll, kws))
+
+    hits = []
+    kw_point_lists: Optional[List[Any]] = None
+    batch_available = hasattr(client, "query_batch_points")
+
+    # 1. Single-RTT batched dense + lexical retrieval (no pre-flight collection_exists call)
+    if batch_available:
+        dense_request = QueryRequest(
+            query=query_embedding,
+            limit=dense_limit,
+            filter=query_filter,
+            with_payload=True,
+        )
+        try:
+            batch_res = client.query_batch_points(
+                collection_name=target,
+                requests=[dense_request] + _kw_query_requests(target_keywords),
+            )
+            hits = batch_res[0].points
+            kw_point_lists = [r.points for r in batch_res[1:]]
+        except Exception as e:
+            err_lower = str(e).lower()
+            if "collection" in err_lower and (
+                "not found" in err_lower
+                or "doesn't exist" in err_lower
+                or "does not exist" in err_lower
+            ):
+                logger.warning(f"Collection '{target}' does not exist in vector store.")
+                return []
+            status_code = getattr(e, "status_code", None)
+            is_fallback_candidate = (
+                isinstance(e, (AttributeError, NotImplementedError, TypeError))
+                or status_code in (400, 404, 405, 422, 501)
+                or any(
+                    token in err_lower
+                    for token in (
+                        "index required",
+                        "text index",
+                        "not implemented",
+                        "unsupported",
+                        "bad request",
+                        "invalid",
+                        "validation",
+                        "missing field",
+                    )
+                )
+            )
+            if not is_fallback_candidate:
+                logger.error(f"Batched search failed in collection '{target}': {e}")
+                return []
+            batch_available = False
+            logger.debug(f"query_batch_points failed on '{target}', falling back to separate calls: {e}")
+
+    # Fallback path for legacy clients or if batched lexical lookup failed (e.g. missing text index)
+    if kw_point_lists is None:
+        try:
+            if hasattr(client, "query_points"):
+                res = client.query_points(
+                    collection_name=target,
+                    query=query_embedding,
+                    limit=dense_limit,
+                    query_filter=query_filter,
                     with_payload=True,
                 )
-                return pts
-            except Exception as exc:
-                logger.debug(f"Lexical scroll for '{kw}' on '{target}' failed: {exc}")
-                return []
-
-        # Run the keyword lookups (top 5) in parallel; map() keeps keyword order
-        target_keywords = keywords[:5]
-        missing_keywords: List[str] = []
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            for kw, pts in zip(target_keywords, pool.map(_scroll, target_keywords)):
-                if not pts:
-                    missing_keywords.append(kw)
-                    continue
-                lexical_hits.extend(_points_to_docs(pts, fixed_score=1.0))
-
-        # Typo / spelling recovery: if an alphabetic keyword had 0 exact matches
-        # (e.g. 'ziffi' instead of 'zifi'), find close spelling matches in the
-        # dense/lexical candidate pool (or a bounded sample) and scroll for them.
-        effective_keywords = list(keywords)
-        seen = " ".join(d["text"] for d in parsed + lexical_hits).lower()
-        missing_keywords = [
-            kw for kw in missing_keywords
-            if " " not in kw and kw.lower() not in seen
-        ]
-        if missing_keywords:
-            candidate_texts = [item["text"] for item in parsed] + [
-                item["text"] for item in lexical_hits
-            ]
-            fuzzy_keywords = _find_fuzzy_keyword_matches(missing_keywords, candidate_texts)
-            if not fuzzy_keywords:
-                try:
-                    sample_pts, _ = client.scroll(
-                        collection_name=target,
-                        scroll_filter=query_filter,
-                        limit=150,
-                        with_payload=True,
-                    )
-                    sample_texts = [
-                        (pt.payload or {}).get("text", "") for pt in sample_pts
-                    ]
-                    fuzzy_keywords = _find_fuzzy_keyword_matches(
-                        missing_keywords, sample_texts
-                    )
-                except Exception as exc:
-                    logger.debug(f"Bounded fuzzy sample scroll failed on '{target}': {exc}")
-
-            if fuzzy_keywords:
-                logger.info(
-                    "Fuzzy keyword recovery for %s -> %s",
-                    missing_keywords,
-                    fuzzy_keywords,
+                hits = res.points
+            else:
+                hits = client.search(
+                    collection_name=target,
+                    query_vector=query_embedding,
+                    limit=dense_limit,
+                    query_filter=query_filter,
                 )
-                with ThreadPoolExecutor(max_workers=min(len(fuzzy_keywords), 5)) as pool:
-                    for pts in pool.map(_scroll, fuzzy_keywords):
-                        lexical_hits.extend(_points_to_docs(pts, fixed_score=1.0))
-                effective_keywords = list(dict.fromkeys(effective_keywords + fuzzy_keywords))
+        except Exception as e:
+            logger.error(f"Search failed in collection '{target}': {e}")
+            return []
 
-        if lexical_hits:
-            # Reciprocal Rank Fusion (RRF) between Dense Semantic and Lexical hits
-            # This ensures vector relevance is preserved while rewarding exact/fuzzy entity matches
-            rrf_scores: Dict[str, float] = {}
-            docs_by_text: Dict[str, Dict[str, Any]] = {}
+        if target_keywords:
+            with ThreadPoolExecutor(max_workers=len(target_keywords)) as pool:
+                kw_point_lists = list(pool.map(_scroll, target_keywords))
+        else:
+            kw_point_lists = []
 
-            # Score dense semantic results
-            for rank, item in enumerate(parsed, 1):
-                t = item["text"].strip()
-                if not t:
-                    continue
-                docs_by_text[t] = item
-                rrf_scores[t] = rrf_scores.get(t, 0.0) + (1.0 / (60.0 + rank))
+    parsed = _points_to_docs(hits)
+    if not query_text or not keywords:
+        return parsed[:k]
 
-            # Score lexical keyword hits
-            for rank, item in enumerate(lexical_hits, 1):
-                t = item["text"].strip()
-                if not t:
-                    continue
-                if t not in docs_by_text:
-                    docs_by_text[t] = item
-                rrf_scores[t] = rrf_scores.get(t, 0.0) + (1.0 / (60.0 + rank))
+    # 2. Hybrid lexical hit collection and typo recovery
+    lexical_hits: List[Dict[str, Any]] = []
+    missing_keywords: List[str] = []
+    for kw, pts in zip(target_keywords, kw_point_lists):
+        if not pts:
+            missing_keywords.append(kw)
+            continue
+        lexical_hits.extend(_points_to_docs(pts, fixed_score=1.0))
 
-            # Bonus for matching keywords, weighting alphabetic entity terms higher
-            # than pure numeric qualifiers (e.g. 'zifi' > '200') so generic numbers
-            # never crowd out the target entity.
-            for t in docs_by_text:
-                t_lower = t.lower()
-                for kw in effective_keywords:
-                    if kw.lower() in t_lower:
-                        bonus = 0.06 if any(ch.isalpha() for ch in kw) else 0.02
-                        rrf_scores[t] += bonus
+    effective_keywords = list(keywords)
+    seen = " ".join(d["text"] for d in parsed + lexical_hits).lower()
+    missing_keywords = [
+        kw for kw in missing_keywords
+        if " " not in kw and kw.lower() not in seen
+    ]
+    if missing_keywords:
+        candidate_texts = [item["text"] for item in parsed + lexical_hits]
+        fuzzy_keywords = _find_fuzzy_keywords(
+            client, target, query_filter, missing_keywords, candidate_texts
+        )
+        if fuzzy_keywords:
+            logger.info(
+                "Fuzzy keyword recovery for %s -> %s",
+                missing_keywords,
+                fuzzy_keywords,
+            )
+            for pts in _fetch_keyword_hits(fuzzy_keywords, use_batch=batch_available):
+                lexical_hits.extend(_points_to_docs(pts, fixed_score=1.0))
+            effective_keywords = list(dict.fromkeys(effective_keywords + fuzzy_keywords))
 
-            # Sort strictly by fused RRF score descending
-            sorted_texts = sorted(rrf_scores.keys(), key=lambda txt: rrf_scores[txt], reverse=True)
-            fused = []
-            for t in sorted_texts[:k]:  # Strictly respect limit k!
-                doc = docs_by_text[t]
-                doc["score"] = round(rrf_scores[t], 4)
-                fused.append(doc)
+    if not lexical_hits:
+        return parsed[:k]
 
-            parsed = fused
-
-    return parsed[:k]
+    return _fuse_rrf_results(parsed, lexical_hits, effective_keywords, k)
 
 
 def get_collection_info(collection_name: Optional[str] = None) -> Dict[str, Any]:

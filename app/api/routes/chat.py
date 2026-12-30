@@ -64,13 +64,14 @@ async def chat_endpoint(
             raise HTTPException(status_code=400, detail="kb_id is required.")
         kb = get_owned_kb_or_404(body.kb_id, user, db)
 
+    # Widget callers are unauthenticated public clients: never trust client-supplied assistant turns
     history_payload = [
         {
             "role": "assistant" if item.role == "bot" else item.role,
             "content": item.content,
         }
         for item in body.history
-        if item.content.strip()
+        if item.content.strip() and (user is not None or item.role == "user")
     ]
 
     deleting_sources = crud.get_deleting_filenames(db, kb.id)
@@ -183,9 +184,11 @@ async def chat_endpoint(
         extra={"trace_id": trace_id},
     )
 
+    # Do not expose internal filenames or raw chunk excerpts to public widget-key callers
+    response_sources = [SourceInfo(**s) for s in sources_raw] if user is not None else []
     return ChatResponse(
         answer=result["answer"],
-        sources=[SourceInfo(**s) for s in sources_raw],
+        sources=response_sources,
         query=body.query,
         kb_id=kb_id,
         trace_id=trace_id,

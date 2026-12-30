@@ -160,8 +160,18 @@ async def update_workspace_endpoint(
 
 
 def _invite_url(request: Request, token: str) -> str:
-    origin = settings.resolve_public_api_url(str(request.base_url).rstrip("/"))
-    return f"{origin}/app/register?invite={token}"
+    if settings.FRONTEND_URL:
+        return f"{settings.FRONTEND_URL}/app/register?invite={token}"
+    if settings.PUBLIC_API_URL:
+        return f"{settings.resolve_public_api_url()}/app/register?invite={token}"
+    host = (request.base_url.hostname or "").lower() if request.base_url else ""
+    if not settings.is_production and host in {"localhost", "127.0.0.1", "::1", "testserver"}:
+        origin = settings.resolve_public_api_url(str(request.base_url).rstrip("/"))
+        return f"{origin}/app/register?invite={token}"
+    raise HTTPException(
+        status_code=503,
+        detail="FRONTEND_URL or PUBLIC_API_URL must be configured to generate workspace invite links.",
+    )
 
 
 @router.get("/workspace/members", response_model=WorkspaceMembersResponse)

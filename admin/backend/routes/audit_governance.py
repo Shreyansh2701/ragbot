@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from admin.backend.audit import detect_audit_anomalies, record_audit_event, verify_audit_chain
 from admin.backend.config import admin_settings
-from admin.backend.database import get_admin_db, safe_json_loads
+from admin.backend.database import get_admin_db, safe_json_loads, sanitize_csv_cell
 from admin.backend.dependencies import (
     StaffContext,
     enforce_tenant_scope,
@@ -263,6 +263,8 @@ def _destroy_kms_key(kms_key_id: str) -> tuple[bool, str]:
     endpoint = admin_settings.KMS_ENDPOINT
     if not endpoint:
         return False, "pending_external_kms"
+    if admin_settings.is_production and not endpoint.strip().lower().startswith("https://"):
+        return False, "kms_insecure_scheme"
     try:
         import httpx
 
@@ -495,7 +497,7 @@ async def export_audit_events(
         writer = csv.writer(buf)
         writer.writerow(["sequence", "event_id", "timestamp", "actor_id", "actor_role", "tenant_id", "action", "resource_type", "resource_id", "outcome", "reason", "hash"])
         for r in rows:
-            writer.writerow([r.sequence_number, r.event_id, r.timestamp.isoformat(), r.actor_id, r.actor_role, r.tenant_id, r.action, r.resource_type, r.resource_id, r.outcome, r.reason, r.hash])
+            writer.writerow([sanitize_csv_cell(v) for v in (r.sequence_number, r.event_id, r.timestamp.isoformat(), r.actor_id, r.actor_role, r.tenant_id, r.action, r.resource_type, r.resource_id, r.outcome, r.reason, r.hash)])
         return Response(content=buf.getvalue(), media_type="text/csv")
 
     if fmt == "siem":

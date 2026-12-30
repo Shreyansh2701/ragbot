@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.api.dependencies import require_workspace_role
 from app.core.config import PROJECT_ROOT, settings
 from app.core.security import get_current_user
 from app.db.models import User
@@ -18,7 +19,8 @@ _STATIC_DIR = PROJECT_ROOT / "static"
 
 @router.get("/cache/stats", tags=["System"])
 async def cache_stats(current_user: User = Depends(get_current_user)):
-    """Return semantic cache hit/miss counters (authenticated users only)."""
+    """Return semantic cache hit/miss counters (workspace owner/admin only)."""
+    require_workspace_role(current_user, {"owner", "admin"})
     return get_cache_stats()
 
 

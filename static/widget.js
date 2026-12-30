@@ -26,12 +26,13 @@
     ""
   ).replace(/\/+$/, "");
 
-  // Public, chat-only widget key (prefixed with wk_)
+  // Public, chat-only widget key (prefixed with wk_test_ or wk_live_)
   const WIDGET_KEY =
     scriptTag?.getAttribute("data-api-key") ||
     scriptTag?.getAttribute("data-widget-key") ||
     "";
 
+  const KB_ID = scriptTag?.getAttribute("data-kb-id") || "";
   const POSITION = scriptTag?.getAttribute("data-position") || "bottom-right";
   const TITLE = scriptTag?.getAttribute("data-title") || "Chat with us";
 
@@ -678,6 +679,90 @@
       40% { transform: scale(1); opacity: 1; }
     }
 
+    /* ========== QUEUED QUESTIONS ========== */
+    #gcb-queue-container {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 14px;
+      border-top: 1px solid #d9d9dd;
+      background: #f7f6f2;
+    }
+    #gcb-queue-container.show {
+      display: flex;
+    }
+    .gcb-queue-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #003c33;
+      font-weight: 600;
+    }
+    .gcb-queue-hint {
+      text-transform: none;
+      letter-spacing: 0;
+      font-weight: 400;
+      color: #616161;
+    }
+    .gcb-queue-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 92px;
+      overflow-y: auto;
+    }
+    .gcb-queue-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: #ffffff;
+      border: 1px solid #d9d9dd;
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 12px;
+      color: #212121;
+    }
+    .gcb-queue-item-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .gcb-queue-index {
+      font-size: 10px;
+      font-weight: 600;
+      color: #003c33;
+      flex-shrink: 0;
+    }
+    .gcb-queue-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .gcb-queue-remove {
+      background: transparent;
+      border: none;
+      color: #616161;
+      cursor: pointer;
+      width: 20px;
+      height: 20px;
+      border-radius: 4px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      font-size: 14px;
+      line-height: 1;
+    }
+    .gcb-queue-remove:hover {
+      background: #fff5f5;
+      color: #b30000;
+    }
+
     /* ========== VOICE STATUS ========== */
     #gcb-voice-status {
       display: none;
@@ -1006,6 +1091,12 @@
   greetRow.appendChild(greetBubble);
   messagesDiv.appendChild(greetRow);
 
+  // Queued follow-up questions (displayed safely with textContent)
+  const queueContainerEl = document.createElement("div");
+  queueContainerEl.id = "gcb-queue-container";
+  queueContainerEl.setAttribute("role", "status");
+  queueContainerEl.setAttribute("aria-live", "polite");
+
   // Voice status banner (transient, never persisted)
   const voiceStatusEl = document.createElement("div");
   voiceStatusEl.id = "gcb-voice-status";
@@ -1045,6 +1136,7 @@
 
   chatWindow.appendChild(header);
   chatWindow.appendChild(messagesDiv);
+  chatWindow.appendChild(queueContainerEl);
   chatWindow.appendChild(voiceStatusEl);
   chatWindow.appendChild(inputArea);
 
@@ -1127,12 +1219,6 @@
       blinkInterval = setTimeout(doBlink, 2000 + Math.random() * 3000);
     };
     blinkInterval = setTimeout(doBlink, 1500);
-  }
-  function stopBlinking() {
-    if (blinkInterval) {
-      clearTimeout(blinkInterval);
-      blinkInterval = null;
-    }
   }
 
   // =====================================================================
@@ -1292,8 +1378,7 @@
     if (!window.speechSynthesis) return;
 
     // Cancel any ongoing speech
-    window.speechSynthesis.cancel();
-    stopLipSync();
+    stopSpeaking();
 
     const spokenText = cleanTextForSpeech(text);
     if (!spokenText) return;
@@ -1313,15 +1398,18 @@
     const estimatedDuration = spokenText.length * 85;
 
     utterance.onstart = () => {
+      if (currentUtterance !== utterance) return;
       startLipSync(spokenText, estimatedDuration);
     };
 
     utterance.onend = () => {
+      if (currentUtterance !== utterance) return;
       stopLipSync();
       currentUtterance = null;
     };
 
     utterance.onerror = () => {
+      if (currentUtterance !== utterance) return;
       stopLipSync();
       currentUtterance = null;
     };
@@ -1333,9 +1421,9 @@
    * Stop any ongoing speech and reset doll.
    */
   function stopSpeaking() {
+    currentUtterance = null;
     if (window.speechSynthesis) window.speechSynthesis.cancel();
     stopLipSync();
-    currentUtterance = null;
   }
 
   // Load voices (some browsers load them asynchronously)
@@ -1580,7 +1668,7 @@
   // =====================================================================
   const STORAGE_KEY = "gcb_chat_messages";
 
-  /** Save current messages to sessionStorage */
+  /** Save current messages to sessionStorage as plain text (never raw HTML) */
   function saveMessages() {
     try {
       const rows = messagesDiv.querySelectorAll(".gcb-msg-row");
@@ -1589,11 +1677,9 @@
         const bubble = row.querySelector(".gcb-msg");
         if (!bubble) return;
         const role = row.classList.contains("user") ? "user" : "bot";
-        // For bot messages, store the innerHTML (already sanitised);
-        // for user messages, store textContent.
         msgs.push({
           role,
-          text: role === "bot" ? bubble.innerHTML : bubble.textContent,
+          text: bubble.dataset.rawText ?? bubble.textContent ?? "",
         });
       });
       sessionStorage.setItem(STORAGE_KEY, JSON.stringify(msgs));
@@ -1611,22 +1697,25 @@
       if (!Array.isArray(msgs) || msgs.length === 0) return;
 
       // Clear the default greeting since saved history replaces it
-      messagesDiv.innerHTML = "";
+      messagesDiv.replaceChildren();
 
-      msgs.forEach(({ role, text }) => {
+      msgs.forEach((item) => {
+        if (!item || typeof item.text !== "string") return;
+        const role = item.role === "user" ? "user" : "bot";
         const row = document.createElement("div");
         row.className = `gcb-msg-row ${role}`;
 
         const bubble = document.createElement("div");
         bubble.className = `gcb-msg ${role}`;
+        bubble.dataset.rawText = item.text;
 
         if (role === "bot") {
-          bubble.innerHTML = text; // already sanitised when originally saved
+          renderBotMessageContent(bubble, item.text);
           const avatar = createBotAvatar();
           row.appendChild(avatar);
           row.appendChild(bubble);
         } else {
-          bubble.textContent = text;
+          bubble.textContent = item.text;
           row.appendChild(bubble);
         }
 
@@ -1663,8 +1752,76 @@
   });
 
   // =====================================================================
-  //  SEND MESSAGE
+  //  SEND MESSAGE & FIFO QUERY QUEUE
   // =====================================================================
+  let isSending = false;
+  let nextQueueId = 1;
+  const messageQueue = [];
+
+  function renderQueue() {
+    queueContainerEl.replaceChildren();
+    if (messageQueue.length === 0) {
+      queueContainerEl.classList.remove("show");
+      return;
+    }
+
+    const headerEl = document.createElement("div");
+    headerEl.className = "gcb-queue-header";
+    const countSpan = document.createElement("span");
+    countSpan.textContent = `Queued (${messageQueue.length})`;
+    const hintSpan = document.createElement("span");
+    hintSpan.className = "gcb-queue-hint";
+    hintSpan.textContent = "Sends automatically in order";
+    headerEl.appendChild(countSpan);
+    headerEl.appendChild(hintSpan);
+
+    const listEl = document.createElement("div");
+    listEl.className = "gcb-queue-list";
+
+    messageQueue.forEach((item, idx) => {
+      const row = document.createElement("div");
+      row.className = "gcb-queue-item";
+
+      const left = document.createElement("div");
+      left.className = "gcb-queue-item-left";
+      const num = document.createElement("span");
+      num.className = "gcb-queue-index";
+      num.textContent = `#${idx + 1}`;
+      const textEl = document.createElement("span");
+      textEl.className = "gcb-queue-text";
+      textEl.textContent = item.text;
+      left.appendChild(num);
+      left.appendChild(textEl);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "gcb-queue-remove";
+      removeBtn.setAttribute("aria-label", `Remove queued question: ${item.text}`);
+      removeBtn.textContent = "\u00d7";
+      removeBtn.addEventListener("click", () => {
+        const pos = messageQueue.findIndex((q) => q.id === item.id);
+        if (pos !== -1) {
+          messageQueue.splice(pos, 1);
+          renderQueue();
+        }
+      });
+
+      row.appendChild(left);
+      row.appendChild(removeBtn);
+      listEl.appendChild(row);
+    });
+
+    queueContainerEl.appendChild(headerEl);
+    queueContainerEl.appendChild(listEl);
+    queueContainerEl.classList.add("show");
+  }
+
+  function updateSendingInputState(busy) {
+    sendBtn.setAttribute("aria-label", busy ? "Queue question" : "Send question");
+    sendBtn.title = busy ? "Queue question" : "Send question";
+    inputEl.placeholder = busy ? "Ask a follow-up (queued)..." : "Ask a question...";
+  }
+
   function getConversationHistory() {
     const history = [];
     const rows = messagesDiv.querySelectorAll(".gcb-msg-row");
@@ -1686,21 +1843,9 @@
     return history.slice(-6);
   }
 
-  async function sendMessage() {
-    const query = inputEl.value.trim();
-    if (!query) return;
-
-    if (isListening) {
-      stopVoiceInput({ abort: true });
-    }
-    clearVoiceStatus();
-
+  async function executeChatQuery(query) {
     const history = getConversationHistory();
     addMessage(query, "user");
-    inputEl.value = "";
-    resizeInput();
-    sendBtn.disabled = true;
-    micBtn.disabled = true;
 
     // Typing indicator
     const typingRow = document.createElement("div");
@@ -1721,13 +1866,16 @@
     setMouthViseme("idle");
 
     try {
-      const payload = history.length > 0 ? { query, history } : { query };
+      const payload = {
+        query,
+        ...(KB_ID ? { kb_id: KB_ID } : {}),
+        ...(history.length > 0 ? { history } : {}),
+      };
       const res = await fetch(`${API_URL}/chat`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "X-Widget-Key": WIDGET_KEY,
-          "X-API-Key": WIDGET_KEY,
         },
         body: JSON.stringify(payload),
       });
@@ -1750,61 +1898,131 @@
       if (typingEl) typingEl.remove();
       addMessage(`Error: ${err.message}`, "bot");
       setMouthViseme("smile");
+    }
+  }
+
+  async function drainMessageQueue(initialQuery) {
+    isSending = true;
+    updateSendingInputState(true);
+    let nextQuery = initialQuery;
+    try {
+      while (typeof nextQuery === "string") {
+        await executeChatQuery(nextQuery);
+        const queuedItem = messageQueue.shift();
+        renderQueue();
+        nextQuery = queuedItem ? queuedItem.text : null;
+      }
     } finally {
-      sendBtn.disabled = false;
-      micBtn.disabled = false;
+      isSending = false;
+      updateSendingInputState(false);
       inputEl.focus();
     }
   }
 
+  function sendMessage() {
+    const query = inputEl.value.trim();
+    if (!query) return;
+
+    if (isListening) {
+      stopVoiceInput({ abort: true });
+    }
+    clearVoiceStatus();
+    inputEl.value = "";
+    resizeInput();
+
+    if (isSending) {
+      messageQueue.push({ id: nextQueueId++, text: query });
+      renderQueue();
+      inputEl.focus();
+      return;
+    }
+
+    stopSpeaking();
+    void drainMessageQueue(query);
+  }
+
+  function isSafeHttpUrl(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      return parsed.protocol === "http:" || parsed.protocol === "https:";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function appendFormattedInline(parent, text) {
+    const tokenRe = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<,)]+)|\*\*([^*]+?)\*\*|__([^_]+?)__|(?<!\w)\*([^*]+?)\*(?!\w)|(?<!\w)_([^_]+?)_(?!\w)/g;
+    let lastIndex = 0;
+    let match;
+    while ((match = tokenRe.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+      }
+      if (match[1] !== undefined && match[2] !== undefined) {
+        if (isSafeHttpUrl(match[2])) {
+          const a = document.createElement("a");
+          a.href = match[2];
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = match[1];
+          parent.appendChild(a);
+        } else {
+          parent.appendChild(document.createTextNode(match[0]));
+        }
+      } else if (match[3] !== undefined) {
+        if (isSafeHttpUrl(match[3])) {
+          const a = document.createElement("a");
+          a.href = match[3];
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = match[3];
+          parent.appendChild(a);
+        } else {
+          parent.appendChild(document.createTextNode(match[0]));
+        }
+      } else if (match[4] !== undefined || match[5] !== undefined) {
+        const strong = document.createElement("strong");
+        strong.textContent = match[4] !== undefined ? match[4] : match[5];
+        parent.appendChild(strong);
+      } else if (match[6] !== undefined || match[7] !== undefined) {
+        const em = document.createElement("em");
+        em.textContent = match[6] !== undefined ? match[6] : match[7];
+        parent.appendChild(em);
+      }
+      lastIndex = tokenRe.lastIndex;
+    }
+    if (lastIndex < text.length) {
+      parent.appendChild(document.createTextNode(text.slice(lastIndex)));
+    }
+  }
+
   /**
-   * Render light markdown (bold, italic, links) safely for bot messages.
+   * Render light markdown (bold, italic, links) using safe DOM nodes only (zero innerHTML).
    * User messages stay as plain textContent for XSS safety.
    */
-  function renderBotMarkdown(text) {
-    // 1. Escape HTML entities first to prevent XSS
-    let html = text
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-
-    // 2. Bold: **text** or __text__  (BEFORE URL linking so ** isn't captured in URLs)
-    html = html.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
-    html = html.replace(/__(.+?)__/g, "<strong>$1</strong>");
-
-    // 3. Italic: *text* or _text_
-    html = html.replace(/(?<!\w)\*([^*]+?)\*(?!\w)/g, "<em>$1</em>");
-    html = html.replace(/(?<!\w)_([^_]+?)_(?!\w)/g, "<em>$1</em>");
-
-    // 4. Convert markdown links: [text](url)
-    html = html.replace(
-      /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
-    );
-
-    // 5. Auto-link bare URLs (not already inside an href or anchor tag)
-    html = html.replace(
-      /(?<!href="|">)(https?:\/\/[^\s<,)]+)/g,
-      '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>'
-    );
-
-    // 6. Line breaks
-    html = html.replace(/\n/g, "<br>");
-
-    return html;
+  function renderBotMessageContent(container, text) {
+    container.replaceChildren();
+    const lines = String(text ?? "").split("\n");
+    lines.forEach((line, idx) => {
+      if (idx > 0) {
+        container.appendChild(document.createElement("br"));
+      }
+      appendFormattedInline(container, line);
+    });
   }
 
   function addMessage(text, role) {
+    const safeRole = role === "user" ? "user" : "bot";
     const row = document.createElement("div");
-    row.className = `gcb-msg-row ${role}`;
+    row.className = `gcb-msg-row ${safeRole}`;
 
     const bubble = document.createElement("div");
-    bubble.className = `gcb-msg ${role}`;
+    bubble.className = `gcb-msg ${safeRole}`;
+    bubble.dataset.rawText = String(text ?? "");
 
-    if (role === "bot") {
-      // Render markdown for bot messages (HTML-escaped first for safety)
-      bubble.innerHTML = renderBotMarkdown(text);
+    if (safeRole === "bot") {
+      // Render markdown for bot messages via safe DOM nodes (zero innerHTML)
+      renderBotMessageContent(bubble, text);
 
       const avatar = createBotAvatar();
       row.appendChild(avatar);
@@ -1840,4 +2058,28 @@
       sendMessage();
     }
   });
+
+  // Load KB-configured bot heading (overrides script data-title when set in Settings)
+  async function loadWidgetConfig() {
+    if (!API_URL || !WIDGET_KEY) return;
+    try {
+      const qs = KB_ID ? `?kb_id=${encodeURIComponent(KB_ID)}` : "";
+      const res = await fetch(`${API_URL}/widget/config${qs}`, {
+        method: "GET",
+        headers: {
+          "X-Widget-Key": WIDGET_KEY,
+        },
+      });
+      if (!res.ok) return;
+      const cfg = await res.json();
+      const configuredTitle =
+        typeof cfg?.bot_title === "string" ? cfg.bot_title.trim() : "";
+      if (configuredTitle) {
+        headerTitle.textContent = configuredTitle;
+      }
+    } catch {
+      // Silently keep fallback data-title when config fetch fails
+    }
+  }
+  loadWidgetConfig();
 })();

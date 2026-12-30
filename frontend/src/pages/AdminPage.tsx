@@ -1,106 +1,232 @@
-import React, { useEffect, useState, useRef } from 'react';
-import { kbApi, uploadApi, widgetKeyApi, chatApi } from '../api/client';
-import { useAuth } from '../context/AuthContext';
-import { KnowledgeBase, WidgetKey, WidgetKeyCreated, DocItem, ChatMessage } from '../types';
-import { copyToClipboard } from '../utils/clipboard';
-import { buildChatHistory } from '../utils/chatHistory';
-import { ThemeToggle } from '../components/ThemeToggle';
-import { BrandMark } from '../components/BrandMark';
-import { useTheme } from '../context/ThemeContext';
-import { useVoiceInput } from '../hooks/useVoiceInput';
-
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  Home,
-  Plus,
-  Trash2,
-  Upload,
-  Key,
-  Copy,
-  Check,
-  FileText,
-  Send,
-  Bot,
-  ChevronDown,
-  LogOut,
-  X,
-  ShieldCheck,
+  Activity,
   AlertCircle,
-  FileSpreadsheet,
-  FileCode,
+  BarChart3,
+  BookOpen,
+  Bot,
   FolderOpen,
+  LifeBuoy,
+  LogOut,
   Menu,
-  Mic,
-  Square,
+  Plus,
+  Settings,
+  Users,
+  Webhook,
+  X,
 } from 'lucide-react';
+import { chatApi, kbApi, uploadApi, widgetKeyApi, workspaceApi } from '../api/client';
+import { useAuth } from '../context/AuthContext';
+import { useTheme } from '../context/ThemeContext';
+import {
+  ActivityEvent,
+  ChatMessage,
+  DocItem,
+  FeedbackItem,
+  KBEnvironment,
+  KnowledgeBase,
+  WidgetKey,
+  Workspace,
+  WorkspaceMembersResponse,
+} from '../types';
+import { buildChatHistory } from '../utils/chatHistory';
+import { BrandMark } from '../components/BrandMark';
+import { ThemeToggle } from '../components/ThemeToggle';
+import { ChatPanel, QueuedChatQuery } from '../components/ChatPanel';
+import { CreateKbModal } from '../components/CreateKbModal';
+import { DocumentsTab } from '../components/DocumentsTab';
+import { EmbedAndKeysTab } from '../components/EmbedAndKeysTab';
+import { CompactOnboardingBar, OnboardingCard } from '../components/OnboardingCard';
+import { EnvironmentBadge, KBStateBadge, StatusDot } from '../components/StatusBadge';
+import {
+  ActivityView,
+  ApiWebhooksView,
+  KBListView,
+  KBSettingsTab,
+  MembersView,
+  SettingsView,
+  SupportView,
+  UsageView,
+} from '../components/WorkspacePages';
+
+type NavSection = 'kbs' | 'usage' | 'members' | 'api' | 'activity' | 'support' | 'settings';
+type KbDetailTab = 'documents' | 'chat' | 'embed' | 'settings';
+
+const VALID_NAVS = new Set<NavSection>([
+  'kbs',
+  'usage',
+  'members',
+  'api',
+  'activity',
+  'support',
+  'settings',
+]);
+const VALID_KB_TABS = new Set<KbDetailTab>(['documents', 'chat', 'embed', 'settings']);
+
+function parseRouteFromSearch(search: string): {
+  nav: NavSection;
+  kbId: string | null;
+  tab: KbDetailTab;
+} {
+  const params = new URLSearchParams(search);
+  const rawNav = params.get('nav') as NavSection | null;
+  const rawKbId = params.get('kb');
+  const rawTab = params.get('tab') as KbDetailTab | null;
+
+  const kbId = rawKbId && rawKbId.trim() ? rawKbId.trim() : null;
+  const nav: NavSection = kbId ? 'kbs' : rawNav && VALID_NAVS.has(rawNav) ? rawNav : 'kbs';
+  const tab: KbDetailTab = rawTab && VALID_KB_TABS.has(rawTab) ? rawTab : 'documents';
+  return { nav, kbId, tab };
+}
+
+function writeUrlState(
+  state: { nav: NavSection; kbId: string | null; tab: KbDetailTab },
+  { replace = false }: { replace?: boolean } = {}
+): void {
+  const params = new URLSearchParams();
+  if (state.nav !== 'kbs') {
+    params.set('nav', state.nav);
+  } else if (state.kbId) {
+    params.set('kb', state.kbId);
+    if (state.tab !== 'documents') {
+      params.set('tab', state.tab);
+    }
+  }
+  const qs = params.toString();
+  const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+  const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  if (nextUrl === currentUrl) return;
+  if (replace) {
+    window.history.replaceState(null, '', nextUrl);
+  } else {
+    window.history.pushState(null, '', nextUrl);
+  }
+}
 
 export const AdminPage: React.FC = () => {
   let user: { id: string; email: string } | null = null;
-  let logout: () => void = () => {};
+  let logout: () => void = () => { };
   try {
     const auth = useAuth();
     user = auth.user;
     logout = auth.logout;
   } catch {
-    // Allows isolated testing without AuthProvider wrapper
+    // Isolated testing without AuthProvider
   }
+
+  const { theme } = useTheme();
+
+  const initialRoute = useRef(parseRouteFromSearch(window.location.search)).current;
+
+  // Workspace & navigation state
+  const [workspace, setWorkspace] = useState<Workspace | null>(null);
+  const [activeNav, setActiveNav] = useState<NavSection>(initialRoute.nav);
+  const [kbViewMode, setKbViewMode] = useState<'list' | 'detail'>(
+    initialRoute.kbId ? 'detail' : 'list'
+  );
+  const [kbTab, setKbTab] = useState<KbDetailTab>(initialRoute.tab);
 
   // Knowledge bases state
   const [kbs, setKbs] = useState<KnowledgeBase[]>([]);
   const [selectedKb, setSelectedKb] = useState<KnowledgeBase | null>(null);
   const [loadingKbs, setLoadingKbs] = useState(true);
-  const [newKbName, setNewKbName] = useState('');
-  const [creatingKb, setCreatingKb] = useState(false);
   const [showNewKbModal, setShowNewKbModal] = useState(false);
+  const [creatingKb, setCreatingKb] = useState(false);
+  const [usingSample, setUsingSample] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Documents state
+  // Documents & keys state
   const [documents, setDocuments] = useState<DocItem[]>([]);
   const [loadingDocs, setLoadingDocs] = useState(false);
-  const [deletingDoc, setDeletingDoc] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const docsAbortRef = useRef<AbortController | null>(null);
-  const keysAbortRef = useRef<AbortController | null>(null);
-
-  // Widget keys state
+  const [uploadState, setUploadState] = useState<{
+    filename: string;
+    sizeBytes: number;
+    percent: number;
+    stageLabel: string;
+  } | null>(null);
+  const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
+  const [retryingDocId, setRetryingDocId] = useState<string | null>(null);
   const [widgetKeys, setWidgetKeys] = useState<WidgetKey[]>([]);
-  const [showKeysModal, setShowKeysModal] = useState(false);
-  const [newKeyLabel, setNewKeyLabel] = useState('');
-  const [newKeyOrigins, setNewKeyOrigins] = useState('');
-  const [createdRawKey, setCreatedRawKey] = useState<WidgetKeyCreated | null>(null);
-  const [copiedKey, setCopiedKey] = useState(false);
-  const [activeSnippetTab, setActiveSnippetTab] = useState<'widget' | 'curl' | 'js'>('widget');
-  const [snippetCopied, setSnippetCopied] = useState(false);
+  const [allWorkspaceKeys, setAllWorkspaceKeys] = useState<WidgetKey[]>([]);
+
+  // Activity / feedback / members state
+  const [activityEvents, setActivityEvents] = useState<ActivityEvent[]>([]);
+  const [feedbackItems, setFeedbackItems] = useState<FeedbackItem[]>([]);
+  const [membersData, setMembersData] = useState<WorkspaceMembersResponse | null>(null);
+  const [loadingMembers, setLoadingMembers] = useState(false);
 
   // Chat state
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
-  const [inputQuery, setInputQuery] = useState('');
   const [sendingChat, setSendingChat] = useState(false);
-  const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({});
-  const messagesEndRef = useRef<HTMLDivElement>(null);
-  const chatInputRef = useRef<HTMLTextAreaElement>(null);
-  const voice = useVoiceInput({
-    value: inputQuery,
-    onChange: setInputQuery,
-  });
+  const [queuedQueries, setQueuedQueries] = useState<QueuedChatQuery[]>([]);
 
-  // Navigation state
-  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'home' | 'team'>('home');
+  // Responsive drawer state
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
-  const { theme } = useTheme();
-  // Fetch Knowledge Bases
-  const fetchKbs = async () => {
+
+  const docsAbortRef = useRef<AbortController | null>(null);
+  const keysAbortRef = useRef<AbortController | null>(null);
+  const docsCacheRef = useRef<Record<string, DocItem[]>>({});
+  const keysCacheRef = useRef<Record<string, WidgetKey[]>>({});
+  const requestedKbIdRef = useRef<string | null>(initialRoute.kbId);
+  const kbsRef = useRef<KnowledgeBase[]>(kbs);
+  const selectedKbRef = useRef<KnowledgeBase | null>(selectedKb);
+  const chatMessagesRef = useRef<ChatMessage[]>(chatMessages);
+  const sendingChatRef = useRef(false);
+  const chatQueueRef = useRef<QueuedChatQuery[]>([]);
+  const chatQueueSeqRef = useRef(0);
+  const chatSessionGenRef = useRef(0);
+  kbsRef.current = kbs;
+  selectedKbRef.current = selectedKb;
+  chatMessagesRef.current = chatMessages;
+
+  const replaceChatMessages = (next: ChatMessage[]) => {
+    chatMessagesRef.current = next;
+    setChatMessages(next);
+  };
+
+  const appendChatMessage = (msg: ChatMessage) => {
+    const next = [...chatMessagesRef.current, msg];
+    chatMessagesRef.current = next;
+    setChatMessages(next);
+  };
+
+  const resetChatQueueAndSession = () => {
+    chatSessionGenRef.current += 1;
+    chatQueueRef.current = [];
+    setQueuedQueries([]);
+    sendingChatRef.current = false;
+    setSendingChat(false);
+  };
+
+  const refreshWorkspace = async () => {
+    try {
+      const res = await workspaceApi.get();
+      setWorkspace(res.data);
+    } catch {
+      // Non-fatal in isolated tests
+    }
+  };
+
+  const fetchKbs = async (preferSelectId?: string) => {
     try {
       setLoadingKbs(true);
       const res = await kbApi.list();
-      setKbs(res.data);
-      if (res.data.length > 0 && !selectedKb) {
-        setSelectedKb(res.data[0]);
-      } else if (selectedKb) {
-        const stillExists = res.data.find((k) => k.id === selectedKb.id);
-        setSelectedKb(stillExists || res.data[0] || null);
+      const list = res.data || [];
+      setKbs(list);
+      const pendingId = requestedKbIdRef.current;
+      const targetId = preferSelectId ?? pendingId ?? selectedKbRef.current?.id;
+      if (targetId) {
+        const match = list.find((k) => k.id === targetId) || null;
+        setSelectedKb(match);
+        if (match) {
+          requestedKbIdRef.current = null;
+        } else if (pendingId && targetId === pendingId) {
+          requestedKbIdRef.current = null;
+          setKbViewMode('list');
+          writeUrlState({ nav: activeNav, kbId: null, tab: 'documents' }, { replace: true });
+        }
       }
     } catch (err: unknown) {
       const axiosErr = err as { response?: { data?: { detail?: string } } };
@@ -110,31 +236,29 @@ export const AdminPage: React.FC = () => {
     }
   };
 
-  // Fetch Documents for selected KB
-  const fetchDocuments = async (kbId: string) => {
+  const fetchDocuments = async (kbId: string, silent = false) => {
     docsAbortRef.current?.abort();
     const controller = new AbortController();
     docsAbortRef.current = controller;
-    setLoadingDocs(true);
+    if (!silent) setLoadingDocs(true);
     try {
       const res = await kbApi.listDocuments(kbId, controller.signal);
       if (docsAbortRef.current === controller) {
-        setDocuments(res.data || []);
+        const list = res.data || [];
+        docsCacheRef.current[kbId] = list;
+        setDocuments(list);
       }
     } catch (err: unknown) {
       const e = err as { name?: string; code?: string };
       if (e?.name === 'CanceledError' || e?.code === 'ERR_CANCELED') return;
-      if (docsAbortRef.current === controller) {
+      if (docsAbortRef.current === controller && !docsCacheRef.current[kbId]) {
         setDocuments([]);
       }
     } finally {
-      if (docsAbortRef.current === controller) {
-        setLoadingDocs(false);
-      }
+      if (docsAbortRef.current === controller) setLoadingDocs(false);
     }
   };
 
-  // Fetch Widget Keys
   const fetchWidgetKeys = async (kbId: string) => {
     keysAbortRef.current?.abort();
     const controller = new AbortController();
@@ -142,33 +266,63 @@ export const AdminPage: React.FC = () => {
     try {
       const res = await widgetKeyApi.list(kbId, controller.signal);
       if (keysAbortRef.current === controller) {
-        setWidgetKeys(res.data);
+        const list = res.data || [];
+        keysCacheRef.current[kbId] = list;
+        setWidgetKeys(list);
       }
     } catch (err: unknown) {
       const e = err as { name?: string; code?: string };
       if (e?.name === 'CanceledError' || e?.code === 'ERR_CANCELED') return;
-      if (keysAbortRef.current === controller) {
+      if (keysAbortRef.current === controller && !keysCacheRef.current[kbId]) {
         setWidgetKeys([]);
       }
     }
   };
 
   useEffect(() => {
+    refreshWorkspace();
     fetchKbs();
   }, []);
 
   useEffect(() => {
-    setCreatedRawKey(null);
+    const handlePopState = () => {
+      const parsed = parseRouteFromSearch(window.location.search);
+      setActiveNav(parsed.nav);
+      setKbTab(parsed.tab);
+      if (parsed.kbId) {
+        requestedKbIdRef.current = parsed.kbId;
+        setKbViewMode('detail');
+        const match = kbsRef.current.find((k) => k.id === parsed.kbId) || null;
+        if (match) {
+          setSelectedKb(match);
+          requestedKbIdRef.current = null;
+        }
+      } else {
+        requestedKbIdRef.current = null;
+        setKbViewMode('list');
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  useEffect(() => {
     if (selectedKb) {
-      setDocuments([]);
-      setWidgetKeys([]);
-      fetchDocuments(selectedKb.id);
+      const cachedDocs = docsCacheRef.current[selectedKb.id];
+      const cachedKeys = keysCacheRef.current[selectedKb.id];
+      setDocuments(cachedDocs || []);
+      setWidgetKeys(cachedKeys || []);
+      if (cachedDocs !== undefined) setLoadingDocs(false);
+      fetchDocuments(selectedKb.id, cachedDocs !== undefined);
       fetchWidgetKeys(selectedKb.id);
-      setChatMessages([
+      resetChatQueueAndSession();
+      replaceChatMessages([
         {
           id: 'welcome',
           role: 'bot',
-          content: `Hello! I'm ready to answer questions about your knowledge base "${selectedKb.display_name}". Ask anything grounded in your documents.`,
+          content: selectedKb.indexed_document_count > 0
+            ? `Ready to answer questions about "${selectedKb.display_name}". Ask anything grounded in your documents.`
+            : `Upload and index a document in "${selectedKb.display_name}" to start chatting.`,
           timestamp: 'Just now',
         },
       ]);
@@ -177,321 +331,458 @@ export const AdminPage: React.FC = () => {
         keysAbortRef.current?.abort();
       };
     } else {
+      resetChatQueueAndSession();
       setDocuments([]);
       setWidgetKeys([]);
       setLoadingDocs(false);
     }
   }, [selectedKb?.id]);
 
+  // DOC-1: Poll live status while any document is actively indexing or deleting
+  // (skipped while an active upload stream is already pushing stage updates)
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView?.({ behavior: 'smooth' });
-  }, [chatMessages, sendingChat]);
+    if (!selectedKb || uploading) return;
+    const active = documents.some((d) =>
+      ['queued', 'uploading', 'parsing', 'chunking', 'embedding', 'deleting'].includes(d.stage)
+    );
+    if (!active) return;
+    const timer = setInterval(() => {
+      fetchDocuments(selectedKb.id);
+      fetchKbs(selectedKb.id);
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [selectedKb?.id, documents, uploading]);
+
+  const fetchMembers = async () => {
+    setLoadingMembers(true);
+    try {
+      const res = await workspaceApi.listMembers();
+      setMembersData(res.data);
+    } catch {
+      // Non-fatal in isolated tests or non-admin roles
+    } finally {
+      setLoadingMembers(false);
+    }
+  };
 
   useEffect(() => {
-    const el = chatInputRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
-  }, [inputQuery]);
+    if (activeNav === 'api') {
+      widgetKeyApi.listAll().then((r) => setAllWorkspaceKeys(r.data || [])).catch(() => { });
+    } else if (activeNav === 'activity') {
+      workspaceApi.activity().then((r) => setActivityEvents(r.data || [])).catch(() => { });
+      workspaceApi.feedback().then((r) => setFeedbackItems(r.data || [])).catch(() => { });
+    } else if (activeNav === 'members') {
+      fetchMembers();
+    }
+  }, [activeNav]);
 
-  // Create Knowledge Base
-  const handleCreateKb = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newKbName.trim()) return;
+  const navigateToNav = (nav: NavSection) => {
+    requestedKbIdRef.current = null;
+    setActiveNav(nav);
+    if (nav === 'kbs') {
+      setKbViewMode('list');
+    }
+    setMobileSidebarOpen(false);
+    writeUrlState({ nav, kbId: null, tab: 'documents' });
+  };
+
+  const openKbDetail = (kb: KnowledgeBase, tab: KbDetailTab = 'documents') => {
+    requestedKbIdRef.current = null;
+    setSelectedKb(kb);
+    setActiveNav('kbs');
+    setKbViewMode('detail');
+    setKbTab(tab);
+    setMobileSidebarOpen(false);
+    writeUrlState({ nav: 'kbs', kbId: kb.id, tab });
+  };
+
+  const selectKbTab = (tab: KbDetailTab) => {
+    setKbTab(tab);
+    if (selectedKbRef.current) {
+      writeUrlState({ nav: 'kbs', kbId: selectedKbRef.current.id, tab });
+    }
+  };
+
+  const openCreateKbModal = () => {
+    if (!canEditKb) {
+      setError(`You don't have permission to create knowledge bases (your role is '${role}').`);
+      return;
+    }
+    setShowNewKbModal(true);
+  };
+
+  // Create KB and auto-advance to Documents upload tab
+  const handleCreateKb = async (name: string, environment: KBEnvironment) => {
+    if (!canEditKb) {
+      const msg = `You don't have permission to create knowledge bases (your role is '${role}').`;
+      setError(msg);
+      throw new Error(msg);
+    }
     setCreatingKb(true);
     setError(null);
     try {
-      const res = await kbApi.create(newKbName.trim());
-      setNewKbName('');
+      const res = await kbApi.create(name, environment);
       setShowNewKbModal(false);
-      await fetchKbs();
-      setSelectedKb(res.data);
+      await Promise.all([fetchKbs(res.data.id), refreshWorkspace()]);
+      openKbDetail(res.data, 'documents');
     } catch (err: unknown) {
       const axiosErr = err as { response?: { data?: { detail?: string } } };
       setError(axiosErr.response?.data?.detail || 'Failed to create knowledge base.');
+      throw err;
     } finally {
       setCreatingKb(false);
     }
   };
 
-  // Delete Knowledge Base
-  const handleDeleteKb = async (kbId: string, name: string) => {
-    if (!confirm(`Are you sure you want to delete "${name}"? This action cannot be undone.`)) {
+  // Use a sample document (creates a test KB if needed and ingests bundled sample)
+  const handleUseSampleDocument = async () => {
+    if (!canEditKb) {
+      setError(`You don't have permission to ingest documents (your role is '${role}').`);
       return;
     }
-    try {
-      await kbApi.delete(kbId);
-      if (selectedKb?.id === kbId) {
-        setSelectedKb(null);
-      }
-      await fetchKbs();
-    } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { detail?: string } } };
-      alert(axiosErr.response?.data?.detail || 'Failed to delete knowledge base.');
-    }
-  };
-
-  // Delete Document / Chunks
-  const handleDeleteDocument = async (filename: string) => {
-    if (!selectedKb) return;
-    if (!confirm(`Are you sure you want to delete "${filename}" and remove all its indexed chunks?`)) {
-      return;
-    }
-    try {
-      setDeletingDoc(filename);
-      await kbApi.deleteDocument(selectedKb.id, filename);
-      await fetchDocuments(selectedKb.id);
-      await fetchKbs();
-    } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { detail?: string } } };
-      alert(axiosErr.response?.data?.detail || 'Failed to delete document chunks.');
-    } finally {
-      setDeletingDoc(null);
-    }
-  };
-
-  // File Upload
-  const handleFileUpload = async (files: FileList | null) => {
-    if (!files || files.length === 0 || !selectedKb) return;
+    setUsingSample(true);
     setError(null);
-
-    const file = files[0];
-
-    const MAX_MB = 100;
-    if (file.size > MAX_MB * 1024 * 1024) {
-      setError(`File is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Maximum allowed size is ${MAX_MB} MB.`);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-      return;
-    }
-
-    setUploading(true);
-    const tempDoc: DocItem = {
-      filename: file.name,
-      status: 'Processing',
-      added: 'Just now',
-      size: `${(file.size / (1024 * 1024)).toFixed(1)} MB`,
-    };
-    setDocuments((prev) => [tempDoc, ...prev]);
-
     try {
-      const res = await uploadApi.upload(file, selectedKb.id);
-      setDocuments((prev) =>
-        prev.map((d) =>
-          d.filename === file.name
-            ? { ...d, status: 'Indexed', chunks: res.data.chunks }
-            : d
-        )
-      );
-
-      setChatMessages((prev) => [
-        ...prev,
+      let targetKb = selectedKb;
+      if (!targetKb) {
+        const res = await kbApi.create('Sample Knowledge Base', 'test');
+        targetKb = res.data;
+      }
+      await kbApi.ingestSampleDocument(targetKb.id);
+      await Promise.all([fetchKbs(targetKb.id), refreshWorkspace()]);
+      openKbDetail(targetKb, 'documents');
+      await fetchDocuments(targetKb.id);
+      setChatMessages([
         {
           id: String(Date.now()),
           role: 'bot',
-          content: `Indexed ${res.data.file} (${res.data.chunks} chunks). You can now ask questions grounded in this document.`,
+          content: 'Sample document indexed! Try asking: "What are the support hours?" or "How do test and live environments work?"',
           timestamp: 'Just now',
         },
       ]);
-      await fetchKbs();
+      setMobileChatOpen(true);
     } catch (err: unknown) {
-      const axiosErr = err as {
-        response?: { status?: number; data?: { detail?: string } };
-        message?: string;
-      };
-      const serverDetail = axiosErr.response?.data?.detail;
-      const status = axiosErr.response?.status;
-      let userMessage = 'Failed to upload document.';
-      if (serverDetail) {
-        userMessage = serverDetail;
-      } else if (status === 413) {
-        userMessage = 'File is too large. Maximum upload size is 100 MB.';
-      } else if (status === 400) {
-        userMessage = 'Unsupported file type or bad request.';
-      } else if (status === 401) {
-        userMessage = 'Session expired. Please log in again.';
-      } else if (status === 500) {
-        userMessage = 'Server error while processing the file. Check server logs.';
-      } else if (axiosErr.message) {
-        userMessage = axiosErr.message;
-      }
-      console.error('[Upload error]', { status, serverDetail, raw: err });
-      setError(userMessage);
-      setDocuments((prev) => prev.filter((d) => d.filename !== file.name));
+      const axiosErr = err as { response?: { data?: { detail?: string } } };
+      setError(axiosErr.response?.data?.detail || 'Failed to ingest sample document.');
     } finally {
-      setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+      setUsingSample(false);
     }
   };
 
-  // Chat query
-  const handleSendMessage = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!inputQuery.trim() || sendingChat) return;
+  const handleDeleteKb = async (kb: KnowledgeBase) => {
+    if (!canEditKb) {
+      setError(`You don't have permission to delete knowledge bases (your role is '${role}').`);
+      return;
+    }
+    if (!confirm(`Delete "${kb.display_name}"? This permanently removes all documents and keys.`)) {
+      return;
+    }
+    try {
+      await kbApi.delete(kb.id);
+      if (selectedKb?.id === kb.id) {
+        requestedKbIdRef.current = null;
+        setSelectedKb(null);
+        setKbViewMode('list');
+        writeUrlState({ nav: 'kbs', kbId: null, tab: 'documents' }, { replace: true });
+      }
+      await Promise.all([fetchKbs(), refreshWorkspace()]);
+    } catch (err: unknown) {
+      const axiosErr = err as { response?: { data?: { detail?: string } } };
+      setError(axiosErr.response?.data?.detail || 'Failed to delete knowledge base.');
+    }
+  };
 
-    if (!selectedKb) {
-      alert('Please create or select a knowledge base first.');
+  const handleUploadFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0 || !selectedKb) return;
+    if (!canEditKb) {
+      setError(`You don't have permission to upload documents (your role is '${role}').`);
+      return;
+    }
+    setError(null);
+    const file = files[0];
+    const MAX_MB = 100;
+    if (file.size > MAX_MB * 1024 * 1024) {
+      setError(`File is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Max is ${MAX_MB} MB.`);
       return;
     }
 
-    if (voice.isListening) {
-      voice.stopListening({ abort: true });
+    const wasFirstDoc = selectedKb.indexed_document_count === 0;
+    const kbId = selectedKb.id;
+    setUploading(true);
+    setUploadState({
+      filename: file.name,
+      sizeBytes: file.size,
+      percent: 1,
+      stageLabel: 'Uploading',
+    });
+
+    try {
+      const res = await uploadApi.upload(
+        file,
+        kbId,
+        (transferPct) => {
+          // Map HTTP byte transfer to 1%..25% so streamed server stages carry 25%..100%
+          const scaled = Math.max(1, Math.min(25, Math.round(transferPct * 0.25)));
+          setUploadState((prev) =>
+            prev
+              ? {
+                ...prev,
+                percent: Math.max(prev.percent, scaled),
+                stageLabel: transferPct < 100 ? 'Uploading' : 'Processing',
+              }
+              : null
+          );
+        },
+        (stageEvt) => {
+          setUploadState((prev) =>
+            prev
+              ? {
+                ...prev,
+                percent: Math.max(prev.percent, stageEvt.progress || 0),
+                stageLabel: stageEvt.status || prev.stageLabel,
+              }
+              : null
+          );
+        }
+      );
+      setUploadState((prev) => (prev ? { ...prev, percent: 100, stageLabel: 'Indexed' } : null));
+      await Promise.all([
+        fetchDocuments(kbId),
+        fetchKbs(kbId),
+        refreshWorkspace(),
+      ]);
+      if (res.data.stage === 'indexed' && wasFirstDoc) {
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: String(Date.now()),
+            role: 'bot',
+            content: `Indexed ${res.data.file} (${res.data.chunks} chunks). You can now ask questions grounded in this document.`,
+            timestamp: 'Just now',
+          },
+        ]);
+      }
+    } catch (err: unknown) {
+      const axiosErr = err as { response?: { data?: { detail?: string } }; message?: string };
+      setError(axiosErr.response?.data?.detail || axiosErr.message || 'Upload failed.');
+    } finally {
+      setUploading(false);
+      setUploadState(null);
     }
-    voice.clearError();
+  };
 
-    const queryText = inputQuery.trim();
-    const history = buildChatHistory(chatMessages);
+  const handleRetryDoc = async (docId: string) => {
+    if (!selectedKb) return;
+    if (!canEditKb) {
+      setError(`You don't have permission to retry ingestion (your role is '${role}').`);
+      return;
+    }
+    setRetryingDocId(docId);
+    setError(null);
+    try {
+      await kbApi.retryDocument(docId);
+      await Promise.all([fetchDocuments(selectedKb.id), fetchKbs(selectedKb.id), refreshWorkspace()]);
+    } catch (err: unknown) {
+      const axiosErr = err as { response?: { data?: { detail?: string } } };
+      setError(axiosErr.response?.data?.detail || 'Retry failed.');
+      await fetchDocuments(selectedKb.id);
+    } finally {
+      setRetryingDocId(null);
+    }
+  };
 
-    setInputQuery('');
+  const handleDeleteDoc = async (doc: DocItem) => {
+    if (!selectedKb) return;
+    if (!canEditKb) {
+      setError(`You don't have permission to delete documents (your role is '${role}').`);
+      return;
+    }
+    setDeletingDocId(doc.id);
+    setDocuments((prev) =>
+      prev.map((d) => (d.id === doc.id ? { ...d, stage: 'deleting', status: 'Deleting...' } : d))
+    );
+    try {
+      if (doc.id.startsWith('legacy:') || doc.id.startsWith('qdrant:')) {
+        await kbApi.deleteDocument(selectedKb.id, doc.filename);
+      } else {
+        await kbApi.deleteDocumentById(doc.id);
+      }
+      await Promise.all([fetchDocuments(selectedKb.id), fetchKbs(selectedKb.id), refreshWorkspace()]);
+    } catch (err: unknown) {
+      const axiosErr = err as { response?: { data?: { detail?: string } } };
+      setError(axiosErr.response?.data?.detail || 'Failed to purge document.');
+      await fetchDocuments(selectedKb.id);
+    } finally {
+      setDeletingDocId(null);
+    }
+  };
 
-    const userMessage: ChatMessage = {
-      id: String(Date.now()),
-      role: 'user',
-      content: queryText,
-      timestamp: 'Just now',
-    };
-    setChatMessages((prev) => [...prev, userMessage]);
+  const handleRemoveQueuedQuery = (id: string) => {
+    const next = chatQueueRef.current.filter((item) => item.id !== id);
+    chatQueueRef.current = next;
+    setQueuedQueries(next);
+  };
+
+  const handleSendMessage = async (queryText: string) => {
+    if (!selectedKb) return;
+    const kbId = selectedKb.id;
+
+    if (sendingChatRef.current) {
+      chatQueueSeqRef.current += 1;
+      const queuedItem: QueuedChatQuery = {
+        id: `q-${chatQueueSeqRef.current}`,
+        text: queryText,
+      };
+      const nextQueue = [...chatQueueRef.current, queuedItem];
+      chatQueueRef.current = nextQueue;
+      setQueuedQueries(nextQueue);
+      return;
+    }
+
+    const sessionGen = chatSessionGenRef.current;
+    sendingChatRef.current = true;
     setSendingChat(true);
 
+    let currentQuery: string | undefined = queryText;
     try {
-      const res =
-        history.length > 0
-          ? await chatApi.send(queryText, selectedKb.id, undefined, history)
-          : await chatApi.send(queryText, selectedKb.id);
-      const botMessage: ChatMessage = {
-        id: String(Date.now() + 1),
-        role: 'bot',
-        content: res.data.answer,
-        sources: res.data.sources,
-        timestamp: 'Just now',
-      };
-      setChatMessages((prev) => [...prev, botMessage]);
-    } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { detail?: string } } };
-      setChatMessages((prev) => [
-        ...prev,
-        {
-          id: String(Date.now() + 1),
-          role: 'system',
-          content: `Error: ${axiosErr.response?.data?.detail || 'Failed to get answer.'}`,
+      while (currentQuery !== undefined) {
+        if (chatSessionGenRef.current !== sessionGen) return;
+
+        const history = buildChatHistory(chatMessagesRef.current);
+        appendChatMessage({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          role: 'user',
+          content: currentQuery,
           timestamp: 'Just now',
-        },
-      ]);
+        });
+
+        try {
+          const res =
+            history.length > 0
+              ? await chatApi.send(currentQuery, kbId, undefined, history)
+              : await chatApi.send(currentQuery, kbId);
+          if (chatSessionGenRef.current !== sessionGen) return;
+          appendChatMessage({
+            id: `${Date.now() + 1}-${Math.random().toString(36).slice(2, 7)}`,
+            role: 'bot',
+            content: res.data.answer,
+            sources: res.data.sources,
+            trace_id: res.data.trace_id,
+            grounded: res.data.grounded,
+            timestamp: 'Just now',
+          });
+          refreshWorkspace();
+        } catch (err: unknown) {
+          if (chatSessionGenRef.current !== sessionGen) return;
+          const axiosErr = err as { response?: { data?: { detail?: string } } };
+          appendChatMessage({
+            id: `${Date.now() + 1}-${Math.random().toString(36).slice(2, 7)}`,
+            role: 'system',
+            content: `Error: ${axiosErr.response?.data?.detail || 'Failed to get answer.'}`,
+            timestamp: 'Just now',
+          });
+        }
+
+        if (chatSessionGenRef.current !== sessionGen) return;
+        const [nextItem, ...rest] = chatQueueRef.current;
+        if (nextItem) {
+          chatQueueRef.current = rest;
+          setQueuedQueries(rest);
+          currentQuery = nextItem.text;
+        } else {
+          currentQuery = undefined;
+        }
+      }
     } finally {
-      setSendingChat(false);
+      if (chatSessionGenRef.current === sessionGen) {
+        sendingChatRef.current = false;
+        setSendingChat(false);
+      }
     }
   };
 
-  // Create Widget Key
-  const handleCreateWidgetKey = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedKb) return;
-
-    try {
-      const origins = newKeyOrigins
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const res = await widgetKeyApi.create(
-        selectedKb.id,
-        newKeyLabel.trim() || undefined,
-        origins.length > 0 ? origins : undefined
-      );
-      setCreatedRawKey(res.data);
-      setNewKeyLabel('');
-      setNewKeyOrigins('');
-      await fetchWidgetKeys(selectedKb.id);
-    } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { detail?: string } } };
-      alert(axiosErr.response?.data?.detail || 'Failed to create widget key.');
-    }
+  const handleSubmitFeedback = async (
+    msgId: string,
+    traceId: string,
+    rating: 'up' | 'down',
+    reasonCode?: 'wrong' | 'incomplete' | 'not_grounded' | 'other',
+    comment?: string
+  ) => {
+    await chatApi.feedback({ trace_id: traceId, rating, reason_code: reasonCode, comment });
+    setChatMessages((prev) =>
+      prev.map((m) => (m.id === msgId ? { ...m, feedback: { rating, reason_code: reasonCode } } : m))
+    );
   };
 
-  // Revoke Widget Key
-  const handleRevokeKey = async (keyId: string) => {
-    if (!selectedKb || !confirm('Revoke this key immediately? External embeds using it will stop working.')) return;
-    try {
-      await widgetKeyApi.revoke(selectedKb.id, keyId);
-      await fetchWidgetKeys(selectedKb.id);
-    } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { detail?: string } } };
-      alert(axiosErr.response?.data?.detail || 'Failed to revoke key.');
-    }
+  // Role-gated sidebar items per NAV-1
+  const role = (workspace?.role || 'owner').toLowerCase();
+  const isOwnerOrAdmin = role === 'owner' || role === 'admin';
+  const canEditKb = role === 'owner' || role === 'admin' || role === 'member';
+
+  const navItems: Array<{
+    id: NavSection;
+    label: string;
+    icon: React.ReactNode;
+    visible: boolean;
+  }> = [
+      { id: 'kbs', label: 'Knowledge Bases', icon: <BookOpen className="w-3.5 h-3.5" />, visible: true },
+      { id: 'usage', label: 'Usage', icon: <BarChart3 className="w-3.5 h-3.5" />, visible: true },
+      { id: 'members', label: 'Members', icon: <Users className="w-3.5 h-3.5" />, visible: isOwnerOrAdmin },
+      { id: 'api', label: 'API & Webhooks', icon: <Webhook className="w-3.5 h-3.5" />, visible: true },
+      { id: 'activity', label: 'Activity', icon: <Activity className="w-3.5 h-3.5" />, visible: isOwnerOrAdmin },
+      { id: 'support', label: 'Support', icon: <LifeBuoy className="w-3.5 h-3.5" />, visible: true },
+      { id: 'settings', label: 'Settings', icon: <Settings className="w-3.5 h-3.5" />, visible: true },
+    ];
+
+  const workspaceUrls = workspace?.urls || {
+    environment: 'development',
+    public_api_url: window.location.origin,
+    widget_cdn_url: window.location.origin,
+    https_enforced: window.location.protocol === 'https:',
   };
 
-  // Snippet Generation (Always uses scoped widget key, NEVER access tokens)
-  const activeWidgetKey = widgetKeys.find((k) => !k.revoked_at) || widgetKeys[0];
-  const displayWidgetKey = activeWidgetKey
-    ? `wk_${activeWidgetKey.key_prefix}************************`
-    : 'wk_generate_a_key_first';
+  const isViewingChatTab =
+    activeNav === 'kbs' &&
+    kbViewMode === 'detail' &&
+    Boolean(selectedKb) &&
+    kbTab === 'chat';
 
-  const widgetSnippet = `<!-- GlobalChatbot Embed Widget -->
-<script
-  src="${window.location.origin}/widget.js"
-  data-api-key="${displayWidgetKey}"
-  data-kb-id="${selectedKb?.id || 'YOUR_KB_ID'}"
-  data-api-url="${window.location.origin}"
-  data-title="${selectedKb?.display_name || 'AI Assistant'}"
-  data-theme-color="#17171c"
-  data-position="bottom-right"
-></script>`;
-
-  const curlSnippet = `curl -X POST "${window.location.origin}/chat" \\
-  -H "X-API-Key: ${displayWidgetKey}" \\
-  -H "Content-Type: application/json" \\
-  -d '{
-    "query": "What is the policy?",
-    "kb_id": "${selectedKb?.id || 'YOUR_KB_ID'}"
-  }'`;
-
-  const jsSnippet = `const res = await fetch("${window.location.origin}/chat", {
-  method: "POST",
-  headers: {
-    "X-API-Key": "${displayWidgetKey}",
-    "Content-Type": "application/json"
-  },
-  body: JSON.stringify({
-    query: "What is the policy?",
-    kb_id: "${selectedKb?.id || 'YOUR_KB_ID'}"
-  })
-});
-const data = await res.json();
-console.log(data.answer);`;
-
-  const getActiveSnippet = () => {
-    switch (activeSnippetTab) {
-      case 'widget':
-        return widgetSnippet;
-      case 'curl':
-        return curlSnippet;
-      case 'js':
-        return jsSnippet;
-    }
-  };
-
-  const handleCopySnippet = async (text: string) => {
-    await copyToClipboard(text);
-    setSnippetCopied(true);
-    setTimeout(() => setSnippetCopied(false), 2000);
-  };
-
-  const handleCopyRawKey = async (key: string) => {
-    await copyToClipboard(key);
-    setCopiedKey(true);
-    setTimeout(() => setCopiedKey(false), 2000);
-  };
-
-  const getFileIcon = (filename: string) => {
-    const ext = filename.split('.').pop()?.toLowerCase();
-    if (ext === 'pdf') return <FileText className="w-4 h-4 text-[#b30000] dark:text-[#ffad9b]" />;
-    if (ext === 'csv') return <FileSpreadsheet className="w-4 h-4 text-[#003c33] dark:text-[#edfce9]" />;
-    if (ext === 'json') return <FileCode className="w-4 h-4 text-[#1863dc] dark:text-[#9dc0f6]" />;
-    if (ext === 'md' || ext === 'txt') return <FileCode className="w-4 h-4 text-[#17171c] dark:text-white" />;
-    return <FileText className="w-4 h-4 text-[#616161] dark:text-[#93939f]" />;
-  };
+  const renderChatPanel = (isRightDrawer = false) => (
+    <ChatPanel
+      kb={selectedKb}
+      kbsCount={kbs.length}
+      userEmail={user?.email}
+      messages={chatMessages}
+      sending={sendingChat}
+      queuedQueries={queuedQueries}
+      onRemoveQueuedQuery={handleRemoveQueuedQuery}
+      onSendMessage={handleSendMessage}
+      onResetChat={() => {
+        resetChatQueueAndSession();
+        replaceChatMessages([
+          {
+            id: String(Date.now()),
+            role: 'bot',
+            content: 'Chat refreshed. How can I help you with your documents?',
+            timestamp: 'Just now',
+          },
+        ]);
+      }}
+      onSubmitFeedback={handleSubmitFeedback}
+      onOpenDocumentsErrors={() => {
+        if (isRightDrawer && selectedKb) {
+          openKbDetail(selectedKb, 'documents');
+          setMobileChatOpen(false);
+        } else {
+          selectKbTab('documents');
+        }
+      }}
+      onCloseMobile={isRightDrawer ? () => setMobileChatOpen(false) : undefined}
+    />
+  );
 
   return (
     <div className="flex flex-col lg:flex-row h-screen h-[100dvh] w-full overflow-hidden bg-white dark:bg-[#17171c] text-[#212121] dark:text-[#f2f2f2] font-sans relative transition-colors">
-      {/* Mobile Sidebar Overlay Backdrop */}
       {mobileSidebarOpen && (
         <div
           className="fixed inset-0 z-40 bg-black/40 dark:bg-black/65 backdrop-blur-[1px] lg:hidden"
@@ -500,165 +791,133 @@ console.log(data.answer);`;
       )}
 
       {/* ================================================================= */}
-      {/* 1. LEFT SIDEBAR (Soft Stone / Dark Near-Black Rail)               */}
+      {/* 1. LEFT SIDEBAR                                                   */}
       {/* ================================================================= */}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 w-72 lg:w-64 flex-shrink-0 bg-[#eeece7] dark:bg-[#111115] border-r border-[#d9d9dd] dark:border-[#2c2c35] flex flex-col justify-between transition-transform duration-300 ease-in-out lg:static lg:translate-x-0 ${
-          mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full'
-        }`}
+        className={`fixed inset-y-0 left-0 z-50 w-72 lg:w-64 flex-shrink-0 bg-[#eeece7] dark:bg-[#111115] border-r border-[#d9d9dd] dark:border-[#2c2c35] flex flex-col min-h-0 overflow-hidden transition-transform duration-300 ease-in-out lg:static lg:z-auto lg:translate-x-0 ${mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full'
+          }`}
       >
-        <div className="flex flex-col min-h-0 flex-1">
-          {/* Brand Header */}
-          <div className="flex items-center justify-between px-4 py-4 border-b border-[#d9d9dd] dark:border-[#2c2c35]">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <BrandMark className="w-6 h-6 flex-shrink-0" inverted={theme === 'dark'} />
-              <span className="font-display text-base font-normal tracking-[-0.02em] text-[#17171c] dark:text-white truncate">
-                GlobalChatbot
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <ThemeToggle compact />
-              <button
-                onClick={() => setMobileSidebarOpen(false)}
-                className="p-1 rounded-[4px] text-[#616161] dark:text-[#93939f] hover:text-[#17171c] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors lg:hidden"
-                aria-label="Close navigation"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+        {/* Brand Header */}
+        <div className="flex-shrink-0 flex items-center justify-between px-4 py-4 border-b border-[#d9d9dd] dark:border-[#2c2c35]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <BrandMark className="w-6 h-6 flex-shrink-0" inverted={theme === 'dark'} />
+            <span className="font-display text-base font-normal tracking-[-0.02em] text-[#17171c] dark:text-white truncate">
+              GlobalChatbot
+            </span>
           </div>
-
-          {/* Operator Profile Card */}
-          <div className="px-3 py-2.5 mx-3 mt-3 rounded-[8px] bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] flex items-center justify-between">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-7 h-7 rounded-full bg-[#003c33] flex items-center justify-center font-medium text-white text-xs flex-shrink-0">
-                {user?.email ? user.email.charAt(0).toUpperCase() : 'U'}
-              </div>
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-[#17171c] dark:text-white truncate">
-                  {user?.email ? user.email.split('@')[0] : 'Operator'}
-                </p>
-                <p className="text-[11px] text-[#616161] dark:text-[#93939f] truncate">
-                  {user?.email || 'admin@example.com'}
-                </p>
-              </div>
-            </div>
-          </div>
-
-          {/* WORKSPACE SECTION */}
-          <div className="px-3 mt-5">
-            <p className="font-mono text-[11px] uppercase tracking-[0.04em] text-[#616161] dark:text-[#93939f] px-2.5 mb-2">
-              Workspace
-            </p>
+          <div className="flex items-center gap-1.5">
+            <ThemeToggle compact />
             <button
-              onClick={() => setActiveWorkspaceTab('home')}
-              className={`w-full flex items-center gap-2.5 px-3.5 py-2 rounded-[32px] text-xs font-medium transition-colors ${
-                activeWorkspaceTab === 'home'
-                  ? 'bg-[#17171c] text-white dark:bg-white dark:text-[#17171c]'
-                  : 'text-[#212121] dark:text-[#d9d9dd] hover:bg-black/5 dark:hover:bg-white/10'
-              }`}
+              type="button"
+              onClick={() => setMobileSidebarOpen(false)}
+              className="p-1 rounded-[4px] text-[#555562] dark:text-[#93939f] hover:text-[#17171c] lg:hidden"
+              aria-label="Close navigation"
             >
-              <Home className="w-3.5 h-3.5" />
-              <span>Knowledge Bases</span>
+              <X className="w-4 h-4" />
             </button>
           </div>
+        </div>
 
-          {/* KNOWLEDGE BASES SECTION */}
-          <div className="px-3 mt-6 flex-1 min-h-0 overflow-y-auto pb-4">
+        {/* Scrollable Sidebar Body */}
+        <div
+          data-testid="sidebar-scroll-body"
+          className="flex-1 min-h-0 overflow-y-auto pb-4"
+        >
+          {/* Workspace Name, User Block & Compact Usage Summary */}
+          <div className="px-3 py-2.5 mx-3 mt-3 rounded-[8px] bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-[#17171c] dark:text-white truncate">
+                {workspace?.workspace_name || 'Workspace'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-6 h-6 rounded-full bg-[#003c33] flex items-center justify-center font-medium text-white text-[11px] flex-shrink-0">
+                {user?.email ? user.email.charAt(0).toUpperCase() : 'U'}
+              </div>
+              <p className="text-[11px] text-[#555562] dark:text-[#a8a8b3] truncate">
+                {user?.email || 'user@example.com'}
+              </p>
+            </div>
+            {workspace && (
+              <button
+                type="button"
+                onClick={() => navigateToNav('usage')}
+                className="w-full pt-1.5 border-t border-[#e5e7eb] dark:border-[#2c2c35] text-left"
+              >
+                <div className="flex justify-between text-[10px] font-mono text-[#555562] dark:text-[#a8a8b3]">
+                  <span>Queries this month</span>
+                  <span>{workspace.usage.queries_this_month}</span>
+                </div>
+              </button>
+            )}
+          </div>
+
+          {/* NAV-1: Expanded Workspace Sidebar */}
+          <nav className="px-3 mt-3 space-y-0.5">
+            {navItems
+              .filter((item) => item.visible)
+              .map((item) => {
+                const isActive = activeNav === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => navigateToNav(item.id)}
+                    className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded-[32px] text-xs font-medium transition-colors ${isActive
+                        ? 'bg-[#17171c] text-white dark:bg-white dark:text-[#17171c]'
+                        : 'text-[#212121] dark:text-[#d9d9dd] hover:bg-black/5 dark:hover:bg-white/10'
+                      }`}
+                  >
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+          </nav>
+
+          {/* UX-1 & UX-2: Knowledge Bases Quick Switcher */}
+          <div className="px-3 mt-4">
             <div className="flex items-center justify-between px-2.5 mb-2">
-              <span className="font-mono text-[11px] uppercase tracking-[0.04em] text-[#616161] dark:text-[#93939f]">
-                Projects
+              <span className="font-mono text-[11px] uppercase tracking-[0.04em] text-[#555562] dark:text-[#a8a8b3]">
+                Knowledge Bases
               </span>
               <button
-                onClick={() => setShowNewKbModal(true)}
-                className="flex items-center justify-center w-6 h-6 rounded-[30px] border border-[#d9d9dd] dark:border-[#2c2c35] bg-white dark:bg-[#1b1b22] text-[#17171c] dark:text-white hover:border-[#17171c] dark:hover:border-white/50 transition-colors"
-                title="Create Knowledge Base"
+                type="button"
+                onClick={openCreateKbModal}
+                className="flex items-center justify-center w-6 h-6 rounded-[30px] border border-[#d9d9dd] dark:border-[#2c2c35] bg-white dark:bg-[#1b1b22] text-[#17171c] dark:text-white hover:border-[#17171c]"
+                title="Create knowledge base"
               >
                 <Plus className="w-3.5 h-3.5" />
               </button>
             </div>
 
             {loadingKbs ? (
-              <div className="px-2.5 py-2 text-xs text-[#616161] dark:text-[#93939f]">Loading...</div>
+              <div className="px-2.5 py-2 text-xs text-[#555562]">Loading...</div>
             ) : kbs.length === 0 ? (
-              <div className="px-2.5 py-3 text-xs text-[#616161] dark:text-[#93939f]">
-                No KBs created yet. Click + to add one.
+              <div className="px-2.5 py-2 text-xs text-[#555562] dark:text-[#a8a8b3]">
+                No knowledge bases yet.
               </div>
             ) : (
-              <div className="space-y-1.5">
+              <div className="space-y-1">
                 {kbs.map((kb) => {
-                  const isSelected = selectedKb?.id === kb.id;
+                  const isSelected = selectedKb?.id === kb.id && activeNav === 'kbs';
                   return (
-                    <div key={kb.id} className="group">
-                      <button
-                        onClick={() => {
-                          setSelectedKb(kb);
-                          setMobileSidebarOpen(false);
-                        }}
-                        className={`w-full flex items-center justify-between px-3 py-2 rounded-[8px] text-xs font-medium transition-colors ${
-                          isSelected
-                            ? 'bg-white dark:bg-[#1e1e26] text-[#17171c] dark:text-white border border-[#17171c] dark:border-white/40'
-                            : 'text-[#212121] dark:text-[#d9d9dd] border border-transparent hover:bg-white/60 dark:hover:bg-white/5'
+                    <button
+                      key={kb.id}
+                      type="button"
+                      onClick={() => openKbDetail(kb, 'documents')}
+                      className={`w-full flex items-center justify-between px-2.5 py-2 rounded-[8px] text-xs transition-colors ${isSelected
+                          ? 'bg-white dark:bg-[#1e1e26] text-[#17171c] dark:text-white border border-[#1863dc] dark:border-white/50 font-medium'
+                          : 'text-[#212121] dark:text-[#d9d9dd] border border-transparent hover:bg-white/60 dark:hover:bg-white/5'
                         }`}
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            className={`w-2 h-2 rounded-full flex-shrink-0 ${
-                              isSelected ? 'bg-[#ff7759]' : 'bg-[#93939f]'
-                            }`}
-                          />
-                          <FolderOpen className="w-3.5 h-3.5 flex-shrink-0 text-[#003c33] dark:text-[#edfce9]" />
-                          <span className="truncate">{kb.display_name}</span>
-                        </div>
-                        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
-                          <span
-                            role="button"
-                            tabIndex={0}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDeleteKb(kb.id, kb.display_name);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.stopPropagation();
-                                handleDeleteKb(kb.id, kb.display_name);
-                              }
-                            }}
-                            className="p-1 text-[#616161] dark:text-[#93939f] hover:text-[#b30000] dark:hover:text-[#ffad9b] transition-colors"
-                            title="Delete"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </span>
-                        </div>
-                      </button>
-
-                      {isSelected && (
-                        <div className="pl-3 pr-1 py-1.5 ml-3 border-l border-[#d9d9dd] dark:border-[#2c2c35] mt-1 space-y-1 text-[11px] text-[#616161] dark:text-[#93939f]">
-                          <div className="flex items-center justify-between px-2 py-0.5">
-                            <span>Indexed vectors</span>
-                            <span className="font-mono text-[11px] tabular-nums text-[#17171c] dark:text-white">
-                              {kb.vectors_count} chunks
-                            </span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowKeysModal(true);
-                              setMobileSidebarOpen(false);
-                            }}
-                            className="w-full flex items-center justify-between px-2 py-1.5 rounded-[6px] text-[#17171c] dark:text-[#f2f2f2] hover:bg-white dark:hover:bg-white/10 transition-colors"
-                          >
-                            <span className="flex items-center gap-1.5 font-medium">
-                              <Key className="w-3 h-3 text-[#003c33] dark:text-[#edfce9]" />
-                              <span>Widget Keys</span>
-                            </span>
-                            <span className="font-mono text-[10px] tabular-nums px-1.5 py-0.5 rounded-[30px] bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] text-[#616161] dark:text-[#d9d9dd]">
-                              {widgetKeys.filter((k) => !k.revoked_at).length}
-                            </span>
-                          </button>
-                        </div>
-                      )}
-                    </div>
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <StatusDot state={kb.state} />
+                        <FolderOpen className="w-3.5 h-3.5 flex-shrink-0 text-[#003c33] dark:text-[#edfce9]" />
+                        <span className="truncate">{kb.display_name}</span>
+                      </div>
+                      <EnvironmentBadge environment={kb.environment} compact />
+                    </button>
                   );
                 })}
               </div>
@@ -666,11 +925,12 @@ console.log(data.answer);`;
           </div>
         </div>
 
-        {/* Sidebar Footer */}
-        <div className="p-3 border-t border-[#d9d9dd] dark:border-[#2c2c35]">
+        {/* Footer */}
+        <div className="flex-shrink-0 p-3 border-t border-[#d9d9dd] dark:border-[#2c2c35]">
           <button
+            type="button"
             onClick={logout}
-            className="w-full flex items-center gap-2.5 px-3.5 py-2 rounded-[32px] text-xs font-medium text-[#616161] dark:text-[#93939f] hover:text-[#b30000] dark:hover:text-[#ffad9b] hover:bg-[#fff5f5] dark:hover:bg-[#b30000]/15 transition-colors"
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 rounded-[32px] text-xs font-medium text-[#555562] dark:text-[#a8a8b3] hover:text-[#b30000] dark:hover:text-[#ffad9b] hover:bg-[#fff5f5] dark:hover:bg-[#b30000]/15 transition-colors"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>Log out</span>
@@ -679,324 +939,320 @@ console.log(data.answer);`;
       </aside>
 
       {/* ================================================================= */}
-      {/* 2. MIDDLE PANEL: UPLOAD & KNOWLEDGE BASE                          */}
+      {/* 2. MIDDLE PANEL                                                   */}
       {/* ================================================================= */}
-      <section className="flex-1 flex flex-col min-w-0 bg-white dark:bg-[#17171c] border-r border-[#d9d9dd] dark:border-[#2c2c35] p-5 sm:p-8 overflow-y-auto transition-colors">
-        {/* Mobile Top Navigation Bar */}
+      <section
+        className={`flex-1 flex flex-col min-w-0 bg-white dark:bg-[#17171c] p-5 sm:p-8 overflow-y-auto transition-colors ${isViewingChatTab ? '' : 'border-r border-[#d9d9dd] dark:border-[#2c2c35]'
+          }`}
+      >
+        {/* Mobile Top Bar */}
         <div className="lg:hidden flex items-center justify-between pb-4 mb-5 border-b border-[#d9d9dd] dark:border-[#2c2c35] -mx-5 px-5 sm:-mx-8 sm:px-8">
           <div className="flex items-center gap-2.5 min-w-0">
             <button
+              type="button"
               onClick={() => setMobileSidebarOpen(true)}
-              className="p-1.5 rounded-[4px] border border-[#d9d9dd] dark:border-[#2c2c35] text-[#17171c] dark:text-white hover:bg-[#eeece7] dark:hover:bg-white/10 transition-colors flex-shrink-0"
-              title="Open Navigation"
+              className="p-1.5 rounded-[4px] border border-[#d9d9dd] dark:border-[#2c2c35]"
+              aria-label="Open Navigation"
             >
               <Menu className="w-4 h-4" />
             </button>
-            <div className="flex items-center gap-2 min-w-0">
-              <BrandMark className="w-5 h-5 flex-shrink-0" inverted={theme === 'dark'} />
-              <span className="text-sm font-medium text-[#17171c] dark:text-white truncate max-w-[140px] sm:max-w-[220px]">
-                {selectedKb?.display_name || 'Knowledge Base'}
-              </span>
-            </div>
+            <span className="text-sm font-medium truncate">
+              {selectedKb?.display_name || 'GlobalChatbot'}
+            </span>
           </div>
-
-          <div className="flex items-center gap-2 flex-shrink-0">
-            <ThemeToggle compact />
-            {selectedKb && (
-              <button
-                onClick={() => setShowKeysModal(true)}
-                className="p-2 rounded-[30px] border border-[#d9d9dd] dark:border-[#2c2c35] text-[#17171c] dark:text-white hover:border-[#17171c] dark:hover:border-white/50 transition-colors"
-                title={`Widget Keys for ${selectedKb.display_name}`}
-              >
-                <Key className="w-3.5 h-3.5" />
-              </button>
-            )}
+          {!isViewingChatTab && (
             <button
+              type="button"
               onClick={() => setMobileChatOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-[32px] bg-[#17171c] dark:bg-white text-white dark:text-[#17171c] text-xs font-medium hover:bg-[#003c33] dark:hover:bg-[#edfce9] transition-colors"
-              title="Open AI Chat"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-[32px] bg-[#17171c] dark:bg-white text-white dark:text-[#17171c] text-xs font-medium"
             >
               <Bot className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">AI Chat</span>
+              <span>Test Chat</span>
             </button>
-          </div>
+          )}
         </div>
 
         {/* Error banner */}
         {error && (
           <div
             role="alert"
-            className="mb-5 p-3.5 rounded-[8px] bg-[#fff5f5] dark:bg-[#b30000]/15 border border-[#b30000] dark:border-[#ff7759]/50 text-[#b30000] dark:text-[#ffad9b] text-xs flex items-center justify-between"
+            className="mb-5 p-3.5 rounded-[8px] bg-[#fff5f5] dark:bg-[#b30000]/15 border border-[#b30000] text-[#b30000] dark:text-[#ffad9b] text-xs flex items-center justify-between"
           >
             <div className="flex items-center gap-2">
               <AlertCircle className="w-4 h-4 flex-shrink-0" />
               <span>{error}</span>
             </div>
-            <button
-              onClick={() => setError(null)}
-              className="text-[#b30000] dark:text-[#ffad9b] hover:text-[#17171c] dark:hover:text-white transition-colors"
-              aria-label="Dismiss error"
-            >
+            <button type="button" onClick={() => setError(null)} aria-label="Dismiss error">
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
         )}
 
-        {/* Breadcrumbs & Tablet/Mobile Console Toggle */}
-        <div className="flex items-center justify-between gap-3 mb-3">
-          <div className="flex items-center gap-2 font-mono text-[12px] text-[#616161] dark:text-[#93939f] min-w-0 truncate">
-            <span>Home</span>
+        {/* Breadcrumb */}
+        <div className="flex items-center justify-between gap-3 mb-4">
+          <div className="flex items-center gap-2 font-mono text-[12px] text-[#555562] dark:text-[#a8a8b3] min-w-0 truncate">
+            <button
+              type="button"
+              onClick={() => navigateToNav('kbs')}
+              className="hover:text-[#17171c] dark:hover:text-white"
+            >
+              Home
+            </button>
             <span aria-hidden="true">/</span>
-            <span className="text-[#212121] dark:text-[#d9d9dd] truncate">Knowledge Base</span>
-            {selectedKb && (
+            <button
+              type="button"
+              onClick={() => navigateToNav('kbs')}
+              className="text-[#212121] dark:text-[#d9d9dd] hover:underline truncate"
+            >
+              {activeNav === 'kbs' ? 'Knowledge Bases' : activeNav.toUpperCase()}
+            </button>
+            {activeNav === 'kbs' && kbViewMode === 'detail' && selectedKb && (
               <>
                 <span aria-hidden="true">/</span>
-                <span className="text-[#1863dc] dark:text-[#edfce9] truncate">{selectedKb.display_name}</span>
+                <span className="text-[#1863dc] dark:text-[#edfce9] truncate">
+                  {selectedKb.display_name}
+                </span>
               </>
             )}
           </div>
 
-          <button
-            onClick={() => setMobileChatOpen(true)}
-            className="xl:hidden flex items-center gap-1.5 px-3.5 py-1.5 rounded-[32px] bg-[#17171c] dark:bg-white text-white dark:text-[#17171c] hover:bg-[#003c33] dark:hover:bg-[#edfce9] text-xs font-medium transition-colors flex-shrink-0"
-            title="Open AI Chat"
-          >
-            <Bot className="w-3.5 h-3.5" />
-            <span>AI Chat</span>
-          </button>
-        </div>
-
-        {/* Page Heading */}
-        <div className="flex flex-wrap items-baseline justify-between gap-3 mb-6">
-          <h1 className="font-display text-[32px] font-normal text-[#17171c] dark:text-white leading-[1.15] tracking-[-0.02em]">
-            Upload Knowledge
-          </h1>
-          {selectedKb && (
-            <span className="inline-flex items-center gap-2 rounded-[30px] border border-[#003c33]/20 dark:border-white/15 bg-[#edfce9] dark:bg-[#003c33] px-3 py-1 font-mono text-[11px] tabular-nums text-[#003c33] dark:text-[#edfce9]">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#003c33] dark:bg-[#edfce9]" />
-              <span>{selectedKb.vectors_count} vectors indexed</span>
-            </span>
-          )}
-        </div>
-
-        {/* Drag and drop upload zone */}
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDragging(true);
-          }}
-          onDragLeave={() => setIsDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setIsDragging(false);
-            handleFileUpload(e.dataTransfer.files);
-          }}
-          onClick={() => fileInputRef.current?.click()}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              fileInputRef.current?.click();
-            }
-          }}
-          className={`relative border border-dashed rounded-[16px] p-8 text-center cursor-pointer transition-colors duration-200 mb-8 ${
-            isDragging
-              ? 'border-[#003c33] dark:border-[#edfce9] bg-[#edfce9] dark:bg-[#003c33]/40'
-              : 'border-[#75758a] dark:border-[#3e3e4a] bg-[#eeece7]/45 dark:bg-[#1e1e26]/60 hover:bg-[#eeece7]/80 dark:hover:bg-[#1e1e26] hover:border-[#17171c] dark:hover:border-white/40'
-          }`}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            className="hidden"
-            accept=".pdf,.txt,.md,.docx,.csv,.json"
-            onChange={(e) => handleFileUpload(e.target.files)}
-          />
-
-          <div className="w-11 h-11 rounded-full bg-white dark:bg-[#111115] border border-[#d9d9dd] dark:border-[#2c2c35] flex items-center justify-center mx-auto mb-3 text-[#17171c] dark:text-white">
-            <Upload className="w-4 h-4" />
-          </div>
-
-          <p className="text-sm font-medium text-[#17171c] dark:text-white mb-1">
-            {uploading ? 'Uploading and indexing document...' : 'Click to upload or drag and drop'}
-          </p>
-          <p className="text-xs text-[#616161] dark:text-[#93939f]">
-            PDF, TXT, MD, DOCX, CSV or JSON (max. 100 MB)
-          </p>
-
-          {uploading && (
-            <div className="w-48 h-1 bg-[#d9d9dd] dark:bg-[#2c2c35] rounded-full mx-auto mt-4 overflow-hidden">
-              <div className="w-full h-full bg-[#003c33] dark:bg-[#edfce9] animate-pulse" />
-            </div>
-          )}
-        </div>
-
-        <div className="rounded-[8px] border border-[#d9d9dd] dark:border-[#2c2c35] bg-white dark:bg-[#1b1b22] flex flex-col">
-          <div className="overflow-x-auto">
-            <div className="min-w-[520px]">
-              <div className="grid grid-cols-12 px-4 py-3 font-mono text-[11px] uppercase tracking-[0.03em] text-[#616161] dark:text-[#93939f] border-b border-[#d9d9dd] dark:border-[#2c2c35] bg-[#eeece7]/50 dark:bg-[#222229] sticky top-0 z-10">
-                <div className="col-span-5 flex items-center gap-2">
-                  <span>File Name</span>
-                  {documents.length > 0 && (
-                    <span className="px-2 py-0.5 bg-white dark:bg-[#111115] border border-[#d9d9dd] dark:border-[#2c2c35] text-[#17171c] dark:text-white rounded-[30px] text-[10px] tabular-nums">
-                      {documents.length}
-                    </span>
-                  )}
-                </div>
-                <div className="col-span-2 text-center">Status</div>
-                <div className="col-span-2 text-center">Added</div>
-                <div className="col-span-2 text-right">Size</div>
-                <div className="col-span-1 text-center">Action</div>
-              </div>
-
-              <div className="divide-y divide-[#e5e7eb] dark:divide-[#2c2c35] max-h-64 sm:max-h-72 overflow-y-auto">
-                {loadingDocs ? (
-                  <div className="p-8 text-center text-sm text-[#616161] dark:text-[#93939f] animate-pulse">
-                    Loading documents...
-                  </div>
-                ) : documents.length === 0 ? (
-                  <div className="p-8 text-center text-sm text-[#616161] dark:text-[#93939f]">
-                    No documents uploaded yet. Drag and drop a file above to index chunks into this knowledge base.
-                  </div>
-                ) : (
-                  documents.map((doc, idx) => (
-                    <div
-                      key={`${doc.filename}-${idx}`}
-                      className="grid grid-cols-12 px-4 py-3.5 items-center hover:bg-[#eeece7]/35 dark:hover:bg-white/5 transition-colors text-xs"
-                    >
-                      <div className="col-span-5 flex items-center gap-3 min-w-0">
-                        <div className="p-2 rounded-[4px] bg-[#eeece7] dark:bg-[#111115] border border-[#e5e7eb] dark:border-[#2c2c35] flex-shrink-0">
-                          {getFileIcon(doc.filename)}
-                        </div>
-                        <div className="flex flex-col min-w-0">
-                          <span className="font-medium text-[#17171c] dark:text-white truncate" title={doc.filename}>
-                            {doc.filename}
-                          </span>
-                          {doc.chunks !== undefined && (
-                            <span className="text-[11px] text-[#616161] dark:text-[#93939f] tabular-nums">
-                              {doc.chunks} {doc.chunks === 1 ? 'chunk' : 'chunks'} indexed
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <div className="col-span-2 text-center">
-                        <span
-                          className={`inline-block px-2.5 py-0.5 rounded-[30px] text-[11px] font-medium ${
-                            doc.status === 'Indexed'
-                              ? 'bg-[#edfce9] dark:bg-[#003c33] text-[#003c33] dark:text-[#edfce9] border border-[#003c33]/20 dark:border-white/15'
-                              : 'bg-[#ffad9b]/30 dark:bg-[#ff7759]/20 text-[#17171c] dark:text-[#ffad9b] border border-[#ff7759]'
-                          }`}
-                        >
-                          {doc.status}
-                        </span>
-                      </div>
-                      <div className="col-span-2 text-center text-[#616161] dark:text-[#93939f]">{doc.added}</div>
-                      <div className="col-span-2 text-right text-[#212121] dark:text-[#d9d9dd] font-mono text-[11px] tabular-nums">
-                        {doc.size}
-                      </div>
-                      <div className="col-span-1 text-center">
-                        <button
-                          onClick={() => handleDeleteDocument(doc.filename)}
-                          disabled={deletingDoc === doc.filename}
-                          className="p-1.5 rounded-[4px] text-[#616161] dark:text-[#93939f] hover:text-[#b30000] dark:hover:text-[#ffad9b] hover:bg-[#fff5f5] dark:hover:bg-[#b30000]/15 transition-colors disabled:opacity-50 inline-flex items-center justify-center"
-                          title={`Delete ${doc.filename} and remove chunks`}
-                        >
-                          {deletingDoc === doc.filename ? (
-                            <span className="w-3.5 h-3.5 border-2 border-[#616161] dark:border-[#93939f] border-t-transparent rounded-full animate-spin" />
-                          ) : (
-                            <Trash2 className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Embedded Snippet & Scoped Widget Key */}
-        <div className="mt-8 pt-6 border-t border-[#d9d9dd] dark:border-[#2c2c35]">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <ShieldCheck className="w-4 h-4 text-[#003c33] dark:text-[#edfce9] flex-shrink-0" />
-              <h2 className="font-mono text-xs uppercase tracking-[0.03em] text-[#17171c] dark:text-white">
-                Embed &amp; Scoped Widget Key
-              </h2>
-              {selectedKb && (
-                <button
-                  type="button"
-                  onClick={() => setShowKeysModal(true)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[30px] border border-[#d9d9dd] dark:border-[#2c2c35] bg-[#eeece7] dark:bg-[#1b1b22] hover:border-[#17171c] dark:hover:border-white/50 text-[11px] font-medium text-[#17171c] dark:text-white transition-colors"
-                >
-                  <Key className="w-3 h-3 text-[#003c33] dark:text-[#edfce9]" />
-                  <span>Manage Keys</span>
-                </button>
-              )}
-            </div>
-            <div className="flex items-center gap-1.5 self-start sm:self-auto overflow-x-auto max-w-full">
-              <button
-                onClick={() => setActiveSnippetTab('widget')}
-                className={`px-3 py-1 rounded-[30px] border text-xs font-medium transition-colors whitespace-nowrap ${
-                  activeSnippetTab === 'widget'
-                    ? 'bg-[#17171c] text-white border-[#17171c] dark:bg-white dark:text-[#17171c] dark:border-white'
-                    : 'bg-white dark:bg-[#1b1b22] text-[#212121] dark:text-[#d9d9dd] border-[#d9d9dd] dark:border-[#2c2c35] hover:border-[#17171c] dark:hover:border-white/50'
-                }`}
-              >
-                HTML Widget
-              </button>
-              <button
-                onClick={() => setActiveSnippetTab('curl')}
-                className={`px-3 py-1 rounded-[30px] border text-xs font-medium transition-colors whitespace-nowrap ${
-                  activeSnippetTab === 'curl'
-                    ? 'bg-[#17171c] text-white border-[#17171c] dark:bg-white dark:text-[#17171c] dark:border-white'
-                    : 'bg-white dark:bg-[#1b1b22] text-[#212121] dark:text-[#d9d9dd] border-[#d9d9dd] dark:border-[#2c2c35] hover:border-[#17171c] dark:hover:border-white/50'
-                }`}
-              >
-                cURL
-              </button>
-              <button
-                onClick={() => setActiveSnippetTab('js')}
-                className={`px-3 py-1 rounded-[30px] border text-xs font-medium transition-colors whitespace-nowrap ${
-                  activeSnippetTab === 'js'
-                    ? 'bg-[#17171c] text-white border-[#17171c] dark:bg-white dark:text-[#17171c] dark:border-white'
-                    : 'bg-white dark:bg-[#1b1b22] text-[#212121] dark:text-[#d9d9dd] border-[#d9d9dd] dark:border-[#2c2c35] hover:border-[#17171c] dark:hover:border-white/50'
-                }`}
-              >
-                JavaScript
-              </button>
-            </div>
-          </div>
-
-          <div className="relative rounded-[8px] bg-[#071829] border border-[#071829] dark:border-[#2c2c35] p-4 overflow-hidden">
+          {!isViewingChatTab && (
             <button
-              onClick={() => handleCopySnippet(getActiveSnippet())}
-              className="absolute top-3 right-3 flex items-center gap-1.5 px-3 py-1 rounded-[30px] bg-white/10 hover:bg-white/20 text-white text-[11px] font-medium transition-colors z-10"
-              title="Copy snippet"
+              type="button"
+              onClick={() => setMobileChatOpen(true)}
+              className="xl:hidden flex items-center gap-1.5 px-3.5 py-1.5 rounded-[32px] bg-[#17171c] dark:bg-white text-white dark:text-[#17171c] text-xs font-medium flex-shrink-0"
             >
-              {snippetCopied ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-[#edfce9]" />
-                  <span className="text-[#edfce9]">Copied</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>Copy</span>
-                </>
-              )}
+              <Bot className="w-3.5 h-3.5" />
+              <span>AI Chat</span>
             </button>
-            <pre className="font-mono text-xs text-[#edfce9] overflow-x-auto whitespace-pre pr-24 leading-relaxed">
-              {getActiveSnippet()}
-            </pre>
-          </div>
+          )}
         </div>
+
+        {/* Compact Onboarding Bar once >= 1 KB exists */}
+        {workspace && kbs.length > 0 && (
+          <CompactOnboardingBar
+            progress={workspace.onboarding_progress}
+            onStepAction={(step) => {
+              if (step === 'doc_uploaded' && selectedKb) openKbDetail(selectedKb, 'documents');
+              if (step === 'chat_tested') setMobileChatOpen(true);
+              if (step === 'widget_embedded' && selectedKb) openKbDetail(selectedKb, 'embed');
+            }}
+          />
+        )}
+
+        {/* Main Content Switcher */}
+        {activeNav === 'kbs' ? (
+          loadingKbs && kbs.length === 0 ? (
+            <KBListView
+              kbs={kbs}
+              loading
+              onSelectKb={(kb) => openKbDetail(kb, 'documents')}
+              onOpenCreateModal={openCreateKbModal}
+              onDeleteKb={handleDeleteKb}
+            />
+          ) : kbs.length === 0 ? (
+            <OnboardingCard
+              onCreateKb={openCreateKbModal}
+              onUseSampleDoc={handleUseSampleDocument}
+              usingSample={usingSample}
+            />
+          ) : kbViewMode === 'list' || !selectedKb ? (
+            <KBListView
+              kbs={kbs}
+              onSelectKb={(kb) => openKbDetail(kb, 'documents')}
+              onOpenCreateModal={openCreateKbModal}
+              onDeleteKb={handleDeleteKb}
+            />
+          ) : (
+            <div className="space-y-6">
+              {/* KB Detail Header + Tabs */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3 flex-wrap">
+                  <h1 className="font-display text-[32px] font-normal text-[#17171c] dark:text-white leading-[1.15] tracking-[-0.02em]">
+                    {selectedKb.display_name}
+                  </h1>
+                  <EnvironmentBadge environment={selectedKb.environment} />
+                  <KBStateBadge kb={selectedKb} kbsCount={kbs.length} />
+                </div>
+                <span className="font-mono text-xs text-[#555562] dark:text-[#a8a8b3] tabular-nums">
+                  {selectedKb.chunk_count} chunks
+                </span>
+              </div>
+
+              <>
+                <div className="flex items-center gap-1.5 border-b border-[#d9d9dd] dark:border-[#2c2c35] pb-3 overflow-x-auto">
+                  {(
+                    [
+                      { id: 'documents', label: 'Documents' },
+                      { id: 'chat', label: 'Chat / Test' },
+                      { id: 'embed', label: 'Embed' },
+                      { id: 'settings', label: 'Settings' },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => selectKbTab(tab.id)}
+                      className={`px-3.5 py-1.5 rounded-[30px] border text-xs font-medium transition-colors whitespace-nowrap ${kbTab === tab.id
+                          ? 'bg-[#17171c] text-white border-[#17171c] dark:bg-white dark:text-[#17171c] dark:border-white'
+                          : 'bg-white dark:bg-[#1b1b22] text-[#212121] dark:text-[#d9d9dd] border-[#d9d9dd] dark:border-[#2c2c35]'
+                        }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {kbTab === 'documents' && (
+                  <DocumentsTab
+                    kb={selectedKb}
+                    kbs={kbs}
+                    documents={documents}
+                    loadingDocs={loadingDocs}
+                    uploading={uploading}
+                    uploadState={uploadState}
+                    deletingDocId={deletingDocId}
+                    retryingDocId={retryingDocId}
+                    usingSample={usingSample}
+                    onSelectKb={(kb) => openKbDetail(kb, 'documents')}
+                    onUploadFiles={handleUploadFiles}
+                    onRetryDoc={handleRetryDoc}
+                    onDeleteDoc={handleDeleteDoc}
+                    onUseSampleDoc={handleUseSampleDocument}
+                  />
+                )}
+
+                {kbTab === 'chat' && (
+                  <div className="h-[560px] rounded-[12px] overflow-hidden border border-[#d9d9dd] dark:border-[#2c2c35]">
+                    {renderChatPanel(false)}
+                  </div>
+                )}
+
+                {kbTab === 'embed' && (
+                  <EmbedAndKeysTab
+                    kb={selectedKb}
+                    canEditKb={canEditKb}
+                    userRole={role}
+                    kbsCount={kbs.length}
+                    widgetKeys={widgetKeys}
+                    urls={workspaceUrls}
+                    onCreateKey={async (payload) => {
+                      const res = await widgetKeyApi.create(selectedKb.id, payload);
+                      await Promise.all([fetchWidgetKeys(selectedKb.id), refreshWorkspace()]);
+                      return res.data;
+                    }}
+                    onUpdateKey={async (keyId, payload) => {
+                      await widgetKeyApi.update(keyId, payload);
+                      await fetchWidgetKeys(selectedKb.id);
+                    }}
+                    onRotateKey={async (keyId, graceHours) => {
+                      const res = await widgetKeyApi.rotate(keyId, graceHours);
+                      await fetchWidgetKeys(selectedKb.id);
+                      return res.data;
+                    }}
+                    onRevokeKey={async (keyId) => {
+                      await widgetKeyApi.revoke(selectedKb.id, keyId);
+                      await fetchWidgetKeys(selectedKb.id);
+                    }}
+                    onDeleteKey={async (keyId) => {
+                      await widgetKeyApi.delete(keyId);
+                      await fetchWidgetKeys(selectedKb.id);
+                    }}
+                  />
+                )}
+
+                {kbTab === 'settings' && (
+                  <KBSettingsTab
+                    key={selectedKb.id}
+                    kb={selectedKb}
+                    canEditKb={canEditKb}
+                    userRole={role}
+                    onUpdateKb={async (payload) => {
+                      const res = await kbApi.update(selectedKb.id, payload);
+                      const updated = res.data;
+                      setKbs((prev) =>
+                        prev.map((k) => (k.id === updated.id ? { ...k, ...updated } : k))
+                      );
+                      setSelectedKb((prev) =>
+                        prev && prev.id === updated.id ? { ...prev, ...updated } : updated
+                      );
+                    }}
+                    onPromoteToLive={async (targetName) => {
+                      const res = await kbApi.promote(selectedKb.id, { target_name: targetName });
+                      await Promise.all([fetchKbs(res.data.id), refreshWorkspace()]);
+                      openKbDetail(res.data, 'documents');
+                    }}
+                    onDeleteKb={() => handleDeleteKb(selectedKb)}
+                  />
+                )}
+              </>
+            </div>
+          )
+        ) : activeNav !== 'activity' && !workspace ? (
+          <div className="p-8 text-sm text-[#555562] animate-pulse">Loading workspace...</div>
+        ) : activeNav === 'usage' && workspace ? (
+          <UsageView workspace={workspace} />
+        ) : activeNav === 'members' && workspace ? (
+          isOwnerOrAdmin ? (
+            <MembersView
+              workspace={workspace}
+              currentUserEmail={user?.email}
+              membersData={membersData}
+              loadingMembers={loadingMembers}
+              onAddMember={async (payload) => {
+                const res = await workspaceApi.addMember(payload);
+                await fetchMembers();
+                return res.data;
+              }}
+              onUpdateMemberRole={async (memberId, nextRole) => {
+                await workspaceApi.updateMemberRole(memberId, nextRole);
+                await fetchMembers();
+              }}
+              onRemoveMember={async (memberId) => {
+                await workspaceApi.removeMember(memberId);
+                await fetchMembers();
+              }}
+              onCreateInvite={async (payload) => {
+                const res = await workspaceApi.createInvite(payload);
+                await fetchMembers();
+                return res.data;
+              }}
+              onRevokeInvite={async (inviteId) => {
+                await workspaceApi.revokeInvite(inviteId);
+                await fetchMembers();
+              }}
+            />
+          ) : (
+            <div role="alert" className="p-4 rounded-[8px] bg-[#fff5f5] dark:bg-[#b30000]/15 border border-[#b30000]/40 text-xs text-[#b30000] dark:text-[#ffad9b]">
+              Only workspace owners and admins can manage members.
+            </div>
+          )
+        ) : activeNav === 'api' && workspace ? (
+          <ApiWebhooksView workspace={workspace} allKeys={allWorkspaceKeys} />
+        ) : activeNav === 'activity' ? (
+          isOwnerOrAdmin ? (
+            <ActivityView events={activityEvents} feedback={feedbackItems} />
+          ) : (
+            <div role="alert" className="p-4 rounded-[8px] bg-[#fff5f5] dark:bg-[#b30000]/15 border border-[#b30000]/40 text-xs text-[#b30000] dark:text-[#ffad9b]">
+              Only workspace owners and admins can view activity logs.
+            </div>
+          )
+        ) : activeNav === 'support' && workspace ? (
+          <SupportView workspace={workspace} kbs={kbs} />
+        ) : activeNav === 'settings' && workspace ? (
+          <SettingsView
+            workspace={workspace}
+            canEditWorkspace={isOwnerOrAdmin}
+            onUpdateWorkspaceName={async (name) => {
+              const res = await workspaceApi.update({ workspace_name: name });
+              setWorkspace(res.data);
+            }}
+          />
+        ) : null}
       </section>
 
-      {/* Mobile Chat Overlay Backdrop */}
-      {mobileChatOpen && (
+      {/* Mobile Chat Backdrop */}
+      {!isViewingChatTab && mobileChatOpen && (
         <div
           className="fixed inset-0 z-40 bg-black/50 backdrop-blur-[1px] xl:hidden"
           onClick={() => setMobileChatOpen(false)}
@@ -1004,429 +1260,25 @@ console.log(data.answer);`;
       )}
 
       {/* ================================================================= */}
-      {/* 3. RIGHT PANEL: AGENT CONSOLE (Near-Black + Deep Green Header)    */}
+      {/* 3. RIGHT PANEL: LIVE AGENT CONSOLE (hidden when Chat tab is open) */}
       {/* ================================================================= */}
-      <section
-        className={`fixed inset-y-0 right-0 z-50 w-full sm:w-96 xl:w-[400px] flex-shrink-0 bg-[#17171c] dark:bg-[#111115] text-white flex flex-col justify-between border-l border-[#17171c] dark:border-[#2c2c35] transition-transform duration-300 ease-in-out xl:static xl:translate-x-0 ${
-          mobileChatOpen ? 'translate-x-0' : 'translate-x-full xl:translate-x-0'
-        }`}
-      >
-        {/* Console Header (Deep Enterprise Green) */}
-        <div className="px-4 py-3.5 bg-[#003c33] border-b border-white/10 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-[8px] bg-white/15 border border-white/15 flex items-center justify-center text-[#edfce9]">
-              <Bot className="w-4 h-4" />
-            </div>
-            <div>
-              <h2 className="text-sm font-medium text-white">AI Assistant</h2>
-              <div className="flex items-center gap-1.5 text-[11px] text-[#edfce9]">
-                <span className="w-1.5 h-1.5 rounded-full bg-[#edfce9]" />
-                <span>RAG Active</span>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={() =>
-                setChatMessages([
-                  {
-                    id: String(Date.now()),
-                    role: 'bot',
-                    content: 'Chat refreshed. How can I help you with your documents?',
-                    timestamp: 'Just now',
-                  },
-                ])
-              }
-              className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-white transition-colors"
-              title="New Chat"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={() => setMobileChatOpen(false)}
-              className="xl:hidden w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-white transition-colors"
-              title="Close Chat"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-
-        {/* Message Feed */}
-        <div className="flex-1 p-4 overflow-y-auto space-y-4 console-scroll">
-          {chatMessages.map((msg) => {
-            if (msg.role === 'user') {
-              return (
-                <div key={msg.id} className="flex flex-col items-end">
-                  <div className="flex items-start gap-2 max-w-[86%]">
-                    <div className="bg-[#003c33] border border-white/15 text-white px-3.5 py-2.5 rounded-[16px] rounded-tr-[4px] text-xs leading-relaxed break-words">
-                      {msg.content}
-                    </div>
-                    <div className="w-6 h-6 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white text-[10px] font-medium flex-shrink-0 mt-0.5">
-                      {user?.email ? user.email.charAt(0).toUpperCase() : 'U'}
-                    </div>
-                  </div>
-                  <span className="text-[10px] text-[#93939f] mt-1 mr-8">{msg.timestamp}</span>
-                </div>
-              );
-            }
-
-            if (msg.role === 'system') {
-              return (
-                <div key={msg.id} className="flex justify-center">
-                  <div className="max-w-[90%] rounded-[8px] border border-[#ff7759]/50 bg-[#ff7759]/10 px-3 py-2 text-xs text-[#ffad9b] text-center">
-                    {msg.content}
-                  </div>
-                </div>
-              );
-            }
-
-            return (
-              <div key={msg.id} className="flex flex-col items-start">
-                <div className="flex items-start gap-2.5 max-w-[92%]">
-                  <div className="w-6 h-6 rounded-[6px] bg-[#003c33] border border-white/15 flex items-center justify-center text-[#edfce9] flex-shrink-0 mt-0.5">
-                    <Bot className="w-3.5 h-3.5" />
-                  </div>
-                  <div className="bg-[#222229] border border-white/10 p-3.5 rounded-[16px] rounded-tl-[4px] text-xs text-[#f2f2f2] leading-relaxed space-y-2.5">
-                    <div className="whitespace-pre-wrap">{msg.content}</div>
-
-                    {msg.sources && msg.sources.length > 0 && (
-                      <div className="pt-2.5 border-t border-white/10">
-                        <button
-                          onClick={() =>
-                            setExpandedSources((prev) => ({
-                              ...prev,
-                              [msg.id]: !prev[msg.id],
-                            }))
-                          }
-                          className="text-[11px] text-[#ffad9b] hover:text-[#ff7759] flex items-center gap-1 font-medium transition-colors"
-                        >
-                          <span>{msg.sources.length} Sources cited</span>
-                          <ChevronDown
-                            className={`w-3 h-3 transition-transform ${
-                              expandedSources[msg.id] ? 'rotate-180' : ''
-                            }`}
-                          />
-                        </button>
-
-                        {expandedSources[msg.id] && (
-                          <div className="mt-2 space-y-1.5">
-                            {msg.sources.map((src, idx) => (
-                              <div
-                                key={idx}
-                                className="flex items-center justify-between gap-2 p-2 rounded-[4px] bg-[#111115] border border-white/10 text-[11px]"
-                              >
-                                <span className="text-white font-medium truncate">
-                                  {src.file}
-                                </span>
-                                <span className="font-mono text-[10px] tabular-nums px-1.5 py-0.5 rounded-[4px] bg-[#ff7759]/15 text-[#ffad9b] border border-[#ff7759]/30 flex-shrink-0">
-                                  {Math.round(src.relevance_score * 100)}%
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-                <span className="text-[10px] text-[#93939f] mt-1 ml-9">{msg.timestamp}</span>
-              </div>
-            );
-          })}
-
-          {sendingChat && (
-            <div className="flex items-center gap-2 text-xs text-[#edfce9] pl-8">
-              <span className="w-2 h-2 rounded-full bg-[#ff7759] animate-ping" />
-              <span>Retrieving grounded context...</span>
-            </div>
-          )}
-          <div ref={messagesEndRef} />
-        </div>
-
-        {/* Bottom Input Area */}
-        <div className="p-4 border-t border-white/10 bg-[#17171c] dark:bg-[#111115]">
-          {(voice.isListening || voice.error) && (
-            <div
-              role="status"
-              aria-live="polite"
-              className={`mb-2.5 flex items-center gap-2 rounded-[8px] px-3 py-1.5 text-[11px] ${
-                voice.error
-                  ? 'border border-[#ff7759]/50 bg-[#ff7759]/10 text-[#ffad9b]'
-                  : 'border border-[#003c33] bg-[#003c33]/40 text-[#edfce9]'
-              }`}
-            >
-              {voice.isListening && (
-                <span className="h-2 w-2 rounded-full bg-[#ff7759] animate-pulse flex-shrink-0" />
-              )}
-              <span>{voice.error || 'Listening... Speak your question'}</span>
-            </div>
-          )}
-          <form onSubmit={handleSendMessage} className="flex items-end gap-2">
-            <textarea
-              ref={chatInputRef}
-              rows={1}
-              value={inputQuery}
-              onChange={(e) => {
-                if (voice.isListening) {
-                  voice.stopListening();
-                }
-                if (voice.error) {
-                  voice.clearError();
-                }
-                setInputQuery(e.target.value);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSendMessage();
-                }
-              }}
-              placeholder="Ask a question about your documents..."
-              className="flex-1 resize-none bg-[#222229] border border-white/15 focus:border-[#9b60aa] rounded-[20px] py-2.5 px-4 text-xs text-white placeholder-[#93939f] focus:outline-none transition-colors min-h-[38px] max-h-28 overflow-y-auto leading-relaxed"
-            />
-            <button
-              type="button"
-              onClick={voice.toggleListening}
-              disabled={sendingChat}
-              aria-label={voice.isListening ? 'Stop voice input' : 'Start voice input'}
-              aria-pressed={voice.isListening}
-              title={
-                voice.isListening
-                  ? 'Stop listening'
-                  : voice.isSupported
-                  ? 'Speak your question'
-                  : 'Voice input is not supported in this browser'
-              }
-              className={`w-9 h-9 rounded-full flex items-center justify-center flex-shrink-0 transition-colors disabled:opacity-40 ${
-                voice.isListening
-                  ? 'bg-[#ff7759] text-white ring-2 ring-[#ff7759]/40 animate-pulse'
-                  : 'bg-[#222229] border border-white/15 text-[#93939f] hover:text-white hover:border-white/40'
-              } ${!voice.isSupported ? 'opacity-60' : ''}`}
-            >
-              {voice.isListening ? (
-                <Square className="w-3.5 h-3.5 fill-current" />
-              ) : (
-                <Mic className="w-3.5 h-3.5" />
-              )}
-            </button>
-            <button
-              type="submit"
-              disabled={!inputQuery.trim() || sendingChat}
-              className="w-9 h-9 rounded-full bg-white hover:bg-[#edfce9] disabled:opacity-40 text-[#17171c] flex items-center justify-center flex-shrink-0 transition-colors"
-              aria-label="Send query"
-            >
-              <Send className="w-3.5 h-3.5" />
-            </button>
-          </form>
-          <p className="text-[10px] text-[#93939f] text-center mt-2">
-            Answers are grounded in indexed documents. Verify critical details.
-          </p>
-        </div>
-      </section>
-
-      {/* ================================================================= */}
-      {/* 4. MODALS: ADD KNOWLEDGE BASE                                     */}
-      {/* ================================================================= */}
-      {showNewKbModal && (
-        <div className="fixed inset-0 z-50 bg-black/50 dark:bg-black/70 backdrop-blur-[1px] flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] rounded-[22px] p-6 sm:p-7 shadow-[0_24px_48px_rgba(0,0,0,0.18)]">
-            <div className="flex items-center justify-between mb-5">
-              <h2 className="font-display text-2xl font-normal tracking-[-0.01em] text-[#17171c] dark:text-white">
-                Create Knowledge Base
-              </h2>
-              <button
-                onClick={() => setShowNewKbModal(false)}
-                className="p-1 rounded-full text-[#616161] dark:text-[#93939f] hover:text-[#17171c] dark:hover:text-white hover:bg-[#eeece7] dark:hover:bg-white/10 transition-colors"
-                aria-label="Close modal"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleCreateKb} className="space-y-4">
-              <div>
-                <label className="block font-mono text-[11px] uppercase tracking-[0.03em] text-[#212121] dark:text-[#d9d9dd] mb-1.5">
-                  Knowledge Base Name
-                </label>
-                <input
-                  type="text"
-                  value={newKbName}
-                  onChange={(e) => setNewKbName(e.target.value)}
-                  placeholder="e.g. Support Documentation"
-                  required
-                  className="w-full bg-white dark:bg-[#111115] border border-[#d9d9dd] dark:border-[#2c2c35] focus:border-[#9b60aa] rounded-[4px] px-3.5 py-2.5 text-sm text-[#212121] dark:text-white placeholder-[#616161] dark:placeholder-[#93939f] focus:outline-none"
-                />
-                <p className="text-[11px] text-[#616161] dark:text-[#93939f] mt-1.5">
-                  Letters, numbers, underscores, dashes, and spaces only (max 64 chars).
-                </p>
-              </div>
-
-              <div className="flex items-center justify-end gap-2.5 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowNewKbModal(false)}
-                  className="px-4 py-2 rounded-[30px] border border-[#d9d9dd] dark:border-[#2c2c35] text-xs font-medium text-[#212121] dark:text-[#d9d9dd] hover:border-[#17171c] dark:hover:border-white/50 transition-colors"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={creatingKb || !newKbName.trim()}
-                  className="px-5 py-2 rounded-[32px] text-xs font-medium bg-[#17171c] dark:bg-white hover:bg-[#003c33] dark:hover:bg-[#edfce9] disabled:opacity-40 text-white dark:text-[#17171c] transition-colors"
-                >
-                  {creatingKb ? 'Creating...' : 'Create Knowledge Base'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {!isViewingChatTab && (
+        <section
+          className={`fixed inset-y-0 right-0 z-50 w-full sm:w-96 xl:w-[400px] flex-shrink-0 border-l border-[#d9d9dd] dark:border-[#2c2c35] transition-transform duration-300 ease-in-out xl:static xl:z-auto xl:translate-x-0 ${mobileChatOpen ? 'translate-x-0' : 'translate-x-full xl:translate-x-0'
+            }`}
+        >
+          {renderChatPanel(true)}
+        </section>
       )}
 
-      {/* ================================================================= */}
-      {/* 5. MODALS: WIDGET KEYS & SETTINGS                                 */}
-      {/* ================================================================= */}
-      {showKeysModal && (
-        <div className="fixed inset-0 z-50 bg-black/50 dark:bg-black/70 backdrop-blur-[1px] flex items-center justify-center p-4">
-          <div className="w-full max-w-2xl bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] rounded-[22px] p-6 sm:p-7 shadow-[0_24px_48px_rgba(0,0,0,0.18)] max-h-[85vh] overflow-y-auto">
-            <div className="flex items-center justify-between mb-5 pb-3.5 border-b border-[#d9d9dd] dark:border-[#2c2c35]">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Key className="w-5 h-5 text-[#003c33] dark:text-[#edfce9] flex-shrink-0" />
-                <div className="min-w-0">
-                  <h2 className="font-display text-2xl font-normal tracking-[-0.01em] text-[#17171c] dark:text-white">
-                    Widget Keys &amp; Permissions
-                  </h2>
-                  {selectedKb && (
-                    <p className="text-xs text-[#616161] dark:text-[#93939f] truncate">
-                      Project: <span className="font-medium text-[#17171c] dark:text-white">{selectedKb.display_name}</span>
-                    </p>
-                  )}
-                </div>
-              </div>
-              <button
-                onClick={() => setShowKeysModal(false)}
-                className="p-1 rounded-full text-[#616161] dark:text-[#93939f] hover:text-[#17171c] dark:hover:text-white hover:bg-[#eeece7] dark:hover:bg-white/10 transition-colors"
-                aria-label="Close modal"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* Created Key Banner */}
-            {createdRawKey && (
-              <div className="mb-5 p-4 rounded-[8px] bg-[#edfce9] dark:bg-[#003c33] border border-[#003c33]/25 dark:border-white/15 text-xs space-y-2.5">
-                <p className="font-medium text-[#003c33] dark:text-[#edfce9] flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4" />
-                  <span>Key Generated Successfully</span>
-                </p>
-                <p className="text-[#212121] dark:text-white/90">
-                  Copy this key now. For your security, it will not be displayed again:
-                </p>
-                <div className="flex items-center justify-between gap-2 bg-[#071829] px-3 py-2.5 rounded-[4px] font-mono text-[#edfce9]">
-                  <span className="truncate">{createdRawKey.raw_key}</span>
-                  <button
-                    onClick={() => handleCopyRawKey(createdRawKey.raw_key)}
-                    className="text-white/80 hover:text-white transition-colors flex-shrink-0"
-                    title="Copy key"
-                  >
-                    {copiedKey ? <Check className="w-4 h-4 text-[#edfce9]" /> : <Copy className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Create new key form */}
-            <form onSubmit={handleCreateWidgetKey} className="space-y-4 mb-6 p-4 rounded-[8px] bg-[#eeece7] dark:bg-[#111115] border border-[#d9d9dd] dark:border-[#2c2c35]">
-              <h3 className="font-mono text-[11px] uppercase tracking-[0.04em] text-[#17171c] dark:text-white">
-                Generate New Widget Key
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-medium text-[#212121] dark:text-[#d9d9dd] mb-1">
-                    Key Label
-                  </label>
-                  <input
-                    type="text"
-                    value={newKeyLabel}
-                    onChange={(e) => setNewKeyLabel(e.target.value)}
-                    placeholder="e.g. Website Widget"
-                    className="w-full bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] focus:border-[#9b60aa] rounded-[4px] px-3 py-2 text-xs text-[#212121] dark:text-white placeholder-[#616161] dark:placeholder-[#93939f] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-[#212121] dark:text-[#d9d9dd] mb-1">
-                    Allowed Origins (optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={newKeyOrigins}
-                    onChange={(e) => setNewKeyOrigins(e.target.value)}
-                    placeholder="https://example.com"
-                    className="w-full bg-white dark:bg-[#1b1b22] border border-[#d9d9dd] dark:border-[#2c2c35] focus:border-[#9b60aa] rounded-[4px] px-3 py-2 text-xs text-[#212121] dark:text-white placeholder-[#616161] dark:placeholder-[#93939f] focus:outline-none"
-                  />
-                </div>
-              </div>
-              <button
-                type="submit"
-                disabled={!selectedKb}
-                className="px-4 py-2 rounded-[32px] text-xs font-medium bg-[#17171c] dark:bg-white hover:bg-[#003c33] dark:hover:bg-[#edfce9] disabled:opacity-40 text-white dark:text-[#17171c] transition-colors"
-              >
-                Create Key for {selectedKb?.display_name || 'KB'}
-              </button>
-            </form>
-
-            {/* Keys Table */}
-            <div>
-              <h3 className="font-mono text-[11px] uppercase tracking-[0.04em] text-[#616161] dark:text-[#93939f] mb-2.5">
-                Existing Keys
-              </h3>
-              <div className="divide-y divide-[#e5e7eb] dark:divide-[#2c2c35] rounded-[8px] border border-[#d9d9dd] dark:border-[#2c2c35] bg-white dark:bg-[#111115]">
-                {widgetKeys.length === 0 ? (
-                  <p className="p-4 text-xs text-[#616161] dark:text-[#93939f]">No keys generated for this KB yet.</p>
-                ) : (
-                  widgetKeys.map((k) => (
-                    <div
-                      key={k.id}
-                      className="flex items-center justify-between p-3.5 text-xs"
-                    >
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-[#17171c] dark:text-white font-medium">
-                            wk_{k.key_prefix}...
-                          </span>
-                          {k.label && <span className="text-[#212121] dark:text-[#d9d9dd]">({k.label})</span>}
-                          {k.revoked_at ? (
-                            <span className="px-2 py-0.5 rounded-[30px] text-[10px] font-medium bg-[#fff5f5] dark:bg-[#b30000]/20 text-[#b30000] dark:text-[#ffad9b] border border-[#b30000]/30 dark:border-[#ff7759]/40">
-                              Revoked
-                            </span>
-                          ) : (
-                            <span className="px-2 py-0.5 rounded-[30px] text-[10px] font-medium bg-[#edfce9] dark:bg-[#003c33] text-[#003c33] dark:text-[#edfce9] border border-[#003c33]/20 dark:border-white/15">
-                              Active
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[11px] text-[#616161] dark:text-[#93939f] mt-0.5">
-                          Created {new Date(k.created_at).toLocaleDateString()} · Chat-Only
-                        </p>
-                      </div>
-
-                      {!k.revoked_at && (
-                        <button
-                          onClick={() => handleRevokeKey(k.id)}
-                          className="px-3 py-1 rounded-[30px] border border-[#b30000]/30 dark:border-[#ff7759]/40 text-[#b30000] dark:text-[#ffad9b] hover:bg-[#fff5f5] dark:hover:bg-[#b30000]/20 text-xs font-medium transition-colors"
-                        >
-                          Revoke
-                        </button>
-                      )}
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Create Knowledge Base Modal */}
+      <CreateKbModal
+        open={showNewKbModal}
+        creating={creatingKb}
+        error={error}
+        onClose={() => setShowNewKbModal(false)}
+        onCreate={handleCreateKb}
+      />
     </div>
   );
 };

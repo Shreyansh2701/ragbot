@@ -1,4 +1,4 @@
-"""Chat request and response schemas."""
+"""Chat and feedback request/response schemas."""
 
 from __future__ import annotations
 
@@ -21,10 +21,12 @@ class ChatRequest(BaseModel):
 
 
 class SourceInfo(BaseModel):
+    chunk_id: Optional[str] = None
     file: str
     type: str
     location: dict
     relevance_score: float
+    excerpt: Optional[str] = None
 
 
 class ChatResponse(BaseModel):
@@ -32,3 +34,20 @@ class ChatResponse(BaseModel):
     sources: List[SourceInfo]
     query: str
     kb_id: Optional[str] = None
+    trace_id: Optional[str] = None
+    grounded: bool = True
+
+
+class FeedbackRequest(BaseModel):
+    trace_id: str = Field(..., min_length=1, max_length=64)
+    rating: Literal["up", "down"]
+    reason_code: Optional[Literal["wrong", "incomplete", "not_grounded", "other"]] = None
+    comment: Optional[str] = Field(None, max_length=1000)
+
+
+class FeedbackResponse(BaseModel):
+    id: str
+    trace_id: str
+    rating: Literal["up", "down"]
+    reason_code: Optional[str] = None
+    status: str = "recorded"

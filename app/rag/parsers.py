@@ -39,6 +39,12 @@ def parse_csv(file_path: str, chunk_size: int = 5) -> List[Dict[str, Any]]:
 
     logger.info(f"Parsing CSV: {file_path}")
     df = pd.read_csv(file_path)
+    df = df.drop(columns=[
+        "Substitute_List", "Storage_Conditions", "Product_Introduction",
+        "Benefits", "How_It_Works", "Chemical_Class", "Habit_Forming",
+        "Therapeutic_Class", "Action_Class", "Marketer",
+        "Scraped_At", "Page_Title",
+    ], errors="ignore")
     source_name = Path(file_path).name
     chunks = []
     
@@ -85,7 +91,7 @@ def parse_pdf(file_path: str, chunk_size: int = 200) -> List[Dict[str, Any]]:
     """
     Parse a PDF file into line-preserving text chunks.
 
-    Supports `pdfplumber`, `PyPDF2`, or `pypdf` depending on which is available.
+    Supports `pdfplumber` or `pypdf` depending on which is available.
     Text is extracted page-by-page and grouped by lines up to `chunk_size` words
     so headings, bullet items, and section boundaries remain intact.
 
@@ -108,24 +114,19 @@ def parse_pdf(file_path: str, chunk_size: int = 200) -> List[Dict[str, Any]]:
             if txt.strip():
                 pages_text.append((idx, txt))
 
-    # Attempt pdfplumber first, then PyPDF2 / pypdf
+    # Attempt pdfplumber first, then pypdf
     try:
         import pdfplumber
         with pdfplumber.open(file_path) as pdf:
             _collect_pages(pdf.pages)
     except ImportError:
-        pdf_reader_cls = None
-        for mod_name in ("PyPDF2", "pypdf"):
-            try:
-                pdf_reader_cls = __import__(mod_name, fromlist=["PdfReader"]).PdfReader
-                break
-            except ImportError:
-                continue
-        if pdf_reader_cls is None:
+        try:
+            from pypdf import PdfReader
+        except ImportError as exc:
             raise ImportError(
                 "No supported PDF library found. Please install 'pdfplumber' or 'pypdf'."
-            )
-        _collect_pages(pdf_reader_cls(file_path).pages)
+            ) from exc
+        _collect_pages(PdfReader(file_path).pages)
 
     def _emit_pdf_chunk(page_num: int, chunk_lines: List[str]) -> None:
         nonlocal chunk_index

@@ -7,7 +7,7 @@ Can be used programmatically, via REST API, or via the CLI.
 
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from app.core.config import settings
 from app.rag.embeddings import embed_texts
@@ -31,11 +31,18 @@ class IngestionError(ValueError):
     """
 
 
-def _embed_in_batches(texts: List[str], batch_size: int = EMBED_BATCH_SIZE) -> List[Any]:
+def _embed_in_batches(
+    texts: List[str],
+    batch_size: int = EMBED_BATCH_SIZE,
+    on_batch_progress: Optional[Callable[[int, int], None]] = None,
+) -> List[Any]:
     """Embed texts in batches to avoid memory / request-size / rate limits."""
     embeddings: List[Any] = []
-    for i in range(0, len(texts), batch_size):
+    total = len(texts)
+    for i in range(0, total, batch_size):
         embeddings.extend(embed_texts(texts[i : i + batch_size]))
+        if on_batch_progress and total > 0:
+            on_batch_progress(min(i + batch_size, total), total)
     return embeddings
 
 
@@ -43,6 +50,7 @@ def ingest_file(
     file_path: str,
     collection_name: Optional[str] = None,
     source_name: Optional[str] = None,
+    progress_callback: Optional[Callable[[str, int], None]] = None,
 ) -> Dict[str, Any]:
     """
     Ingest a single file into the vector store.
@@ -54,12 +62,16 @@ def ingest_file(
         collection_name: Optional target collection/knowledge base name.
         source_name: Optional display name stored as the chunk source
             (use the original filename when file_path is a temp file).
+        progress_callback: Optional callback invoked as (stage, progress_pct).
 
     Returns:
         Summary dict with ingestion results including target collection.
     """
     display_name = source_name or Path(file_path).name
     logger.info("Starting ingestion of '%s' into collection '%s'", display_name, collection_name)
+
+    if progress_callback:
+        progress_callback("parsing", 38)
 
     # Parse first, so a file that fails to parse never creates an empty collection
     chunks = parse_file(file_path)
@@ -73,23 +85,43 @@ def ingest_file(
             "collection": collection_name or settings.QDRANT_COLLECTION,
         }
 
+    if progress_callback:
+        progress_callback("chunking", 48)
+
     # Label chunks with the real filename instead of the temp path.
     # NOTE: adjust the key/location to match the chunk structure parse_file returns.
-    for chunk in chunks:
-        chunk.setdefault("metadata", {})["source"] = display_name
-        chunk["metadata"]["source_file"] = display_name
+    for idx, chunk in enumerate(chunks):
+        meta = chunk.setdefault("metadata", {})
+        meta["source"] = display_name
+        meta["source_file"] = display_name
+        meta.setdefault("chunk_index", idx)
 
     target = ensure_collection(collection_name)
 
-    # Generate embeddings for all chunk texts (batched)
+    if progress_callback:
+        progress_callback("embedding", 50)
+
+    # Generate embeddings for all chunk texts (batched with granular percentage progress)
     texts = [chunk["text"] for chunk in chunks]
-    embeddings = _embed_in_batches(texts)
+
+    def _batch_cb(done: int, total: int) -> None:
+        if progress_callback and total > 0:
+            pct = 50 + int((done / total) * 42)  # 50% -> 92%
+            progress_callback("embedding", min(92, pct))
+
+    embeddings = _embed_in_batches(texts, on_batch_progress=_batch_cb)
+
+    if progress_callback:
+        progress_callback("embedding", 95)
 
     # Upsert into Qdrant target collection
     count = upsert_chunks(chunks, embeddings, collection_name=target)
 
     if count > 0:
         invalidate_kb_cache(target)
+
+    if progress_callback:
+        progress_callback("indexed", 100)
 
     result = {
         "file": display_name,

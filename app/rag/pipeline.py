@@ -16,7 +16,7 @@ from app.rag.vector_store import (
     _find_fuzzy_keyword_matches,
     search,
 )
-from app.services.cache import get_cached_answer, set_cached_answer
+from app.services.cache import _INTENT_GROUPS, get_cached_answer, set_cached_answer
 
 if TYPE_CHECKING:
     from groq import Groq
@@ -55,8 +55,9 @@ _QUERY_REWRITE_PROMPT = """Rewrite the user's latest question into a standalone 
 
 RULES:
 1. If the latest question uses pronouns or implicit references (e.g., "this", "it", "that", "they", "how can I buy this", "what is the price", "side effects?"), resolve them using the exact product, medication, or topic from the conversation history.
-2. If the latest question already names a specific product or topic, keep ONLY that new subject and do NOT mix in older topics.
-3. Output ONLY the standalone search query as a single concise line with no quotes or explanation."""
+2. If the latest question already names a specific product or topic, return it verbatim (do NOT paraphrase, expand, or add words like "online", "options", or "tablet").
+3. When resolving a pronoun or missing subject, keep the user's exact wording and ONLY replace the pronoun or append the subject name — do NOT paraphrase or invent extra descriptive words.
+4. Output ONLY the standalone search query as a single concise line with no quotes or explanation."""
 
 _MAX_HISTORY_MESSAGES = 6
 _MAX_HISTORY_MSG_CHARS = 500
@@ -64,6 +65,99 @@ _ANAPHORIC_RE = re.compile(
     r"\b(this|it|that|these|those|them|they|its|their|same|one)\b",
     re.I,
 )
+_NON_ENTITY_QUERY_WORDS = (
+    COMMON_QUERY_STOP_WORDS
+    | set().union(*_INTENT_GROUPS.values())
+    | {
+        "want", "need", "give", "show", "tell", "know", "get", "find", "help",
+        "please", "pls", "check", "much", "many", "long", "often", "more",
+        "else", "also", "again", "another", "other", "option", "options",
+        "online", "yes", "no", "ok", "okay", "thank", "thanks", "sure",
+        "me", "my", "you", "your", "us", "our", "we", "him", "her",
+        "mg", "ml", "mcg", "gm", "kg", "tab", "tablet", "tablets",
+        "cap", "capsule", "capsules", "syrup", "drop", "drops",
+    }
+)
+
+
+def _is_standalone_query(query: str) -> bool:
+    """
+    Return True when a query has no unresolved pronouns and already names a
+    non-intent subject/entity, so calling the LLM rewriter is unnecessary
+    (and would paraphrase wording, hurting semantic cache hit rates).
+    """
+    if _ANAPHORIC_RE.search(query):
+        return False
+    tokens = re.findall(r"[a-zA-Z]+", query.lower())
+    return any(len(tok) >= 2 and tok not in _NON_ENTITY_QUERY_WORDS for tok in tokens)
+
+
+_GREET_PREFIX = r"(?:h+i+|h+e+y+|h+e+l+o+|h+e+l+l+o+|h+o+l+a+|y+o+|namaste|good\s+(?:morning|afternoon|evening))"
+_ADDRESSEE_SUFFIX = r"(?:\s+(?:there|bot|assistant|ai|friend|team))?"
+
+_SMALLTALK_PATTERNS: List[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            rf"^(?:{_GREET_PREFIX}\s+)?(?:how\s+(?:are|r)\s+(?:you|u)(?:\s+(?:doing|today))?|hows?\s+it\s+going|whats?\s+up|sup){_ADDRESSEE_SUFFIX}$"
+        ),
+        "I'm doing great, thanks for asking! How can I help you today?",
+    ),
+    (
+        re.compile(rf"^good\s+morning{_ADDRESSEE_SUFFIX}$"),
+        "Good morning! How can I help you today?",
+    ),
+    (
+        re.compile(rf"^good\s+afternoon{_ADDRESSEE_SUFFIX}$"),
+        "Good afternoon! How can I help you today?",
+    ),
+    (
+        re.compile(rf"^good\s+evening{_ADDRESSEE_SUFFIX}$"),
+        "Good evening! How can I help you today?",
+    ),
+    (
+        re.compile(
+            rf"^(?:b+y+e+|good\s*bye|good\s*night|gn|see\s+(?:you|ya)(?:\s+later)?|cya|take\s+care){_ADDRESSEE_SUFFIX}$"
+        ),
+        "Goodbye! Feel free to reach out anytime if you have more questions.",
+    ),
+    (
+        re.compile(rf"^{_GREET_PREFIX}{_ADDRESSEE_SUFFIX}$"),
+        "Hi! How can I help you today?",
+    ),
+    (
+        re.compile(
+            rf"^(?:thanks?|thank\s+you|thx|ty|tysm|thanks\s+a\s+lot|thank\s+you\s+so\s+much|appreciate\s+it){_ADDRESSEE_SUFFIX}$"
+        ),
+        "You're welcome! Let me know if there's anything else I can help you with.",
+    ),
+    (
+        re.compile(
+            rf"^(?:who\s+are\s+you|what\s+are\s+you|whats?\s+your\s+name|what\s+is\s+your\s+name|what\s+can\s+you\s+do|help|help\s+me){_ADDRESSEE_SUFFIX}$"
+        ),
+        "I'm your AI assistant. Ask me any question about your documents and I'll help you find the answer!",
+    ),
+    (
+        re.compile(
+            r"^(?:o+k+|okay+|okey|cool|great|nice|awesome|got\s+it|sounds\s+good|alright|fine|perfect|noted|understood)$"
+        ),
+        "Got it! Let me know if you have any questions.",
+    ),
+]
+
+
+def _match_smalltalk_reply(query: str) -> Optional[str]:
+    """
+    Return a canned reply for greetings, pleasantries, and simple small talk
+    so we skip embedding, Qdrant retrieval, Redis cache, and LLM calls.
+    """
+    cleaned = re.sub(r"[^\w\s]", " ", (query or "").lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned or len(cleaned) > 60:
+        return None
+    for pattern, reply in _SMALLTALK_PATTERNS:
+        if pattern.fullmatch(cleaned):
+            return reply
+    return None
 
 
 def _normalize_history(
@@ -123,7 +217,7 @@ def _contextualize_query(
     recent_history: List[Dict[str, str]],
 ) -> str:
     """Rewrite a follow-up query into a standalone retrieval query using conversation history."""
-    if not recent_history:
+    if not recent_history or _is_standalone_query(query):
         return query
 
     history_lines = [
@@ -144,8 +238,9 @@ def _contextualize_query(
                 {"role": "system", "content": _QUERY_REWRITE_PROMPT},
                 {"role": "user", "content": prompt},
             ],
-            max_tokens=96,
+            max_tokens=512,
             temperature=0.0,
+            extra_body={"reasoning_effort": "low"},
         )
         rewritten = (resp.choices[0].message.content or "").strip()
         rewritten = rewritten.strip("\"'` \n")
@@ -281,6 +376,10 @@ def chat(
     source_filter: Optional[str] = None,
     collection_name: Optional[str] = None,
     history: Optional[List[Dict[str, Any]]] = None,
+    tenant_id: Optional[str] = None,
+    exclude_sources: Optional[List[str]] = None,
+    use_cache: bool = True,
+    model_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Process a user query through the full RAG pipeline against a target knowledge base.
@@ -319,6 +418,19 @@ def chat(
         query[:80],
     )
 
+    # Step 0: Fast-path greetings & casual small talk (no embedding, Qdrant, cache, or LLM)
+    smalltalk_reply = _match_smalltalk_reply(query)
+    if smalltalk_reply is not None:
+        logger.info("Handled small-talk query without LLM/retrieval: %s", query[:40])
+        return {
+            "answer": smalltalk_reply,
+            "sources": [],
+            "query": query,
+            "knowledge_base": active_kb,
+            "grounded": True,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "model": "smalltalk", "cached": True},
+        }
+
     # Step 1: Contextualize follow-up queries before retrieval
     retrieval_query = _contextualize_query(query, recent_history) if recent_history else query
 
@@ -335,14 +447,29 @@ def chat(
         and retrieval_query.strip().lower() == query.strip().lower()
         and _ANAPHORIC_RE.search(query)
     )
-    if not is_ambiguous_unresolved:
+    active_model = (model_override or settings.GROQ_MODEL).strip() or settings.GROQ_MODEL
+    can_use_cache = (
+        use_cache
+        and not is_ambiguous_unresolved
+        and not source_filter
+        and not exclude_sources
+    )
+    if can_use_cache:
+        cache_kwargs = {"tenant_id": tenant_id} if tenant_id else {}
         cached = get_cached_answer(
             query=retrieval_query,
             query_embedding=query_embedding,
             kb_id=active_kb,
+            model_name=active_model,
+            **cache_kwargs,
         )
         if cached is not None:
             logger.info("Returning cached answer for kb=%s", active_kb)
+            if isinstance(cached, dict) and "usage" not in cached:
+                cached = {
+                    **cached,
+                    "usage": {"input_tokens": 0, "output_tokens": 0, "model": active_model, "cached": True},
+                }
             return cached
     # --------------------------------
 
@@ -363,12 +490,21 @@ def chat(
         query_text=retrieval_query,
     )
 
+    if exclude_sources:
+        excluded = set(exclude_sources)
+        results = [
+            r for r in results
+            if r.get("metadata", {}).get("source_file") not in excluded
+        ]
+
     if not results:
         return {
-            "answer": "I don't have enough information in my knowledge base to answer this question.",
+            "answer": "I couldn't find this in your documents.",
             "sources": [],
             "query": query,
             "knowledge_base": active_kb,
+            "grounded": False,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "model": active_model, "cached": False},
         }
 
     # Step 4: Build context-augmented prompt
@@ -401,6 +537,12 @@ def chat(
     # tokenizer encodes densely), halve the context and retry once.
     # -------------------------------------------------------------------------
     client = get_groq_client()
+    usage_info: Dict[str, Any] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "model": active_model,
+        "cached": False,
+    }
 
     def _call_groq(msg: str) -> str:
         """Call Groq and return the answer text."""
@@ -410,11 +552,21 @@ def chat(
             {"role": "user", "content": msg},
         ]
         resp = client.chat.completions.create(
-            model=settings.GROQ_MODEL,
+            model=active_model,
             messages=groq_messages,
             max_tokens=settings.GROQ_MAX_TOKENS,
             temperature=settings.GROQ_TEMPERATURE,
+            extra_body={"reasoning_effort": "low"} if "gpt-oss" in active_model else None,
         )
+        raw_usage = getattr(resp, "usage", None)
+        if raw_usage is not None:
+            usage_info["input_tokens"] = int(getattr(raw_usage, "prompt_tokens", 0) or 0)
+            usage_info["output_tokens"] = int(getattr(raw_usage, "completion_tokens", 0) or 0)
+        else:
+            est_in = max(1, (len(SYSTEM_PROMPT) + len(msg)) // 4)
+            content = resp.choices[0].message.content or ""
+            usage_info["input_tokens"] = est_in
+            usage_info["output_tokens"] = max(1, len(content) // 4)
         return resp.choices[0].message.content or ""
 
     try:
@@ -438,26 +590,36 @@ def chat(
     # Clean up double spaces or dangling punctuation from stripped tags
     answer = re.sub(r"\s+", " ", answer).strip()
 
-    # Step 6: Extract source citations
+    # Step 6: Extract source citations with chunk reference and excerpt
     sources = []
-    for result in results:
+    for idx, result in enumerate(results):
         meta = result.get("metadata", {})
+        chunk_idx = meta.get("chunk_index", idx)
+        src_file = meta.get("source_file", "unknown")
+        excerpt = (result.get("text") or "").strip()
+        if len(excerpt) > 400:
+            excerpt = excerpt[:400].rstrip() + "..."
         sources.append({
-            "file": meta.get("source_file", "unknown"),
+            "chunk_id": f"{src_file}#chunk-{chunk_idx}",
+            "file": src_file,
             "type": meta.get("source_type", ""),
             "location": {k: v for k, v in meta.items()
                         if k not in ("source_file", "source_type")},
             "relevance_score": round(result.get("score", 0), 4),
+            "excerpt": excerpt,
         })
 
     # ----- Write to Semantic Cache -----
-    if not is_ambiguous_unresolved:
+    if can_use_cache:
+        set_kwargs = {"tenant_id": tenant_id} if tenant_id else {}
         set_cached_answer(
             query=retrieval_query,
             query_embedding=query_embedding,
             kb_id=active_kb,
             answer=answer,
             sources=sources,
+            model_name=active_model,
+            **set_kwargs,
         )
     # -----------------------------------
 
@@ -466,4 +628,39 @@ def chat(
         "sources": sources,
         "query": query,
         "knowledge_base": active_kb,
+        "grounded": True,
+        "usage": usage_info,
     }
+
+# Has to be removed when push to production
+import functools
+import time
+
+
+def _timed(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        start = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            logger.warning("TIMING %s: %.2fs", fn.__name__, time.perf_counter() - start)
+    return wrapper
+
+
+_contextualize_query = _timed(_contextualize_query)
+embed_text = _timed(embed_text)
+get_cached_answer = _timed(get_cached_answer)
+search = _timed(search)
+chat = _timed(chat)
+
+
+from app.rag import vector_store as _vs
+
+_qc = _vs.get_client()
+for _name in ("query_batch_points", "query_points", "scroll", "collection_exists"):
+    setattr(_qc, _name, _timed(getattr(_qc, _name)))
+_vs._find_fuzzy_keyword_matches = _timed(_vs._find_fuzzy_keyword_matches)
+
+_completions = get_groq_client().chat.completions
+_completions.create = _timed(_completions.create)

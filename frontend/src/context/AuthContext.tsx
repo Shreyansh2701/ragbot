@@ -6,7 +6,12 @@ interface AuthContextType {
   user: User | null;
   loading: boolean;
   login: (email: string, password: string) => Promise<void>;
-  register: (email: string, password: string) => Promise<void>;
+  register: (
+    email: string,
+    password: string,
+    workspaceName?: string,
+    inviteToken?: string
+  ) => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -78,8 +83,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser(userRes.data);
   };
 
-  const register = async (email: string, password: string) => {
-    const res = await authApi.register(email, password);
+  const register = async (
+    email: string,
+    password: string,
+    workspaceName?: string,
+    inviteToken?: string
+  ) => {
+    const res = await authApi.register(email, password, workspaceName, inviteToken);
     setAccessToken(res.data.access_token);
     const userRes = await authApi.me();
     setUser(userRes.data);

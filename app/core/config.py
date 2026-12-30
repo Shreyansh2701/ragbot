@@ -37,6 +37,7 @@ class Settings:
     QDRANT_URL: str = os.getenv("QDRANT_URL", "http://localhost:6333")
     QDRANT_API_KEY: str = os.getenv("QDRANT_API_KEY", "")
     QDRANT_COLLECTION: str = os.getenv("QDRANT_COLLECTION", "company_docs")
+    QDRANT_TIMEOUT: int = int(os.getenv("QDRANT_TIMEOUT", "60"))
 
     # --- Embedding Configuration ---
     EMBEDDING_MODEL: str = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")

@@ -140,6 +140,8 @@ def _classify_error(exc: Exception) -> Tuple[str, str]:
         return "file_too_large", msg
     if "quota" in lower:
         return "quota_exceeded", msg
+    if "timed out" in lower or "timeout" in lower:
+        return "vector_store_timeout", "Uploading vectors to the vector database timed out. Please retry."
     if "embed" in lower:
         return "embedding_error", "Failed to generate embeddings for this document. Please retry."
     if isinstance(exc, IngestionError):

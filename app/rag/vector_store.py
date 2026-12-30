@@ -10,6 +10,7 @@ from __future__ import annotations
 import difflib
 import logging
 import re
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -36,8 +37,11 @@ def get_client() -> QdrantClient:
     if _client is None:
         from qdrant_client import QdrantClient
 
-        logger.info(f"Connecting to Qdrant at {settings.QDRANT_URL}")
-        kwargs = {"url": settings.QDRANT_URL}
+        logger.info(f"Connecting to Qdrant at {settings.QDRANT_URL} (timeout={settings.QDRANT_TIMEOUT}s)")
+        kwargs = {
+            "url": settings.QDRANT_URL,
+            "timeout": settings.QDRANT_TIMEOUT,
+        }
         if settings.QDRANT_API_KEY:
             kwargs["api_key"] = settings.QDRANT_API_KEY
 
@@ -197,15 +201,41 @@ def upsert_chunks(
             payload=payload,
         ))
     
-    # Upsert in batches of 100
+    # Upsert in batches of 100 with retries on transient write/network timeouts
     batch_size = 100
+    max_attempts = 3
     for start in range(0, len(points), batch_size):
         batch = points[start : start + batch_size]
-        client.upsert(
-            collection_name=target,
-            points=batch,
-        )
-        logger.info(f"Upserted batch {start // batch_size + 1} ({len(batch)} points) into '{target}'")
+        batch_num = start // batch_size + 1
+        for attempt in range(1, max_attempts + 1):
+            try:
+                client.upsert(
+                    collection_name=target,
+                    points=batch,
+                )
+                break
+            except Exception as exc:
+                is_transient = isinstance(exc, TimeoutError) or type(exc).__name__ in {
+                    "WriteTimeout",
+                    "ReadTimeout",
+                    "ConnectTimeout",
+                    "PoolTimeout",
+                    "ResponseHandlingException",
+                }
+                if not is_transient or attempt >= max_attempts:
+                    raise
+                delay = 2 ** (attempt - 1)
+                logger.warning(
+                    "Transient Qdrant upsert error on batch %d into '%s' (attempt %d/%d): %s; retrying in %ds",
+                    batch_num,
+                    target,
+                    attempt,
+                    max_attempts,
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
+        logger.info(f"Upserted batch {batch_num} ({len(batch)} points) into '{target}'")
     
     logger.info(f"Total points upserted to '{target}': {len(points)}")
     return len(points)

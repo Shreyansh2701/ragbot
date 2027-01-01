@@ -1027,4 +1027,59 @@ describe('AdminPage P0/P1 invariants', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.queryByText(/Request failed with status code 403/i)).not.toBeInTheDocument();
   });
+
+  it('does not poll GET /documents or GET /kbs when a document is in an active stage', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const stuckKb: KnowledgeBase = {
+        id: 'kb-stuck',
+        display_name: 'StuckKB',
+        environment: 'live',
+        state: 'indexing',
+        vectors_count: 0,
+        chunk_count: 0,
+        document_count: 1,
+        indexed_document_count: 0,
+        failed_document_count: 0,
+        indexing_document_count: 1,
+        created_at: new Date().toISOString(),
+      };
+      vi.mocked(kbApi.list).mockResolvedValue({ data: [stuckKb] } as never);
+      vi.mocked(kbApi.listDocuments).mockResolvedValue({
+        data: [
+          {
+            id: 'doc-stuck-1',
+            kb_id: 'kb-stuck',
+            filename: 'stuck.csv',
+            status: 'Embedding',
+            stage: 'embedding',
+            progress: 50,
+            chunks: 0,
+            size: '10 KB',
+            size_bytes: 10240,
+            is_sample: false,
+            added: 'Today',
+          },
+        ],
+      } as never);
+
+      renderAdmin();
+      await waitFor(() => {
+        expect(screen.getAllByText('StuckKB').length).toBeGreaterThan(0);
+      });
+      fireEvent.click(screen.getAllByText('StuckKB')[0]);
+
+      await waitFor(() => {
+        expect(kbApi.listDocuments).toHaveBeenCalledTimes(1);
+      });
+      const initialListCalls = vi.mocked(kbApi.list).mock.calls.length;
+
+      await vi.advanceTimersByTimeAsync(10000);
+
+      expect(kbApi.listDocuments).toHaveBeenCalledTimes(1);
+      expect(kbApi.list).toHaveBeenCalledTimes(initialListCalls);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

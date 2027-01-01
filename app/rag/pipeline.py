@@ -49,7 +49,7 @@ RULES:
 5. Be concise, accurate, and professional.
 6. Do NOT make up information or use external knowledge.
 7. Use prior conversation messages only to understand what product, item, or topic a follow-up question refers to. When answering about a specific item (directly or via a follow-up like "this" or "it"), include details and links ONLY for that item and do NOT mix in unrelated items from other context chunks.
-8. If a product, medication, or entity name in the question has a minor spelling variation or typo (e.g., "ziffi" for "Zifi") that clearly matches an item in the provided context, answer using that matching item from the context and note the exact name from the context.
+8. Match names, terms, and values case-insensitively (e.g., "Sylvia west" matches "SYlvia wEsT"). If a product, medication, or entity name in the question has a minor spelling variation or typo (e.g., "ziffi" for "Zifi") that clearly matches an item in the provided context, answer using that matching item from the context and note the exact name from the context.
 """
 
 _QUERY_REWRITE_PROMPT = """Rewrite the user's latest question into a standalone search query for retrieving relevant documents.
@@ -256,7 +256,6 @@ def _contextualize_query(
             ],
             max_tokens=512,
             temperature=0.0,
-            extra_body={"reasoning_effort": "low"},
         )
         rewritten = (resp.choices[0].message.content or "").strip()
         rewritten = rewritten.strip("\"'` \n")
@@ -422,7 +421,6 @@ def _generate_answer_with_retry(
             messages=groq_messages,
             max_tokens=settings.GROQ_MAX_TOKENS,
             temperature=settings.GROQ_TEMPERATURE,
-            extra_body={"reasoning_effort": "low"} if "gpt-oss" in active_model else None,
         )
         content = resp.choices[0].message.content or ""
         raw_usage = getattr(resp, "usage", None)

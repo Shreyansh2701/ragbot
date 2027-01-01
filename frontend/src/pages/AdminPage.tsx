@@ -338,21 +338,6 @@ export const AdminPage: React.FC = () => {
     }
   }, [selectedKb?.id]);
 
-  // DOC-1: Poll live status while any document is actively indexing or deleting
-  // (skipped while an active upload stream is already pushing stage updates)
-  useEffect(() => {
-    if (!selectedKb || uploading) return;
-    const active = documents.some((d) =>
-      ['queued', 'uploading', 'parsing', 'chunking', 'embedding', 'deleting'].includes(d.stage)
-    );
-    if (!active) return;
-    const timer = setInterval(() => {
-      fetchDocuments(selectedKb.id);
-      fetchKbs(selectedKb.id);
-    }, 2000);
-    return () => clearInterval(timer);
-  }, [selectedKb?.id, documents, uploading]);
-
   const fetchMembers = async () => {
     setLoadingMembers(true);
     try {

@@ -590,12 +590,19 @@ def update_document_stage(
 
 
 def get_deleting_filenames(db: Session, kb_id: str) -> List[str]:
+    """Return filenames being deleted, or purged without a re-uploaded indexed copy."""
     rows = (
-        db.query(DocumentRecord.filename)
-        .filter(DocumentRecord.kb_id == kb_id, DocumentRecord.stage.in_(DELETING_STAGES))
+        db.query(DocumentRecord.filename, DocumentRecord.stage)
+        .filter(
+            DocumentRecord.kb_id == kb_id,
+            DocumentRecord.stage.in_(DELETING_STAGES | {"indexed"}),
+        )
         .all()
     )
-    return [r[0] for r in rows]
+    indexed = {fn for fn, st in rows if st == "indexed"}
+    deleting = {fn for fn, st in rows if st == "deleting"}
+    purged_only = {fn for fn, st in rows if st == "purged" and fn not in indexed}
+    return sorted(deleting | purged_only)
 
 
 # ---------------------------------------------------------------------------

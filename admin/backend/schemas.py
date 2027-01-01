@@ -288,6 +288,11 @@ class ReindexRequest(StrictSchema):
     estimated_cost_usd: Optional[float] = Field(None, ge=0.0)
 
 
+class UpdateKBDocumentLimitRequest(StrictSchema):
+    max_documents: int = Field(..., ge=1, le=10000)
+    reason: str = Field(..., min_length=4, max_length=500)
+
+
 class ReasonOnlyRequest(StrictSchema):
     reason: str = Field(..., min_length=4, max_length=500)
     confirmation_phrase: Optional[str] = None

@@ -85,7 +85,14 @@ export const DocumentsTab: React.FC<DocumentsTabProps> = ({
     return null;
   }
 
-  const uploadDisabled = !kb || uploading;
+  const maxDocuments = kb?.max_documents ?? 3;
+  const quotaDocsUsed = kb
+    ? documents.filter(
+      (d) => !d.is_sample && d.stage !== 'deleting' && d.stage !== 'purged'
+    ).length
+    : 0;
+  const limitReached = Boolean(kb) && quotaDocsUsed >= maxDocuments;
+  const uploadDisabled = !kb || uploading || limitReached;
 
   return (
     <div className="space-y-6">
@@ -147,13 +154,12 @@ export const DocumentsTab: React.FC<DocumentsTabProps> = ({
             fileInputRef.current?.click();
           }
         }}
-        className={`relative border border-dashed rounded-[16px] p-8 text-center transition-colors duration-200 ${
-          uploadDisabled
+        className={`relative border border-dashed rounded-[16px] p-8 text-center transition-colors duration-200 ${uploadDisabled
             ? 'border-[#d9d9dd] dark:border-[#2c2c35] bg-[#eeece7]/30 dark:bg-[#1b1b22]/40 opacity-60 cursor-not-allowed'
             : isDragging
-            ? 'border-[#003c33] dark:border-[#edfce9] bg-[#edfce9] dark:bg-[#003c33]/40 cursor-pointer'
-            : 'border-[#75758a] dark:border-[#3e3e4a] bg-[#eeece7]/45 dark:bg-[#1e1e26]/60 hover:bg-[#eeece7]/80 dark:hover:bg-[#1e1e26] hover:border-[#17171c] dark:hover:border-white/40 cursor-pointer'
-        }`}
+              ? 'border-[#003c33] dark:border-[#edfce9] bg-[#edfce9] dark:bg-[#003c33]/40 cursor-pointer'
+              : 'border-[#75758a] dark:border-[#3e3e4a] bg-[#eeece7]/45 dark:bg-[#1e1e26]/60 hover:bg-[#eeece7]/80 dark:hover:bg-[#1e1e26] hover:border-[#17171c] dark:hover:border-white/40 cursor-pointer'
+          }`}
       >
         <input
           ref={fileInputRef}
@@ -172,13 +178,17 @@ export const DocumentsTab: React.FC<DocumentsTabProps> = ({
           {!kb
             ? 'Select a knowledge base above to enable upload'
             : uploading && uploadState
-            ? `${uploadState.stageLabel} ${uploadState.filename}... ${uploadState.percent}%`
-            : uploading
-            ? 'Uploading and indexing document...'
-            : 'Upload your first document — click or drag and drop'}
+              ? `${uploadState.stageLabel} ${uploadState.filename}... ${uploadState.percent}%`
+              : uploading
+                ? 'Uploading and indexing document...'
+                : limitReached
+                  ? `Document limit reached (${quotaDocsUsed} / ${maxDocuments})`
+                  : 'Upload your first document — click or drag and drop'}
         </p>
         <p className="text-xs text-[#555562] dark:text-[#a8a8b3]">
-          PDF, TXT, MD, DOCX, CSV or JSON (max. 100 MB) · Original files are deleted right after indexing
+          {limitReached
+            ? 'Delete an existing document or contact your administrator to increase the limit for this knowledge base.'
+            : `PDF, TXT, MD, DOCX, CSV or JSON (max. 100 MB) · ${quotaDocsUsed} / ${maxDocuments} documents used · Original files are deleted right after indexing`}
         </p>
 
         {uploading && (
@@ -223,9 +233,14 @@ export const DocumentsTab: React.FC<DocumentsTabProps> = ({
             <div className="grid grid-cols-12 px-4 py-3 font-mono text-[11px] uppercase tracking-[0.03em] text-[#4a4a55] dark:text-[#b4b4c0] border-b border-[#d9d9dd] dark:border-[#2c2c35] bg-[#eeece7]/50 dark:bg-[#222229]">
               <div className="col-span-4 flex items-center gap-2">
                 <span>File Name</span>
-                {documents.length > 0 && (
-                  <span className="px-2 py-0.5 bg-white dark:bg-[#111115] border border-[#d9d9dd] dark:border-[#2c2c35] text-[#17171c] dark:text-white rounded-[30px] text-[10px] tabular-nums">
-                    {documents.length}
+                {kb && (
+                  <span
+                    className={`px-2 py-0.5 border rounded-[30px] text-[10px] tabular-nums ${limitReached
+                        ? 'bg-[#fff5f5] dark:bg-[#b30000]/20 border-[#b30000]/30 text-[#b30000] dark:text-[#ffad9b]'
+                        : 'bg-white dark:bg-[#111115] border-[#d9d9dd] dark:border-[#2c2c35] text-[#17171c] dark:text-white'
+                      }`}
+                  >
+                    {quotaDocsUsed} / {maxDocuments}
                   </span>
                 )}
               </div>

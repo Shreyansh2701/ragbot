@@ -16,6 +16,7 @@ import {
   SuccessBanner,
   pillTabClass,
 } from '../components/Primitives';
+import { DocLimitTarget, SetDocLimitModal } from '../components/SetDocLimitModal';
 
 const DETAIL_TABS = [
   { id: 'overview', label: 'Overview' },
@@ -374,6 +375,7 @@ const TenantDetailView: React.FC<{ tenantId: string; activeTab: DetailTab }> = (
     null | 'soft_suspend' | 'hard_suspend' | 'kill_switch' | 'schedule_delete' | 'permanent_delete' | 'reactivate'
   >(null);
   const [noteBody, setNoteBody] = useState('');
+  const [limitTarget, setLimitTarget] = useState<DocLimitTarget | null>(null);
 
   const loadDetail = async () => {
     setLoading(true);
@@ -644,12 +646,33 @@ const TenantDetailView: React.FC<{ tenantId: string; activeTab: DetailTab }> = (
           <div className="space-y-4 text-xs">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
               {detail.kbs.knowledge_bases.map((kb: any) => (
-                <div key={kb.id} className="rounded-[8px] border border-[#d9d9dd] dark:border-[#363640] p-3">
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium">{kb.display_name}</span>
+                <div key={kb.id} className="rounded-[8px] border border-[#d9d9dd] dark:border-[#363640] p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium truncate">{kb.display_name}</span>
                     <StatusChip status={kb.environment} />
                   </div>
-                  <div className="mt-1 font-mono text-[11px] text-[#616161]">{kb.id}</div>
+                  <div className="font-mono text-[11px] text-[#616161]">{kb.id}</div>
+                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#e5e7eb] dark:border-[#2c2c35]">
+                    <span className="font-mono text-[11px] text-[#616161] dark:text-[#93939f]">
+                      Docs: {kb.quota_doc_count ?? 0} / {kb.max_documents ?? 3}
+                    </span>
+                    {canWrite('kb_ops') && (
+                      <ActionButton
+                        variant="neutral"
+                        onClick={() =>
+                          setLimitTarget({
+                            kbId: kb.id,
+                            name: kb.display_name,
+                            tenantName: summary?.name,
+                            currentLimit: kb.max_documents ?? 3,
+                            usedDocs: kb.quota_doc_count ?? 0,
+                          })
+                        }
+                      >
+                        Set Limit
+                      </ActionButton>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
@@ -759,6 +782,15 @@ const TenantDetailView: React.FC<{ tenantId: string; activeTab: DetailTab }> = (
           onConfirm={executeLifecycle}
         />
       )}
+
+      <SetDocLimitModal
+        target={limitTarget}
+        onClose={() => setLimitTarget(null)}
+        onSaved={async (_kbId, newLimit) => {
+          setNotice(`Document upload limit updated to ${newLimit}.`);
+          await loadDetail();
+        }}
+      />
     </div>
   );
 };

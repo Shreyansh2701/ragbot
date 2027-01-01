@@ -276,14 +276,13 @@ def _extract_query_keywords(query: str) -> List[str]:
         for w in re.findall(r"\b[a-zA-Z0-9_\-]{3,}\b", query)
         if w.lower() not in COMMON_QUERY_STOP_WORDS
     ]
-    variants: List[str] = []
+    stems: List[str] = []
     for w in raw_words:
-        variants.append(w)
         for suffix, min_len in (("ed", 4), ("ing", 5), ("es", 4), ("s", 3)):
             if w.endswith(suffix) and len(w) > min_len:
                 stem = w[: -len(suffix)]
                 if stem not in COMMON_QUERY_STOP_WORDS:
-                    variants.append(stem)
+                    stems.append(stem)
                 break
 
     # Also detect multi-word capitalized phrases (e.g., "Anovate Cream", "Dolo 650")
@@ -292,8 +291,9 @@ def _extract_query_keywords(query: str) -> List[str]:
         p.strip() for p in phrases
         if not all(pw.lower() in COMMON_QUERY_STOP_WORDS for pw in p.split())
     ]
-    
-    return list(dict.fromkeys(cleaned_phrases + variants))
+
+    # Put stems last so they don't crowd real query words out of the lexical keyword limit.
+    return list(dict.fromkeys(cleaned_phrases + raw_words + stems))
 
 
 def _find_fuzzy_keyword_matches(

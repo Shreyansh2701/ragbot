@@ -123,8 +123,7 @@ globalchatbot/
 │   ├── schemas/                 # Pydantic request/response schemas
 │   ├── api/                     # Middleware, shared dependencies, & modular routers
 │   ├── services/                # Business services (quotas, Redis semantic cache)
-│   ├── rag/                     # Parsers, embeddings, Qdrant store, ingestion, & RAG
-│   └── cli/                     # CLI commands (ingest, setup_collection, migrate_legacy)
+│   └── rag/                     # Parsers, embeddings, Qdrant store, ingestion, & RAG
 │
 ├── tests/                       # Automated backend test suite
 │   ├── conftest.py              # Shared in-memory DB & FastAPI client overrides

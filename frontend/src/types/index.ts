@@ -117,6 +117,8 @@ export interface KnowledgeBase {
   vectors_count: number;
   chunk_count: number;
   document_count: number;
+  quota_document_count?: number;
+  max_documents?: number;
   indexed_document_count: number;
   failed_document_count: number;
   indexing_document_count: number;

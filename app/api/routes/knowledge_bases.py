@@ -1,6 +1,8 @@
 """Knowledge base management, document ingestion pipeline, and purge endpoints."""
 
 import asyncio
+import codecs
+import contextlib
 import hashlib
 import json
 import logging
@@ -11,6 +13,7 @@ import threading
 import time
 import uuid
 import zipfile
+from collections import Counter
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -62,14 +65,44 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 ALLOWED_UPLOAD_EXTENSIONS = {".csv", ".pdf", ".docx", ".txt", ".md", ".json"}
+TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".json"}
+BINARY_SIGNATURES = (b"MZ", b"\x7fELF", b"%PDF-", b"PK\x03\x04", b"\x89PNG", b"\xff\xd8\xff")
 UPLOAD_READ_CHUNK_SIZE = 65_536
 MAX_CONCURRENT_INGESTIONS = 2
+
+UNREADABLE_FILE_MSG = "The file could not be processed. It may be empty, corrupted, or in an unsupported layout."
+PROCESSING_FAILED_MSG = "Failed to process the file. Please try again or contact support."
+NO_TEXT_MSG = "No readable text chunks could be extracted from this file."
+
+_STAGE_LABELS = {
+    "queued": "Queued",
+    "uploading": "Uploading",
+    "parsing": "Parsing",
+    "chunking": "Chunking",
+    "embedding": "Embedding",
+    "indexed": "Indexed",
+    "failed": "Failed",
+    "quarantined": "Quarantined",
+    "deleting": "Deleting...",
+    "purged": "Purged",
+}
+
+# (keywords, error_code, message or None to show the raw error). First match wins.
+_ERROR_RULES = (
+    (("password", "encrypted"), "password_protected",
+     "The PDF appears to be password-protected. Remove protection and retry."),
+    (("unsupported", "extension"), "unsupported_format", None),
+    (("too large", "limit"), "file_too_large", None),
+    (("quota",), "quota_exceeded", None),
+    (("timed out", "timeout"), "vector_store_timeout",
+     "Uploading vectors to the vector database timed out. Please retry."),
+    (("embed",), "embedding_error", "Failed to generate embeddings for this document. Please retry."),
+)
 
 _ingest_semaphore = asyncio.Semaphore(MAX_CONCURRENT_INGESTIONS)
 _collection_exists_lock = threading.Lock()
 _collection_exists_cache: Dict[str, float] = {}
 _COLLECTION_EXISTS_TTL_SECONDS = 15.0
-
 
 def _cached_collection_exists(qdrant_col: str) -> Optional[bool]:
     """Check Qdrant collection existence with a brief TTL cache. Returns None on transport error."""
@@ -95,6 +128,7 @@ def _invalidate_collection_exists_cache(qdrant_col: str) -> None:
     with _collection_exists_lock:
         _collection_exists_cache.pop(qdrant_col, None)
 
+
 _DEFAULT_SAMPLE_DOC = """# GlobalChatbot Sample Knowledge Base Guide
 
 ## Overview
@@ -115,54 +149,31 @@ GlobalChatbot is a multi-tenant Retrieval-Augmented Generation (RAG) workspace t
 """
 
 
-def _kb_vectors_count(kb: KnowledgeBase) -> int:
-    try:
-        info = get_collection_info(kb.qdrant_col)
-        return int(info.get("points_count") or info.get("vectors_count") or 0)
-    except Exception:
-        return 0
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
+
+def _kb_route(method: str, path: str = "", **options):
+    """Register a handler under both /knowledge-bases and /kbs."""
+    def register(handler):
+        for prefix in ("/knowledge-bases", "/kbs"):
+            router.add_api_route(prefix + path, handler, methods=[method], **options)
+        return handler
+    return register
 
 
-def _format_size_label(total_bytes: int) -> str:
-    if total_bytes >= 1024 * 1024:
-        return f"{total_bytes / (1024 * 1024):.1f} MB"
-    return f"{max(1, round(total_bytes / 1024))} KB"
+def _bad_request(detail: str) -> HTTPException:
+    return HTTPException(status_code=400, detail=detail)
 
 
-def _classify_error(exc: Exception) -> Tuple[str, str]:
-    msg = str(exc) or "Document processing failed."
-    lower = msg.lower()
-    if "password" in lower or "encrypted" in lower:
-        return "password_protected", "The PDF appears to be password-protected. Remove protection and retry."
-    if "unsupported" in lower or "extension" in lower:
-        return "unsupported_format", msg
-    if "too large" in lower or "limit" in lower:
-        return "file_too_large", msg
-    if "quota" in lower:
-        return "quota_exceeded", msg
-    if "timed out" in lower or "timeout" in lower:
-        return "vector_store_timeout", "Uploading vectors to the vector database timed out. Please retry."
-    if "embed" in lower:
-        return "embedding_error", "Failed to generate embeddings for this document. Please retry."
-    if isinstance(exc, IngestionError):
-        return "parse_error", msg
-    if isinstance(exc, ValueError):
-        return "parse_error", "The file could not be processed. It may be empty, corrupted, or in an unsupported layout."
-    return "embedding_error", "Failed to process the file. Please try again or contact support."
+def _new_request_id() -> str:
+    return f"req_{uuid.uuid4().hex[:12]}"
 
 
-_STAGE_LABELS = {
-    "queued": "Queued",
-    "uploading": "Uploading",
-    "parsing": "Parsing",
-    "chunking": "Chunking",
-    "embedding": "Embedding",
-    "indexed": "Indexed",
-    "failed": "Failed",
-    "quarantined": "Quarantined",
-    "deleting": "Deleting...",
-    "purged": "Purged",
-}
+def _audit(db: Session, action: str, request: Request, user: User, kb_id: str, **extra) -> None:
+    crud.write_audit(
+        db, action, user_id=user.id, kb_id=kb_id, ip_addr=get_client_ip(request), extra=extra
+    )
 
 
 def _require_write_access(db: Session, current_user: User) -> str:
@@ -182,66 +193,763 @@ def _require_ingestion_access(db: Session, current_user: User) -> str:
     return owner_id
 
 
-def _build_kb_schema(
-    schema_cls,
+def _kb_vectors_count(kb: KnowledgeBase) -> int:
+    try:
+        info = get_collection_info(kb.qdrant_col)
+        return int(info.get("points_count") or info.get("vectors_count") or 0)
+    except Exception:
+        return 0
+
+
+def _kb_response(
     db: Session,
     kb: KnowledgeBase,
     *,
     docs: Optional[List[DocumentRecord]] = None,
-    qdrant_vectors_count: Optional[int] = None,
+    vectors: Optional[int] = None,
+    schema=KBResponse,
 ):
-    vec_count = (
-        qdrant_vectors_count
-        if qdrant_vectors_count is not None
-        else (_kb_vectors_count(kb) if not docs else 0)
-    )
-    metrics = (
-        crud.compute_kb_metrics_from_docs(docs, qdrant_vectors_count=vec_count)
-        if docs is not None
-        else crud.compute_kb_metrics(db, kb, qdrant_vectors_count=vec_count)
-    )
-    return schema_cls(
+    """Build the API view of a KB, loading documents / vector count only if not supplied."""
+    if docs is None:
+        docs = crud.list_documents_for_kbs(db, [kb.id]).get(kb.id, [])
+    if vectors is None:
+        vectors = 0 if docs else _kb_vectors_count(kb)
+    return schema(
         id=kb.id,
         display_name=kb.display_name,
         environment="live" if kb.environment == "live" else "test",
-        state=metrics["state"],
-        vectors_count=metrics["vectors_count"],
-        chunk_count=metrics["chunk_count"],
-        document_count=metrics["document_count"],
-        indexed_document_count=metrics["indexed_document_count"],
-        failed_document_count=metrics["failed_document_count"],
-        indexing_document_count=metrics["indexing_document_count"],
+        max_documents=kb.get_max_documents(),
         pipeline_settings=kb.get_pipeline_settings(),
         created_at=kb.created_at,
         updated_at=kb.updated_at,
+        **crud.compute_kb_metrics_from_docs(docs, qdrant_vectors_count=vectors),
     )
 
 
-def _to_kb_list_item(
+async def _create_kb(
+    db: Session,
+    owner_id: str,
+    name: str,
+    *,
+    environment: str,
+    pipeline_settings: Optional[Dict] = None,
+    failure_detail: str,
+) -> KnowledgeBase:
+    """Create the DB row and its Qdrant collection, rolling the row back if Qdrant fails."""
+    try:
+        kb = crud.create_kb(
+            db, owner_id, name, environment=environment, pipeline_settings=pipeline_settings
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    try:
+        await run_in_threadpool(ensure_collection, kb.qdrant_col)
+    except Exception as exc:
+        logger.error("Failed to create Qdrant collection for KB %s: %s", kb.id, exc)
+        crud.delete_kb(db, kb)
+        raise HTTPException(status_code=500, detail=failure_detail)
+    _invalidate_collection_exists_cache(kb.qdrant_col)
+    return kb
+
+
+# ---------------------------------------------------------------------------
+# Upload staging and validation
+# ---------------------------------------------------------------------------
+
+def _format_size_label(total_bytes: int) -> str:
+    if total_bytes >= 1024 * 1024:
+        return f"{total_bytes / (1024 * 1024):.1f} MB"
+    return f"{max(1, round(total_bytes / 1024))} KB"
+
+
+def _ensure_staging_dir(kb_id: str, doc_id: str) -> Path:
+    """Create and restrict (0700) the transient staging directory for an uploaded document."""
+    base_dir = Path(settings.UPLOAD_STORAGE_DIR) / kb_id / doc_id
+    base_dir.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(base_dir, 0o700)
+    return base_dir
+
+
+def _delete_staged_file(file_path: Optional[str]) -> None:
+    """Remove a temporary uploaded file and its staging directory from disk."""
+    if not file_path:
+        return
+    try:
+        path = Path(file_path)
+        path.unlink(missing_ok=True)
+        shutil.rmtree(path.parent, ignore_errors=True)
+    except Exception as exc:
+        logger.debug("Could not delete staged upload '%s': %s", file_path, exc)
+
+
+def _cleanup_expired_staged_files() -> None:
+    """Delete staged failed/orphaned upload files older than UPLOAD_STAGING_TTL_SECONDS."""
+    ttl = settings.UPLOAD_STAGING_TTL_SECONDS
+    root = Path(settings.UPLOAD_STORAGE_DIR)
+    if ttl <= 0 or not root.exists():
+        return
+    cutoff = time.time() - ttl
+    try:
+        for kb_dir in filter(Path.is_dir, root.iterdir()):
+            for doc_dir in filter(Path.is_dir, kb_dir.iterdir()):
+                with contextlib.suppress(OSError):
+                    if doc_dir.stat().st_mtime < cutoff:
+                        shutil.rmtree(doc_dir, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                if not any(kb_dir.iterdir()):
+                    kb_dir.rmdir()
+    except Exception as exc:
+        logger.debug("Failed sweeping expired staged uploads: %s", exc)
+
+
+def _validate_docx(path: Path, head: bytes, max_bytes: int) -> None:
+    if not head.startswith(b"PK\x03\x04") or not zipfile.is_zipfile(path):
+        raise _bad_request("File content is not a valid DOCX archive.")
+    max_uncompressed = min(max_bytes * 5, 50 * 1024 * 1024)
+    total = 0
+    try:
+        with zipfile.ZipFile(path) as zf:
+            if not {"[Content_Types].xml", "word/document.xml"} <= set(zf.namelist()):
+                raise _bad_request("Archive is missing required DOCX document structure.")
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                with zf.open(info) as member:
+                    while chunk := member.read(UPLOAD_READ_CHUNK_SIZE):
+                        total += len(chunk)
+                        if total > max_uncompressed:
+                            raise _bad_request("DOCX uncompressed content exceeds safety limit.")
+    except HTTPException:
+        raise
+    except Exception:
+        raise _bad_request("Invalid or corrupted DOCX archive.")
+
+
+def _validate_text(path: Path, suffix: str, head: bytes) -> None:
+    binary_msg = f"Binary content is not allowed in {suffix} files."
+    if b"\x00" in head:
+        raise _bad_request(binary_msg)
+    if head.startswith(BINARY_SIGNATURES):
+        raise _bad_request(f"File content signature does not match {suffix} text format.")
+    # Incremental: a multi-byte character may be split across two chunks.
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        with open(path, "rb") as fh:
+            while chunk := fh.read(UPLOAD_READ_CHUNK_SIZE):
+                if b"\x00" in chunk:
+                    raise _bad_request(binary_msg)
+                decoder.decode(chunk)
+        decoder.decode(b"", final=True)  # reject a file that ends mid-character
+    except UnicodeDecodeError:
+        raise _bad_request(f"File must be valid UTF-8 text for {suffix} format.")
+
+
+def _validate_uploaded_file_content(path: Path, suffix: str, max_bytes: int) -> None:
+    """Verify actual file signature/structure matches the declared extension and is not a zip-bomb."""
+    if path.stat().st_size == 0:
+        raise _bad_request("Uploaded file is empty.")
+    with open(path, "rb") as fh:
+        head = fh.read(4096)
+    if suffix == ".pdf":
+        if not head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"%PDF-"):
+            raise _bad_request("File content does not match PDF signature (%PDF-).")
+    elif suffix == ".docx":
+        _validate_docx(path, head, max_bytes)
+    elif suffix in TEXT_EXTENSIONS:
+        _validate_text(path, suffix, head)
+
+
+async def _save_upload_to_disk(
+    file: UploadFile, kb_id: str, doc_id: str, filename: str, remaining_storage: int
+) -> Tuple[str, int, str]:
+    """Stream upload to transient staging storage (0700), enforcing size/type/quota and computing sha256."""
+    _cleanup_expired_staged_files()
+    base_dir = _ensure_staging_dir(kb_id, doc_id)
+    dest_path = base_dir / filename
+    max_bytes = settings.QUOTA_MAX_UPLOAD_MB * 1024 * 1024
+    total = 0
+    hasher = hashlib.sha256()
+    try:
+        with open(dest_path, "wb") as out:
+            while chunk := await file.read(UPLOAD_READ_CHUNK_SIZE):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds the {settings.QUOTA_MAX_UPLOAD_MB} MB upload limit.",
+                    )
+                if total > remaining_storage:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Workspace storage limit ({settings.QUOTA_MAX_STORAGE_MB} MB) exceeded.",
+                    )
+                hasher.update(chunk)
+                out.write(chunk)
+        _validate_uploaded_file_content(dest_path, Path(filename).suffix.lower(), max_bytes)
+    except BaseException:
+        dest_path.unlink(missing_ok=True)
+        shutil.rmtree(base_dir, ignore_errors=True)
+        raise
+    return str(dest_path), total, hasher.hexdigest()
+
+
+def _enforce_kb_document_limit(db: Session, kb: KnowledgeBase) -> None:
+    """Raise 403 when the KB has reached its configured per-KB document upload limit."""
+    max_docs = kb.get_max_documents()
+    if crud.count_quota_documents_for_kb(db, kb.id) >= max_docs:
+        noun = "document" if max_docs == 1 else "documents"
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Document limit reached ({max_docs} {noun} per knowledge base). "
+                "Delete an existing document or contact your administrator to increase the limit."
+            ),
+        )
+
+
+def _remaining_storage_bytes(db: Session, owner_id: str) -> int:
+    rows = db.query(DocumentRecord).filter(
+        DocumentRecord.owner_id == owner_id,
+        DocumentRecord.is_sample.is_(False),
+        DocumentRecord.stage.notin_(("purged", "deleting")),
+    )
+    used = sum(d.size_bytes or 0 for d in rows.all())
+    return max(0, settings.QUOTA_MAX_STORAGE_MB * 1024 * 1024 - used)
+
+
+def _new_document(
+    kb: KnowledgeBase,
+    user: User,
+    *,
+    doc_id: str,
+    filename: str,
+    content_hash: str,
+    size: int,
+    path: str,
+    is_sample: bool = False,
+) -> DocumentRecord:
+    return DocumentRecord(
+        id=doc_id,
+        kb_id=kb.id,
+        owner_id=get_workspace_owner_id(user),
+        filename=filename,
+        content_hash=content_hash,
+        size_bytes=size,
+        size_label=_format_size_label(size),
+        stage="uploading",
+        progress=15,
+        is_sample=is_sample,
+        uploaded_by=user.email,
+        request_id=_new_request_id(),
+        storage_path=path,
+    )
+
+
+async def _stage_upload(db: Session, kb: KnowledgeBase, user: User, file: UploadFile) -> DocumentRecord:
+    """Check access, quotas and type, stage the file, and create its DocumentRecord."""
+    owner_id = _require_ingestion_access(db, user)
+    _enforce_kb_document_limit(db, kb)
+
+    raw_name = Path(file.filename or "document").name
+    filename = re.sub(r"[^a-zA-Z0-9_.\- ]", "_", raw_name).strip().lstrip(".")
+    suffix = Path(filename).suffix.lower()
+    if not filename or suffix not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise _bad_request(
+            f"Unsupported file type '{suffix}'. Allowed: {', '.join(sorted(ALLOWED_UPLOAD_EXTENSIONS))}"
+        )
+
+    doc_id = str(uuid.uuid4())
+    path, size, content_hash = await _save_upload_to_disk(
+        file, kb.id, doc_id, filename, _remaining_storage_bytes(db, owner_id)
+    )
+    doc = _new_document(
+        kb, user, doc_id=doc_id, filename=filename, content_hash=content_hash, size=size, path=path
+    )
+    try:
+        # Lock the KB row and re-check so parallel uploads cannot exceed the limit.
+        locked_kb = (
+            db.query(KnowledgeBase).filter(KnowledgeBase.id == kb.id).with_for_update().first()
+        )
+        if not locked_kb:
+            raise HTTPException(status_code=404, detail="Knowledge base not found.")
+        _enforce_kb_document_limit(db, locked_kb)
+        db.add(doc)
+        db.commit()
+        db.refresh(doc)
+    except Exception:
+        db.rollback()
+        _delete_staged_file(path)
+        raise
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# Ingestion
+# ---------------------------------------------------------------------------
+
+def _classify_error(exc: Exception) -> Tuple[str, str]:
+    msg = str(exc) or "Document processing failed."
+    lower = msg.lower()
+    for keywords, code, friendly in _ERROR_RULES:
+        if any(word in lower for word in keywords):
+            return code, friendly or msg
+    if isinstance(exc, IngestionError):
+        return "parse_error", msg
+    if isinstance(exc, ValueError):
+        return "parse_error", UNREADABLE_FILE_MSG
+    return "embedding_error", PROCESSING_FAILED_MSG
+
+
+def _ingestion_http_error(exc: Exception, fallback: str, *, value_error_is_400: bool = True) -> HTTPException:
+    if isinstance(exc, IngestionError):
+        return _bad_request(str(exc))
+    if value_error_is_400 and isinstance(exc, ValueError):
+        return _bad_request(UNREADABLE_FILE_MSG)
+    return HTTPException(status_code=500, detail=fallback)
+
+
+def _stage_status_label(stage: str, progress: int) -> str:
+    if stage == "embedding" and progress >= 94:
+        return "Uploading vectors"
+    return _STAGE_LABELS.get(stage, stage.title())
+
+
+async def _run_document_ingestion(
     db: Session,
     kb: KnowledgeBase,
-    *,
-    docs: Optional[List[DocumentRecord]] = None,
-    qdrant_vectors_count: Optional[int] = None,
-) -> KBListItem:
-    return _build_kb_schema(
-        KBListItem, db, kb, docs=docs, qdrant_vectors_count=qdrant_vectors_count
+    doc: DocumentRecord,
+    on_progress: Optional[Callable[[str, int], None]] = None,
+) -> Dict:
+    """Ingest the document's staged file, recording each stage on its DocumentRecord."""
+    from app.db.session import SessionLocal
+
+    file_path = doc.storage_path
+
+    def _emit(stage: str, pct: int) -> None:
+        if on_progress:
+            with contextlib.suppress(Exception):
+                on_progress(stage, pct)
+
+    def _progress(stage: str, pct: int) -> None:
+        with SessionLocal() as s:
+            crud.update_document_stage(s, doc.id, stage, progress=pct)
+        _emit(stage, pct)
+
+    def _mark_failed(code: str, message: str) -> None:
+        crud.update_document_stage(
+            db, doc.id, "failed", progress=0, error_code=code, error_message=message
+        )
+
+    try:
+        crud.update_document_stage(db, doc.id, "parsing", progress=25)
+        _emit("parsing", 25)
+        async with _ingest_semaphore:
+            result = await run_in_threadpool(
+                ingest_file,
+                file_path,
+                collection_name=kb.qdrant_col,
+                source_name=doc.filename,
+                progress_callback=_progress,
+            )
+    except Exception as exc:
+        code, message = _classify_error(exc)
+        logger.error("Ingestion failed for KB %s doc %s (%s): %s", kb.id, doc.id, code, exc, exc_info=True)
+        _mark_failed(code, message)
+        raise
+
+    chunk_count = int(result.get("chunks", 0) or 0)
+    if chunk_count == 0 and result.get("status") == "empty":
+        _mark_failed("parse_error", NO_TEXT_MSG)
+        raise IngestionError(NO_TEXT_MSG)
+
+    invalidate_kb_cache(kb.qdrant_col)
+    # Zero-retention: immediately delete staged raw file after successful indexing
+    _delete_staged_file(file_path)
+    crud.update_document_stage(
+        db,
+        doc.id,
+        "indexed",
+        progress=100,
+        chunks_count=chunk_count,
+        error_code=None,
+        error_message=None,
+        clear_storage_path=True,
     )
+    crud.mark_onboarding_step(db, kb.owner_id, "doc_uploaded", True)
+    return result
 
 
-def _to_kb_response(
+def _finish_ingestion(
     db: Session,
     kb: KnowledgeBase,
-    *,
-    docs: Optional[List[DocumentRecord]] = None,
-    qdrant_vectors_count: Optional[int] = None,
-) -> KBResponse:
-    if docs is None:
-        docs = crud.list_documents_for_kbs(db, [kb.id]).get(kb.id, [])
-    return _build_kb_schema(
-        KBResponse, db, kb, docs=docs, qdrant_vectors_count=qdrant_vectors_count
+    doc: DocumentRecord,
+    user: User,
+    request: Request,
+    result: Dict,
+    action: str,
+    status: str = "success",
+    **audit_extra,
+) -> UploadResponse:
+    """Record usage and audit for a successful ingestion, then build the response."""
+    chunks = int(result.get("chunks", 0) or 0)
+    record_usage_and_cost_event(
+        db,
+        owner_id=kb.owner_id,
+        kb_id=kb.id,
+        event_type="embedding_tokens",
+        model_id=kb.get_pipeline_settings().get("embedding_model") or settings.EMBEDDING_MODEL,
+        embedding_tokens=max(1, chunks * 250),
+        ingested_pages=max(1, chunks),
+        user_id=user.id,
+        request_id=doc.request_id,
+        environment=kb.environment or "test",
+    )
+    _audit(db, action, request, user, kb.id,
+           document_id=doc.id, filename=doc.filename, chunks=chunks, **audit_extra)
+    return UploadResponse(
+        document_id=doc.id,
+        kb_id=kb.id,
+        file=doc.filename,
+        chunks=chunks,
+        status=status,
+        stage="indexed",
+        is_sample=bool(doc.is_sample),
     )
 
+
+async def _ingest_upload(
+    db: Session,
+    kb: KnowledgeBase,
+    doc: DocumentRecord,
+    user: User,
+    request: Request,
+    *,
+    raise_on_error: bool,
+    on_progress: Optional[Callable[[str, int], None]] = None,
+) -> UploadResponse:
+    try:
+        result = await _run_document_ingestion(db, kb, doc, on_progress)
+    except Exception as exc:
+        if raise_on_error:
+            raise _ingestion_http_error(exc, PROCESSING_FAILED_MSG)
+        return UploadResponse(
+            document_id=doc.id, kb_id=kb.id, file=doc.filename,
+            chunks=0, status="failed", stage="failed",
+        )
+    return _finish_ingestion(
+        db, kb, doc, user, request, result, "UPLOAD",
+        status=result.get("status", "success"), size=doc.size_label,
+    )
+
+
+def _stream_upload(request: Request, kb_id: str, doc_id: str, user_id: str) -> StreamingResponse:
+    """Ingest in a background task, emitting one NDJSON line per stage."""
+
+    def _progress_event(stage: str, pct: int) -> Dict:
+        return {
+            "type": "progress",
+            "document_id": doc_id,
+            "stage": stage,
+            "status": _stage_status_label(stage, pct),
+            "progress": pct,
+        }
+
+    async def _event_stream():
+        from app.db.session import SessionLocal
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[Optional[Dict]] = asyncio.Queue()
+
+        def _on_progress(stage: str, pct: int) -> None:
+            loop.call_soon_threadsafe(queue.put_nowait, _progress_event(stage, pct))
+
+        async def _worker() -> None:
+            # Own session: the request's session is not usable once streaming starts.
+            s = SessionLocal()
+            try:
+                kb = s.query(KnowledgeBase).filter_by(id=kb_id).first()
+                doc = s.query(DocumentRecord).filter_by(id=doc_id).first()
+                user = s.query(User).filter_by(id=user_id).first()
+                if not kb or not doc or not user:
+                    await queue.put({"type": "error", "detail": "Upload record not found."})
+                    return
+                resp = await _ingest_upload(
+                    s, kb, doc, user, request, raise_on_error=False, on_progress=_on_progress
+                )
+                await queue.put({"type": "complete", "result": resp.model_dump()})
+            except Exception as exc:
+                logger.error("Streaming upload failed for doc %s: %s", doc_id, exc, exc_info=True)
+                await queue.put({"type": "error", "detail": "Failed to process the file."})
+            finally:
+                s.close()
+                await queue.put(None)
+
+        task = asyncio.create_task(_worker())
+        yield json.dumps(_progress_event("uploading", 20)) + "\n"
+        try:
+            while (event := await queue.get()) is not None:
+                yield json.dumps(event) + "\n"
+        finally:
+            if not task.done():
+                await task
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Knowledge Base CRUD (supports /knowledge-bases and /kbs aliases)
+# ---------------------------------------------------------------------------
+
+@_kb_route("GET", response_model=List[KBListItem], tags=["Knowledge Base"])
+async def list_knowledge_bases(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """List knowledge bases owned by the current workspace with computed state and counts."""
+    kbs = crud.list_kbs_for_user(db, get_workspace_owner_id(current_user))
+    if not kbs:
+        return []
+
+    docs_by_kb = crud.list_documents_for_kbs(db, [kb.id for kb in kbs])
+    exists_flags = await asyncio.gather(
+        *(run_in_threadpool(_cached_collection_exists, kb.qdrant_col) for kb in kbs)
+    )
+
+    # Never auto-delete DB rows inside a GET endpoint — transient Qdrant errors or
+    # missing collections only log warnings so customer data is never wiped.
+    legacy_kbs = []  # no SQL DocumentRecord rows, so ask Qdrant for their vector count
+    for kb, exists in zip(kbs, exists_flags):
+        if exists is False:
+            logger.warning(
+                "KB '%s' (id=%s): Qdrant collection '%s' reported missing; keeping DB record.",
+                kb.display_name, kb.id, kb.qdrant_col,
+            )
+        elif exists and not docs_by_kb.get(kb.id):
+            legacy_kbs.append(kb)
+
+    counts = await asyncio.gather(*(run_in_threadpool(_kb_vectors_count, kb) for kb in legacy_kbs))
+    vectors = {kb.id: count for kb, count in zip(legacy_kbs, counts)}
+    return [
+        _kb_response(db, kb, docs=docs_by_kb.get(kb.id, []), vectors=vectors.get(kb.id, 0), schema=KBListItem)
+        for kb in kbs
+    ]
+
+
+@_kb_route("GET", "/{kb_id}", response_model=KBResponse, tags=["Knowledge Base"])
+async def get_knowledge_base(
+    kb_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return detail for a single owned knowledge base including computed state."""
+    kb = get_owned_kb_or_404(kb_id, current_user, db)
+    docs = crud.list_documents_for_kbs(db, [kb.id]).get(kb.id, [])
+    vectors = 0 if docs else await run_in_threadpool(_kb_vectors_count, kb)
+    return _kb_response(db, kb, docs=docs, vectors=vectors)
+
+
+@_kb_route("POST", response_model=KBResponse, status_code=201, tags=["Knowledge Base"])
+@limiter.limit(settings.RATE_LIMIT_API)
+async def create_knowledge_base(
+    request: Request,
+    body: CreateKBRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Create a new knowledge base in `test` or `live` environment."""
+    owner_id = _require_write_access(db, current_user)
+    kb = await _create_kb(
+        db, owner_id, body.display_name,
+        environment=body.environment,
+        failure_detail="Could not provision vector store collection.",
+    )
+    crud.mark_onboarding_step(db, owner_id, "kb_created", True)
+    _audit(db, "KB_CREATE", request, current_user, kb.id,
+           display_name=kb.display_name, environment=kb.environment)
+    return _kb_response(db, kb, docs=[], vectors=0)
+
+
+@_kb_route("PATCH", "/{kb_id}", response_model=KBResponse, tags=["Knowledge Base"])
+async def update_knowledge_base(
+    kb_id: str,
+    request: Request,
+    body: UpdateKBRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Update display name or pipeline settings on an owned knowledge base."""
+    _require_write_access(db, current_user)
+    kb = get_owned_kb_or_404(kb_id, current_user, db)
+    try:
+        kb = crud.update_kb(
+            db, kb, display_name=body.display_name, pipeline_settings=body.pipeline_settings
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    _audit(db, "KB_UPDATE", request, current_user, kb.id, display_name=kb.display_name)
+    return _kb_response(db, kb)
+
+
+@_kb_route("POST", "/{kb_id}/promote", response_model=KBResponse, status_code=201, tags=["Knowledge Base"])
+async def promote_to_live(
+    kb_id: str,
+    request: Request,
+    body: PromoteKBRequest = PromoteKBRequest(),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Copy pipeline settings (not documents) from a test KB to a target live KB,
+    or create a new live KB with those settings.
+    """
+    owner_id = _require_write_access(db, current_user)
+    source_kb = get_owned_kb_or_404(kb_id, current_user, db)
+    if source_kb.environment == "live":
+        raise _bad_request("Source knowledge base is already in live environment.")
+
+    settings_copy = source_kb.get_pipeline_settings()
+    if body.target_kb_id:
+        target_kb = get_owned_kb_or_404(body.target_kb_id, current_user, db)
+        if target_kb.environment != "live":
+            raise _bad_request("Target knowledge base must be in live environment.")
+        target_kb = crud.update_kb(db, target_kb, pipeline_settings=settings_copy)
+    else:
+        target_kb = await _create_kb(
+            db, owner_id, (body.target_name or source_kb.display_name).strip(),
+            environment="live",
+            pipeline_settings=settings_copy,
+            failure_detail="Could not provision live vector store collection.",
+        )
+    _audit(db, "KB_PROMOTE", request, current_user, target_kb.id,
+           source_kb_id=source_kb.id, target_kb_id=target_kb.id)
+    return _kb_response(db, target_kb)
+
+
+@_kb_route("DELETE", "/{kb_id}", status_code=204, tags=["Knowledge Base"])
+async def delete_knowledge_base(
+    kb_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete a knowledge base, its stored files, and its Qdrant collection."""
+    _require_write_access(db, current_user)
+    kb = get_owned_kb_or_404(kb_id, current_user, db)
+    qdrant_col = kb.qdrant_col
+    display_name = kb.display_name
+
+    invalidate_kb_cache(qdrant_col)
+    _invalidate_collection_exists_cache(qdrant_col)
+    crud.delete_kb(db, kb)
+    # Remove stored files on disk for this KB
+    shutil.rmtree(Path(settings.UPLOAD_STORAGE_DIR) / kb_id, ignore_errors=True)
+
+    try:
+        delete_collection(qdrant_col)
+    except Exception as exc:
+        logger.error("KB %s DB row deleted but Qdrant deletion failed: %s", kb_id, exc)
+        _audit(db, "KB_DELETE_QDRANT_FAIL", request, current_user, kb_id,
+               qdrant_col=qdrant_col, error=str(exc))
+    else:
+        _audit(db, "KB_DELETE", request, current_user, kb_id, display_name=display_name)
+
+
+# ---------------------------------------------------------------------------
+# Upload & Sample Document
+# ---------------------------------------------------------------------------
+
+@router.post("/upload", response_model=UploadResponse, tags=["Ingestion"])
+@limiter.limit(settings.RATE_LIMIT_API)
+async def upload_file(
+    request: Request,
+    file: UploadFile = File(...),
+    kb_id: Optional[str] = Form(None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Upload and ingest a document into an owned knowledge base.
+    Direct POST /upload without kb_id returns 400.
+    """
+    if not kb_id or not kb_id.strip():
+        raise _bad_request("kb_id is required.")
+    kb = get_owned_kb_or_404(kb_id.strip(), current_user, db)
+    doc = await _stage_upload(db, kb, current_user, file)
+    return await _ingest_upload(db, kb, doc, current_user, request, raise_on_error=True)
+
+
+@_kb_route("POST", "/{kb_id}/documents", response_model=UploadResponse, tags=["Ingestion"])
+@limiter.limit(settings.RATE_LIMIT_API)
+async def upload_kb_document(
+    kb_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    stream: int = Query(0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Upload and ingest a document into a specific owned KB, recording failed stages for retry.
+    Pass `?stream=1` or `Accept: application/x-ndjson` to receive live NDJSON stage progress
+    events without client polling.
+    """
+    kb = get_owned_kb_or_404(kb_id, current_user, db)
+    doc = await _stage_upload(db, kb, current_user, file)
+    if stream == 1 or "application/x-ndjson" in request.headers.get("accept", "").lower():
+        return _stream_upload(request, kb.id, doc.id, current_user.id)
+    return await _ingest_upload(db, kb, doc, current_user, request, raise_on_error=False)
+
+
+@_kb_route("POST", "/{kb_id}/sample-document", response_model=UploadResponse, tags=["Ingestion"])
+@limiter.limit(settings.RATE_LIMIT_API)
+async def ingest_sample_document(
+    kb_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Ingest a bundled sample document through the normal pipeline.
+    Marked as `is_sample=True` and excluded from user storage/doc quotas.
+    """
+    _require_ingestion_access(db, current_user)
+    kb = get_owned_kb_or_404(kb_id, current_user, db)
+
+    sample_src = PROJECT_ROOT / "knowledge" / "company_policies.txt"
+    if sample_src.exists():
+        content, name = sample_src.read_bytes(), "sample_company_guide.txt"
+    else:
+        content, name = _DEFAULT_SAMPLE_DOC.encode("utf-8"), "sample_getting_started.md"
+
+    doc_id = str(uuid.uuid4())
+    path = _ensure_staging_dir(kb.id, doc_id) / name
+    path.write_bytes(content)
+    doc = _new_document(
+        kb, current_user, doc_id=doc_id, filename=name,
+        content_hash=hashlib.sha256(content).hexdigest(),
+        size=len(content), path=str(path), is_sample=True,
+    )
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+
+    try:
+        result = await _run_document_ingestion(db, kb, doc)
+    except Exception as exc:
+        if not isinstance(exc, IngestionError):
+            logger.error("Sample document ingestion failed for KB %s: %s", kb.id, exc, exc_info=True)
+        raise _ingestion_http_error(exc, "Sample document ingestion failed.", value_error_is_400=False)
+    return _finish_ingestion(db, kb, doc, current_user, request, result, "SAMPLE_UPLOAD")
+
+
+# ---------------------------------------------------------------------------
+# Document Listing, Content Preview, Retry, and Purge Deletion
+# ---------------------------------------------------------------------------
 
 def _to_doc_response(doc: DocumentRecord) -> DocumentItemResponse:
     return DocumentItemResponse(
@@ -264,924 +972,6 @@ def _to_doc_response(doc: DocumentRecord) -> DocumentItemResponse:
         updated_at=doc.updated_at,
     )
 
-
-def _ensure_staging_dir(kb_id: str, doc_id: str) -> Path:
-    """Create and restrict (0700) the transient staging directory for an uploaded document."""
-    base_dir = Path(settings.UPLOAD_STORAGE_DIR) / kb_id / doc_id
-    base_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(base_dir, 0o700)
-    except OSError:
-        pass
-    return base_dir
-
-
-def _delete_staged_file(file_path: Optional[str]) -> None:
-    """Remove a temporary uploaded file and its staging directory from disk."""
-    if not file_path:
-        return
-    try:
-        p = Path(file_path)
-        p.unlink(missing_ok=True)
-        shutil.rmtree(p.parent, ignore_errors=True)
-    except Exception as exc:
-        logger.debug("Could not delete staged upload '%s': %s", file_path, exc)
-
-
-def _cleanup_expired_staged_files() -> None:
-    """Delete staged failed/orphaned upload files older than UPLOAD_STAGING_TTL_SECONDS."""
-    ttl = settings.UPLOAD_STAGING_TTL_SECONDS
-    if ttl <= 0:
-        return
-    root = Path(settings.UPLOAD_STORAGE_DIR)
-    if not root.exists():
-        return
-    cutoff = time.time() - ttl
-    try:
-        for kb_dir in root.iterdir():
-            if not kb_dir.is_dir():
-                continue
-            for doc_dir in kb_dir.iterdir():
-                if not doc_dir.is_dir():
-                    continue
-                try:
-                    mtime = doc_dir.stat().st_mtime
-                    if mtime < cutoff:
-                        shutil.rmtree(doc_dir, ignore_errors=True)
-                except OSError:
-                    pass
-            try:
-                if not any(kb_dir.iterdir()):
-                    kb_dir.rmdir()
-            except OSError:
-                pass
-    except Exception as exc:
-        logger.debug("Failed sweeping expired staged uploads: %s", exc)
-
-
-def _validate_uploaded_file_content(dest_path: Path, suffix: str, max_bytes: int) -> None:
-    """Verify actual file signature/structure matches the declared extension and is not a zip-bomb."""
-    if dest_path.stat().st_size == 0:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-
-    with open(dest_path, "rb") as fh:
-        head = fh.read(4096)
-
-    if suffix == ".pdf":
-        stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n")
-        if not stripped.startswith(b"%PDF-"):
-            raise HTTPException(
-                status_code=400,
-                detail="File content does not match PDF signature (%PDF-).",
-            )
-        return
-
-    if suffix == ".docx":
-        if not head.startswith(b"PK\x03\x04") or not zipfile.is_zipfile(dest_path):
-            raise HTTPException(
-                status_code=400,
-                detail="File content is not a valid DOCX archive.",
-            )
-        max_uncompressed = min(max_bytes * 5, 50 * 1024 * 1024)
-        total_uncompressed = 0
-        try:
-            with zipfile.ZipFile(dest_path, "r") as zf:
-                names = set(zf.namelist())
-                if "[Content_Types].xml" not in names or "word/document.xml" not in names:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Archive is missing required DOCX document structure.",
-                    )
-                for info in zf.infolist():
-                    if info.is_dir():
-                        continue
-                    with zf.open(info, "r") as member:
-                        while chunk := member.read(UPLOAD_READ_CHUNK_SIZE):
-                            total_uncompressed += len(chunk)
-                            if total_uncompressed > max_uncompressed:
-                                raise HTTPException(
-                                    status_code=400,
-                                    detail="DOCX uncompressed content exceeds safety limit.",
-                                )
-        except HTTPException:
-            raise
-        except Exception:
-            raise HTTPException(status_code=400, detail="Invalid or corrupted DOCX archive.")
-        return
-
-    if suffix in {".txt", ".md", ".csv", ".json"}:
-        if b"\x00" in head:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Binary content is not allowed in {suffix} files.",
-            )
-        if head.startswith((b"MZ", b"\x7fELF", b"%PDF-", b"PK\x03\x04", b"\x89PNG", b"\xff\xd8\xff")):
-            raise HTTPException(
-                status_code=400,
-                detail=f"File content signature does not match {suffix} text format.",
-            )
-        try:
-            with open(dest_path, "rb") as fh:
-                while chunk := fh.read(UPLOAD_READ_CHUNK_SIZE):
-                    if b"\x00" in chunk:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=f"Binary content is not allowed in {suffix} files.",
-                        )
-                    chunk.decode("utf-8")
-        except HTTPException:
-            raise
-        except UnicodeDecodeError:
-            raise HTTPException(
-                status_code=400,
-                detail=f"File must be valid UTF-8 text for {suffix} format.",
-            )
-
-
-async def _save_upload_to_disk(
-    file: UploadFile,
-    kb_id: str,
-    doc_id: str,
-    safe_filename: str,
-    max_bytes: int,
-    remaining_storage_bytes: Optional[int] = None,
-) -> Tuple[str, int, str]:
-    """Stream upload to transient staging storage (0700), enforcing size/type/quota and computing sha256."""
-    _cleanup_expired_staged_files()
-    base_dir = _ensure_staging_dir(kb_id, doc_id)
-    dest_path = base_dir / safe_filename
-
-    total = 0
-    hasher = hashlib.sha256()
-    try:
-        with open(dest_path, "wb") as out:
-            while chunk := await file.read(UPLOAD_READ_CHUNK_SIZE):
-                total += len(chunk)
-                if total > max_bytes:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"File exceeds the {settings.QUOTA_MAX_UPLOAD_MB} MB upload limit.",
-                    )
-                if remaining_storage_bytes is not None and total > remaining_storage_bytes:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"Workspace storage limit ({settings.QUOTA_MAX_STORAGE_MB} MB) exceeded.",
-                    )
-                hasher.update(chunk)
-                out.write(chunk)
-        _validate_uploaded_file_content(dest_path, Path(safe_filename).suffix.lower(), max_bytes)
-    except BaseException:
-        dest_path.unlink(missing_ok=True)
-        shutil.rmtree(base_dir, ignore_errors=True)
-        raise
-    return str(dest_path), total, hasher.hexdigest()
-
-
-async def _run_document_ingestion(
-    db: Session,
-    kb: KnowledgeBase,
-    doc: DocumentRecord,
-    file_path: str,
-    on_progress: Optional[Callable[[str, int], None]] = None,
-) -> Dict:
-    """Execute ingestion through stages and update DocumentRecord."""
-    from app.db.session import SessionLocal
-
-    def _emit(stage: str, pct: int) -> None:
-        if on_progress:
-            try:
-                on_progress(stage, pct)
-            except Exception:
-                pass
-
-    def _progress(stage: str, pct: int) -> None:
-        s = SessionLocal()
-        try:
-            crud.update_document_stage(s, doc.id, stage, progress=pct)
-        finally:
-            s.close()
-        _emit(stage, pct)
-
-    try:
-        crud.update_document_stage(db, doc.id, "parsing", progress=25)
-        _emit("parsing", 25)
-        async with _ingest_semaphore:
-            result = await run_in_threadpool(
-                ingest_file,
-                file_path,
-                collection_name=kb.qdrant_col,
-                source_name=doc.filename,
-                progress_callback=_progress,
-            )
-    except Exception as exc:
-        err_code, err_msg = _classify_error(exc)
-        logger.error("Ingestion failed for KB %s doc %s (%s): %s", kb.id, doc.id, err_code, exc, exc_info=True)
-        crud.update_document_stage(
-            db,
-            doc.id,
-            "failed",
-            progress=0,
-            error_code=err_code,
-            error_message=err_msg,
-        )
-        raise
-
-    chunk_count = int(result.get("chunks", 0) or 0)
-    if chunk_count == 0 and result.get("status") == "empty":
-        crud.update_document_stage(
-            db,
-            doc.id,
-            "failed",
-            progress=0,
-            error_code="parse_error",
-            error_message="No readable text chunks could be extracted from this file.",
-        )
-        raise IngestionError("No readable text chunks could be extracted from this file.")
-
-    invalidate_kb_cache(kb.qdrant_col)
-    # Zero-retention: immediately delete staged raw file after successful indexing
-    _delete_staged_file(file_path)
-    crud.update_document_stage(
-        db,
-        doc.id,
-        "indexed",
-        progress=100,
-        chunks_count=chunk_count,
-        error_code=None,
-        error_message=None,
-        clear_storage_path=True,
-    )
-    crud.mark_onboarding_step(db, kb.owner_id, "doc_uploaded", True)
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Knowledge Base CRUD (supports /knowledge-bases and /kbs aliases)
-# ---------------------------------------------------------------------------
-
-@router.get("/knowledge-bases", response_model=List[KBListItem], tags=["Knowledge Base"])
-@router.get("/kbs", response_model=List[KBListItem], tags=["Knowledge Base"])
-async def list_knowledge_bases(
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """List knowledge bases owned by the current workspace with computed state and counts."""
-    kbs = crud.list_kbs_for_user(db, get_workspace_owner_id(current_user))
-    if not kbs:
-        return []
-
-    docs_by_kb = crud.list_documents_for_kbs(db, [kb.id for kb in kbs])
-    exists_flags = await asyncio.gather(
-        *(run_in_threadpool(_cached_collection_exists, kb.qdrant_col) for kb in kbs)
-    )
-
-    # Never auto-delete DB rows inside a GET endpoint — transient Qdrant errors or
-    # missing collections only log warnings so customer data is never wiped.
-    missing_col_ids = set()
-    for kb, exists in zip(kbs, exists_flags):
-        if exists is False:
-            logger.warning(
-                "KB '%s' (id=%s): Qdrant collection '%s' reported missing; keeping DB record.",
-                kb.display_name,
-                kb.id,
-                kb.qdrant_col,
-            )
-        if not exists:
-            missing_col_ids.add(kb.id)
-
-    # Only query Qdrant vector counts for KBs without SQL DocumentRecord rows (legacy collections)
-    empty_doc_kbs = [kb for kb in kbs if not docs_by_kb.get(kb.id) and kb.id not in missing_col_ids]
-    vec_counts_by_id: Dict[str, int] = {}
-    if empty_doc_kbs:
-        vec_counts = await asyncio.gather(
-            *(run_in_threadpool(_kb_vectors_count, kb) for kb in empty_doc_kbs)
-        )
-        vec_counts_by_id = {kb.id: cnt for kb, cnt in zip(empty_doc_kbs, vec_counts)}
-
-    return [
-        _to_kb_list_item(
-            db,
-            kb,
-            docs=docs_by_kb.get(kb.id, []),
-            qdrant_vectors_count=vec_counts_by_id.get(kb.id, 0),
-        )
-        for kb in kbs
-    ]
-
-
-@router.get("/knowledge-bases/{kb_id}", response_model=KBResponse, tags=["Knowledge Base"])
-@router.get("/kbs/{kb_id}", response_model=KBResponse, tags=["Knowledge Base"])
-async def get_knowledge_base(
-    kb_id: str,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Return detail for a single owned knowledge base including computed state."""
-    kb = get_owned_kb_or_404(kb_id, current_user, db)
-    docs = crud.list_documents_for_kbs(db, [kb.id]).get(kb.id, [])
-    vec_count = await run_in_threadpool(_kb_vectors_count, kb) if not docs else 0
-    return _to_kb_response(db, kb, docs=docs, qdrant_vectors_count=vec_count)
-
-
-@router.post("/knowledge-bases", response_model=KBResponse, status_code=201, tags=["Knowledge Base"])
-@router.post("/kbs", response_model=KBResponse, status_code=201, tags=["Knowledge Base"])
-@limiter.limit(settings.RATE_LIMIT_API)
-async def create_knowledge_base(
-    request: Request,
-    body: CreateKBRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Create a new knowledge base in `test` or `live` environment."""
-    owner_id = _require_write_access(db, current_user)
-
-    try:
-        kb = crud.create_kb(db, owner_id, body.display_name, environment=body.environment)
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-
-    try:
-        await run_in_threadpool(ensure_collection, kb.qdrant_col)
-    except Exception as exc:
-        logger.error("Failed to create Qdrant collection for KB %s: %s", kb.id, exc)
-        crud.delete_kb(db, kb)
-        raise HTTPException(status_code=500, detail="Could not provision vector store collection.")
-
-    _invalidate_collection_exists_cache(kb.qdrant_col)
-    crud.mark_onboarding_step(db, owner_id, "kb_created", True)
-    crud.write_audit(
-        db,
-        "KB_CREATE",
-        user_id=current_user.id,
-        kb_id=kb.id,
-        ip_addr=get_client_ip(request),
-        extra={"display_name": kb.display_name, "environment": kb.environment},
-    )
-    return _to_kb_response(db, kb, docs=[], qdrant_vectors_count=0)
-
-
-@router.patch("/knowledge-bases/{kb_id}", response_model=KBResponse, tags=["Knowledge Base"])
-@router.patch("/kbs/{kb_id}", response_model=KBResponse, tags=["Knowledge Base"])
-async def update_knowledge_base(
-    kb_id: str,
-    request: Request,
-    body: UpdateKBRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Update display name or pipeline settings on an owned knowledge base."""
-    _require_write_access(db, current_user)
-    kb = get_owned_kb_or_404(kb_id, current_user, db)
-    try:
-        kb = crud.update_kb(
-            db,
-            kb,
-            display_name=body.display_name,
-            pipeline_settings=body.pipeline_settings,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-
-    crud.write_audit(
-        db,
-        "KB_UPDATE",
-        user_id=current_user.id,
-        kb_id=kb.id,
-        ip_addr=get_client_ip(request),
-        extra={"display_name": kb.display_name},
-    )
-    return _to_kb_response(db, kb)
-
-
-@router.post("/knowledge-bases/{kb_id}/promote", response_model=KBResponse, status_code=201, tags=["Knowledge Base"])
-@router.post("/kbs/{kb_id}/promote", response_model=KBResponse, status_code=201, tags=["Knowledge Base"])
-async def promote_to_live(
-    kb_id: str,
-    request: Request,
-    body: PromoteKBRequest = PromoteKBRequest(),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """
-    Copy pipeline settings (not documents) from a test KB to a target live KB,
-    or create a new live KB with those settings.
-    """
-    owner_id = _require_write_access(db, current_user)
-    source_kb = get_owned_kb_or_404(kb_id, current_user, db)
-    if source_kb.environment == "live":
-        raise HTTPException(status_code=400, detail="Source knowledge base is already in live environment.")
-
-    settings_copy = source_kb.get_pipeline_settings()
-
-    if body.target_kb_id:
-        target_kb = get_owned_kb_or_404(body.target_kb_id, current_user, db)
-        if target_kb.environment != "live":
-            raise HTTPException(status_code=400, detail="Target knowledge base must be in live environment.")
-        target_kb = crud.update_kb(db, target_kb, pipeline_settings=settings_copy)
-    else:
-        target_name = (body.target_name or source_kb.display_name).strip()
-        try:
-            target_kb = crud.create_kb(
-                db,
-                owner_id,
-                target_name,
-                environment="live",
-                pipeline_settings=settings_copy,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc))
-
-        try:
-            ensure_collection(target_kb.qdrant_col)
-        except Exception as exc:
-            logger.error("Failed to create Qdrant collection for promoted KB %s: %s", target_kb.id, exc)
-            crud.delete_kb(db, target_kb)
-            raise HTTPException(status_code=500, detail="Could not provision live vector store collection.")
-
-    crud.write_audit(
-        db,
-        "KB_PROMOTE",
-        user_id=current_user.id,
-        kb_id=target_kb.id,
-        ip_addr=get_client_ip(request),
-        extra={"source_kb_id": source_kb.id, "target_kb_id": target_kb.id},
-    )
-    return _to_kb_response(db, target_kb)
-
-
-@router.delete("/knowledge-bases/{kb_id}", status_code=204, tags=["Knowledge Base"])
-@router.delete("/kbs/{kb_id}", status_code=204, tags=["Knowledge Base"])
-async def delete_knowledge_base(
-    kb_id: str,
-    request: Request,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Delete a knowledge base, its stored files, and its Qdrant collection."""
-    _require_write_access(db, current_user)
-    kb = get_owned_kb_or_404(kb_id, current_user, db)
-    qdrant_col = kb.qdrant_col
-    display_name = kb.display_name
-
-    invalidate_kb_cache(qdrant_col)
-    _invalidate_collection_exists_cache(qdrant_col)
-    crud.delete_kb(db, kb)
-
-    # Remove stored files on disk for this KB
-    kb_storage_dir = Path(settings.UPLOAD_STORAGE_DIR) / kb_id
-    shutil.rmtree(kb_storage_dir, ignore_errors=True)
-
-    try:
-        delete_collection(qdrant_col)
-    except Exception as exc:
-        logger.error("KB %s DB row deleted but Qdrant deletion failed: %s", kb_id, exc)
-        crud.write_audit(
-            db,
-            "KB_DELETE_QDRANT_FAIL",
-            user_id=current_user.id,
-            kb_id=kb_id,
-            ip_addr=get_client_ip(request),
-            extra={"qdrant_col": qdrant_col, "error": str(exc)},
-        )
-        return
-
-    crud.write_audit(
-        db,
-        "KB_DELETE",
-        user_id=current_user.id,
-        kb_id=kb_id,
-        ip_addr=get_client_ip(request),
-        extra={"display_name": display_name},
-    )
-
-
-# ---------------------------------------------------------------------------
-# Upload & Sample Document
-# ---------------------------------------------------------------------------
-
-def _stage_status_label(stage: str, progress: int) -> str:
-    if stage == "embedding" and progress >= 94:
-        return "Uploading vectors"
-    return _STAGE_LABELS.get(stage, stage.title())
-
-
-def _wants_ndjson_stream(request: Request, stream: int = 0) -> bool:
-    if stream == 1:
-        return True
-    accept = (request.headers.get("accept") or "").lower()
-    return "application/x-ndjson" in accept
-
-
-def _prepare_upload_record(
-    *,
-    file: UploadFile,
-    kb: KnowledgeBase,
-    current_user: User,
-    db: Session,
-) -> Tuple[str, str, str, int, int]:
-    """Validate permissions, type, and quota before streaming or indexing."""
-    owner_id = _require_ingestion_access(db, current_user)
-    raw_name = Path(file.filename or "document").name
-    safe_filename = re.sub(r"[^a-zA-Z0-9_.\- ]", "_", raw_name).strip().lstrip(".")
-    suffix = Path(safe_filename).suffix.lower()
-    if not safe_filename or suffix not in ALLOWED_UPLOAD_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported file type '{suffix}'. Allowed: {', '.join(sorted(ALLOWED_UPLOAD_EXTENSIONS))}",
-        )
-
-    doc_id = str(uuid.uuid4())
-    req_id = f"req_{uuid.uuid4().hex[:12]}"
-    max_bytes = settings.QUOTA_MAX_UPLOAD_MB * 1024 * 1024
-    max_storage_bytes = settings.QUOTA_MAX_STORAGE_MB * 1024 * 1024
-    used_storage_bytes = sum(
-        (d.size_bytes or 0)
-        for d in db.query(DocumentRecord)
-        .filter(
-            DocumentRecord.owner_id == owner_id,
-            DocumentRecord.is_sample.is_(False),
-            DocumentRecord.stage.notin_(("purged", "deleting")),
-        )
-        .all()
-    )
-    remaining_storage = max(0, max_storage_bytes - used_storage_bytes)
-    return safe_filename, doc_id, req_id, max_bytes, remaining_storage
-
-
-def _record_embedding_usage(
-    db: Session,
-    kb: KnowledgeBase,
-    *,
-    user_id: str,
-    request_id: str,
-    chunk_count: int,
-) -> None:
-    record_usage_and_cost_event(
-        db,
-        owner_id=kb.owner_id,
-        kb_id=kb.id,
-        event_type="embedding_tokens",
-        model_id=kb.get_pipeline_settings().get("embedding_model") or settings.EMBEDDING_MODEL,
-        embedding_tokens=max(1, chunk_count * 250),
-        ingested_pages=max(1, chunk_count),
-        user_id=user_id,
-        request_id=request_id,
-        environment=kb.environment or "test",
-    )
-
-
-async def _stage_upload_document(
-    *,
-    file: UploadFile,
-    kb: KnowledgeBase,
-    current_user: User,
-    db: Session,
-) -> Tuple[DocumentRecord, str, str, str, str]:
-    """Validate upload, persist staged file, and create the initial DocumentRecord."""
-    safe_filename, doc_id, req_id, max_bytes, remaining_storage = _prepare_upload_record(
-        file=file, kb=kb, current_user=current_user, db=db
-    )
-    stored_path, total, content_hash = await _save_upload_to_disk(
-        file,
-        kb.id,
-        doc_id,
-        safe_filename,
-        max_bytes,
-        remaining_storage_bytes=remaining_storage,
-    )
-    size_label = _format_size_label(total)
-
-    doc = DocumentRecord(
-        id=doc_id,
-        kb_id=kb.id,
-        owner_id=get_workspace_owner_id(current_user),
-        filename=safe_filename,
-        content_hash=content_hash,
-        size_bytes=total,
-        size_label=size_label,
-        stage="uploading",
-        progress=15,
-        is_sample=False,
-        uploaded_by=current_user.email,
-        request_id=req_id,
-        storage_path=stored_path,
-    )
-    try:
-        db.add(doc)
-        db.commit()
-        db.refresh(doc)
-    except Exception:
-        db.rollback()
-        _delete_staged_file(stored_path)
-        raise
-    return doc, stored_path, safe_filename, size_label, req_id
-
-
-async def _ingest_and_finalize_upload(
-    *,
-    request: Request,
-    kb: KnowledgeBase,
-    doc: DocumentRecord,
-    stored_path: str,
-    safe_filename: str,
-    size_label: str,
-    req_id: str,
-    current_user: User,
-    db: Session,
-    raise_on_ingest_error: bool,
-    on_progress: Optional[Callable[[str, int], None]] = None,
-) -> UploadResponse:
-    try:
-        result = await _run_document_ingestion(
-            db, kb, doc, stored_path, on_progress=on_progress
-        )
-    except Exception as exc:
-        if raise_on_ingest_error:
-            if isinstance(exc, IngestionError):
-                raise HTTPException(status_code=400, detail=str(exc))
-            if isinstance(exc, ValueError):
-                raise HTTPException(
-                    status_code=400,
-                    detail="The file could not be processed. It may be empty, corrupted, or in an unsupported layout.",
-                )
-            raise HTTPException(
-                status_code=500,
-                detail="Failed to process the file. Please try again or contact support.",
-            )
-        return UploadResponse(
-            document_id=doc.id,
-            kb_id=kb.id,
-            file=safe_filename,
-            chunks=0,
-            status="failed",
-            stage="failed",
-        )
-
-    chunk_count = int(result.get("chunks", 0) or 0)
-    _record_embedding_usage(
-        db, kb, user_id=current_user.id, request_id=req_id, chunk_count=chunk_count
-    )
-    crud.write_audit(
-        db,
-        "UPLOAD",
-        user_id=current_user.id,
-        kb_id=kb.id,
-        ip_addr=get_client_ip(request),
-        extra={"document_id": doc.id, "filename": safe_filename, "chunks": chunk_count, "size": size_label},
-    )
-    return UploadResponse(
-        document_id=doc.id,
-        kb_id=kb.id,
-        file=safe_filename,
-        chunks=chunk_count,
-        status=result.get("status", "success"),
-        stage="indexed",
-    )
-
-
-async def _handle_upload_internal(
-    *,
-    request: Request,
-    file: UploadFile,
-    kb: KnowledgeBase,
-    current_user: User,
-    db: Session,
-    raise_on_ingest_error: bool,
-) -> UploadResponse:
-    doc, stored_path, safe_filename, size_label, req_id = await _stage_upload_document(
-        file=file, kb=kb, current_user=current_user, db=db
-    )
-    return await _ingest_and_finalize_upload(
-        request=request,
-        kb=kb,
-        doc=doc,
-        stored_path=stored_path,
-        safe_filename=safe_filename,
-        size_label=size_label,
-        req_id=req_id,
-        current_user=current_user,
-        db=db,
-        raise_on_ingest_error=raise_on_ingest_error,
-    )
-
-
-@router.post("/upload", response_model=UploadResponse, tags=["Ingestion"])
-@limiter.limit(settings.RATE_LIMIT_API)
-async def upload_file(
-    request: Request,
-    file: UploadFile = File(...),
-    kb_id: Optional[str] = Form(None),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """
-    Upload and ingest a document into an owned knowledge base.
-    Direct POST /upload without kb_id returns 400.
-    """
-    if not kb_id or not kb_id.strip():
-        raise HTTPException(status_code=400, detail="kb_id is required.")
-    kb = get_owned_kb_or_404(kb_id.strip(), current_user, db)
-    return await _handle_upload_internal(
-        request=request,
-        file=file,
-        kb=kb,
-        current_user=current_user,
-        db=db,
-        raise_on_ingest_error=True,
-    )
-
-
-@router.post("/kbs/{kb_id}/documents", response_model=UploadResponse, tags=["Ingestion"])
-@router.post("/knowledge-bases/{kb_id}/documents", response_model=UploadResponse, tags=["Ingestion"])
-@limiter.limit(settings.RATE_LIMIT_API)
-async def upload_kb_document(
-    kb_id: str,
-    request: Request,
-    file: UploadFile = File(...),
-    stream: int = Query(0),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """
-    Upload and ingest a document into a specific owned KB, recording failed stages for retry.
-    Pass `?stream=1` or `Accept: application/x-ndjson` to receive live NDJSON stage progress
-    events without client polling.
-    """
-    kb = get_owned_kb_or_404(kb_id, current_user, db)
-    if not _wants_ndjson_stream(request, stream=stream):
-        return await _handle_upload_internal(
-            request=request,
-            file=file,
-            kb=kb,
-            current_user=current_user,
-            db=db,
-            raise_on_ingest_error=False,
-        )
-
-    doc, stored_path, safe_filename, size_label, req_id = await _stage_upload_document(
-        file=file, kb=kb, current_user=current_user, db=db
-    )
-    doc_id = doc.id
-    kb_id_val = kb.id
-    user_id_val = current_user.id
-
-    async def _event_stream():
-        from app.db.session import SessionLocal
-
-        loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[Optional[Dict]] = asyncio.Queue()
-
-        def _on_progress(stage: str, pct: int) -> None:
-            loop.call_soon_threadsafe(
-                queue.put_nowait,
-                {
-                    "type": "progress",
-                    "document_id": doc_id,
-                    "stage": stage,
-                    "status": _stage_status_label(stage, pct),
-                    "progress": pct,
-                },
-            )
-
-        async def _worker() -> None:
-            s = SessionLocal()
-            try:
-                worker_kb = s.query(KnowledgeBase).filter_by(id=kb_id_val).first()
-                worker_doc = s.query(DocumentRecord).filter_by(id=doc_id).first()
-                worker_user = s.query(User).filter_by(id=user_id_val).first()
-                if not worker_kb or not worker_doc or not worker_user:
-                    await queue.put({"type": "error", "detail": "Upload record not found."})
-                    return
-                resp = await _ingest_and_finalize_upload(
-                    request=request,
-                    kb=worker_kb,
-                    doc=worker_doc,
-                    stored_path=stored_path,
-                    safe_filename=safe_filename,
-                    size_label=size_label,
-                    req_id=req_id,
-                    current_user=worker_user,
-                    db=s,
-                    raise_on_ingest_error=False,
-                    on_progress=_on_progress,
-                )
-                await queue.put({"type": "complete", "result": resp.model_dump()})
-            except Exception as exc:
-                logger.error("Streaming upload failed for doc %s: %s", doc_id, exc, exc_info=True)
-                await queue.put({"type": "error", "detail": "Failed to process the file."})
-            finally:
-                s.close()
-                await queue.put(None)
-
-        task = asyncio.create_task(_worker())
-        yield json.dumps(
-            {
-                "type": "progress",
-                "document_id": doc_id,
-                "stage": "uploading",
-                "status": "Uploading",
-                "progress": 20,
-            }
-        ) + "\n"
-        try:
-            while True:
-                event = await queue.get()
-                if event is None:
-                    break
-                yield json.dumps(event) + "\n"
-        finally:
-            if not task.done():
-                await task
-
-    return StreamingResponse(
-        _event_stream(),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
-
-
-@router.post("/kbs/{kb_id}/sample-document", response_model=UploadResponse, tags=["Ingestion"])
-@router.post("/knowledge-bases/{kb_id}/sample-document", response_model=UploadResponse, tags=["Ingestion"])
-@limiter.limit(settings.RATE_LIMIT_API)
-async def ingest_sample_document(
-    kb_id: str,
-    request: Request,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """
-    Ingest a bundled sample document through the normal pipeline.
-    Marked as `is_sample=True` and excluded from user storage/doc quotas.
-    """
-    owner_id = _require_ingestion_access(db, current_user)
-    kb = get_owned_kb_or_404(kb_id, current_user, db)
-
-    sample_src = PROJECT_ROOT / "knowledge" / "company_policies.txt"
-    if sample_src.exists():
-        sample_bytes = sample_src.read_bytes()
-        sample_name = "sample_company_guide.txt"
-    else:
-        sample_bytes = _DEFAULT_SAMPLE_DOC.encode("utf-8")
-        sample_name = "sample_getting_started.md"
-
-    doc_id = str(uuid.uuid4())
-    req_id = f"req_{uuid.uuid4().hex[:12]}"
-    dest_path = _ensure_staging_dir(kb.id, doc_id) / sample_name
-    dest_path.write_bytes(sample_bytes)
-
-    doc = DocumentRecord(
-        id=doc_id,
-        kb_id=kb.id,
-        owner_id=owner_id,
-        filename=sample_name,
-        content_hash=hashlib.sha256(sample_bytes).hexdigest(),
-        size_bytes=len(sample_bytes),
-        size_label=_format_size_label(len(sample_bytes)),
-        stage="uploading",
-        progress=15,
-        is_sample=True,
-        uploaded_by=current_user.email,
-        request_id=req_id,
-        storage_path=str(dest_path),
-    )
-    db.add(doc)
-    db.commit()
-    db.refresh(doc)
-
-    try:
-        result = await _run_document_ingestion(db, kb, doc, str(dest_path))
-    except IngestionError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        logger.error("Sample document ingestion failed for KB %s: %s", kb.id, exc, exc_info=True)
-        raise HTTPException(status_code=500, detail="Sample document ingestion failed.")
-
-    chunk_count = int(result.get("chunks", 0) or 0)
-    _record_embedding_usage(
-        db, kb, user_id=current_user.id, request_id=req_id, chunk_count=chunk_count
-    )
-    crud.write_audit(
-        db,
-        "SAMPLE_UPLOAD",
-        user_id=current_user.id,
-        kb_id=kb.id,
-        ip_addr=get_client_ip(request),
-        extra={"document_id": doc.id, "filename": sample_name, "chunks": chunk_count},
-    )
-    return UploadResponse(
-        document_id=doc.id,
-        kb_id=kb.id,
-        file=sample_name,
-        chunks=chunk_count,
-        status="success",
-        stage="indexed",
-        is_sample=True,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Document Listing, Content Preview, Retry, and Purge Deletion
-# ---------------------------------------------------------------------------
 
 def _get_qdrant_file_counts(collection_name: str) -> Dict[str, int]:
     """Return per-file chunk counts for a collection without downloading chunk text."""
@@ -1219,7 +1009,7 @@ def _get_qdrant_file_counts(collection_name: str) -> Dict[str, int]:
         except Exception as exc:
             logger.debug("Facet file-count failed for '%s': %s", collection_name, exc)
 
-    counts: Dict[str, int] = {}
+    scanned: Counter = Counter()
     offset = None
     while True:
         records, next_offset = client.scroll(
@@ -1233,15 +1023,49 @@ def _get_qdrant_file_counts(collection_name: str) -> Dict[str, int]:
             payload = rec.payload or {}
             fn = payload.get("source_file") or payload.get("source")
             if fn:
-                counts[fn] = counts.get(fn, 0) + 1
+                scanned[fn] += 1
         if next_offset is None or not records:
             break
         offset = next_offset
-    return counts
+    return dict(scanned)
 
 
-@router.get("/knowledge-bases/{kb_id}/documents", response_model=List[DocumentItemResponse], tags=["Knowledge Base"])
-@router.get("/kbs/{kb_id}/documents", response_model=List[DocumentItemResponse], tags=["Knowledge Base"])
+def _legacy_documents(db: Session, kb_id: str, file_counts: Dict[str, int]) -> List[DocumentItemResponse]:
+    """Describe files that exist only in Qdrant, enriched from old UPLOAD audit entries."""
+    meta: Dict[str, Tuple[str, str]] = {}
+    logs = (
+        db.query(AuditLog)
+        .filter(AuditLog.kb_id == kb_id, AuditLog.action == "UPLOAD")
+        .order_by(AuditLog.created_at.desc())
+        .all()
+    )
+    for log in logs:
+        with contextlib.suppress(Exception):
+            data = json.loads(log.extra or "")
+            name = data.get("filename")
+            if name and name not in meta:
+                meta[name] = (data.get("size", "—"), log.created_at.strftime("%b %d, %Y"))
+
+    items = []
+    for name, count in file_counts.items():
+        size, added = meta.get(name, ("—", "In Vector Store"))
+        items.append(
+            DocumentItemResponse(
+                id=f"{'legacy' if name in meta else 'qdrant'}:{name}",
+                kb_id=kb_id,
+                filename=name,
+                status="Indexed",
+                stage="indexed",
+                progress=100,
+                chunks=count,
+                size=size,
+                added=added,
+            )
+        )
+    return items
+
+
+@_kb_route("GET", "/{kb_id}/documents", response_model=List[DocumentItemResponse], tags=["Knowledge Base"])
 async def list_kb_documents(
     kb_id: str,
     current_user: User = Depends(get_current_user),
@@ -1250,74 +1074,62 @@ async def list_kb_documents(
     """List documents in an owned knowledge base with pipeline stages and error info."""
     kb = get_owned_kb_or_404(kb_id, current_user, db)
     doc_rows = crud.list_documents_for_kb(db, kb.id, get_workspace_owner_id(current_user))
-
-    items: List[DocumentItemResponse] = [_to_doc_response(d) for d in doc_rows]
     # When SQL tracks documents for this KB, skip Qdrant scans and never resurrect
     # deleted/missing documents from audit_log.
-    if items:
-        return items
+    if doc_rows:
+        return [_to_doc_response(d) for d in doc_rows]
 
-    qdrant_col = kb.qdrant_col
-    qdrant_file_counts: Dict[str, int] = {}
     try:
-        qdrant_file_counts = await run_in_threadpool(
-            _get_qdrant_file_counts,
-            qdrant_col,
-        )
+        file_counts = await run_in_threadpool(_get_qdrant_file_counts, kb.qdrant_col)
     except Exception as exc:
         logger.debug("Could not count Qdrant files for KB %s: %s", kb.id, exc)
-
-    if not qdrant_file_counts:
         return []
+    return _legacy_documents(db, kb.id, file_counts) if file_counts else []
 
-    # Only enrich files that actually exist in Qdrant with legacy upload metadata.
-    audit_meta_by_filename: Dict[str, Tuple[str, str]] = {}
-    logs = (
-        db.query(AuditLog)
-        .filter(AuditLog.kb_id == kb.id, AuditLog.action == "UPLOAD")
-        .order_by(AuditLog.created_at.desc())
-        .all()
-    )
-    for log in logs:
-        if not log.extra:
-            continue
-        try:
-            data = json.loads(log.extra)
-            fn = data.get("filename")
-            if fn and fn not in audit_meta_by_filename:
-                audit_meta_by_filename[fn] = (
-                    data.get("size", "—"),
-                    log.created_at.strftime("%b %d, %Y"),
-                )
-        except Exception:
-            pass
 
-    for fn, count in qdrant_file_counts.items():
-        if fn in audit_meta_by_filename:
-            size_label, added_label = audit_meta_by_filename[fn]
-            doc_id = f"legacy:{fn}"
-        else:
-            size_label, added_label = "—", "In Vector Store"
-            doc_id = f"qdrant:{fn}"
-        items.append(
-            DocumentItemResponse(
-                id=doc_id,
-                kb_id=kb.id,
-                filename=fn,
-                status="Indexed",
-                stage="indexed",
-                progress=100,
-                chunks=count,
-                size=size_label,
-                added=added_label,
-            )
+def _indexed_chunks(collection_name: str, filename: str) -> List[Dict]:
+    chunks: List[Dict] = []
+    try:
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+        records, _ = get_client().scroll(
+            collection_name=collection_name,
+            scroll_filter=Filter(
+                should=[
+                    FieldCondition(key=key, match=MatchValue(value=filename))
+                    for key in ("source_file", "source")
+                ]
+            ),
+            limit=100,
+            with_payload=True,
+            with_vectors=False,
         )
+        for rec in records:
+            payload = rec.payload or {}
+            chunks.append(
+                {
+                    "chunk_index": payload.get("chunk_index", len(chunks)),
+                    "text": payload.get("text", ""),
+                    "page": payload.get("page"),
+                    "rows": payload.get("rows"),
+                }
+            )
+        chunks.sort(key=lambda c: c.get("chunk_index") or 0)
+    except Exception as exc:
+        logger.debug("Scroll chunks for content preview failed: %s", exc)
+    return chunks
 
-    return items
+
+def _staged_text(doc: Optional[DocumentRecord]) -> str:
+    if doc and doc.storage_path:
+        path = Path(doc.storage_path)
+        if path.suffix.lower() in TEXT_EXTENSIONS and path.exists():
+            with contextlib.suppress(Exception):
+                return path.read_text(encoding="utf-8", errors="replace")[:50000]
+    return ""
 
 
-@router.get("/knowledge-bases/{kb_id}/documents/content", tags=["Knowledge Base"])
-@router.get("/kbs/{kb_id}/documents/content", tags=["Knowledge Base"])
+@_kb_route("GET", "/{kb_id}/documents/content", tags=["Knowledge Base"])
 async def get_document_content_by_filename(
     kb_id: str,
     filename: str = Query(..., min_length=1, max_length=255),
@@ -1327,54 +1139,20 @@ async def get_document_content_by_filename(
     """Retrieve stored document text or indexed chunks for citation highlighting (CHAT-1)."""
     kb = get_owned_kb_or_404(kb_id, current_user, db)
     doc = crud.get_owned_document_by_filename(db, kb.id, get_workspace_owner_id(current_user), filename)
-
-    chunks_text: List[Dict] = []
-    try:
-        from qdrant_client.models import FieldCondition, Filter, MatchValue
-
-        client = get_client()
-        records, _ = client.scroll(
-            collection_name=kb.qdrant_col,
-            scroll_filter=Filter(
-                should=[
-                    FieldCondition(key="source_file", match=MatchValue(value=filename)),
-                    FieldCondition(key="source", match=MatchValue(value=filename)),
-                ]
-            ),
-            limit=100,
-            with_payload=True,
-            with_vectors=False,
-        )
-        for rec in records:
-            payload = rec.payload or {}
-            chunks_text.append(
-                {
-                    "chunk_index": payload.get("chunk_index", len(chunks_text)),
-                    "text": payload.get("text", ""),
-                    "page": payload.get("page"),
-                    "rows": payload.get("rows"),
-                }
-            )
-        chunks_text.sort(key=lambda c: (c.get("chunk_index") or 0))
-    except Exception as exc:
-        logger.debug("Scroll chunks for content preview failed: %s", exc)
-
-    raw_text = ""
-    if doc and doc.storage_path and Path(doc.storage_path).exists():
-        ext = Path(doc.storage_path).suffix.lower()
-        if ext in {".txt", ".md", ".csv", ".json"}:
-            try:
-                raw_text = Path(doc.storage_path).read_text(encoding="utf-8", errors="replace")[:50000]
-            except Exception:
-                pass
-
     return {
         "kb_id": kb.id,
         "filename": filename,
         "document_id": doc.id if doc else None,
-        "raw_text": raw_text,
-        "chunks": chunks_text,
+        "raw_text": _staged_text(doc),
+        "chunks": _indexed_chunks(kb.qdrant_col, filename),
     }
+
+
+def _get_owned_document_or_404(db: Session, doc_id: str, owner_id: str) -> DocumentRecord:
+    doc = crud.get_owned_document(db, doc_id, owner_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return doc
 
 
 @router.post("/documents/{doc_id}/retry", response_model=UploadResponse, tags=["Ingestion"])
@@ -1387,64 +1165,29 @@ async def retry_document_ingestion(
 ):
     """Retry ingestion for a failed document owned by the caller's workspace."""
     owner_id = _require_ingestion_access(db, current_user)
-    doc = crud.get_owned_document(db, doc_id, owner_id)
-    if not doc:
-        raise HTTPException(status_code=404, detail="Document not found.")
-
+    doc = _get_owned_document_or_404(db, doc_id, owner_id)
     kb = get_owned_kb_or_404(doc.kb_id, current_user, db)
     if not doc.storage_path or not Path(doc.storage_path).exists():
-        raise HTTPException(
-            status_code=400,
-            detail="Stored file is no longer available for retry. Please upload the file again.",
-        )
+        raise _bad_request("Stored file is no longer available for retry. Please upload the file again.")
 
-    doc.request_id = f"req_{uuid.uuid4().hex[:12]}"
+    doc.request_id = _new_request_id()
     crud.update_document_stage(db, doc.id, "queued", progress=10, error_code=None, error_message=None)
-
     try:
-        result = await _run_document_ingestion(db, kb, doc, doc.storage_path)
-    except IngestionError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="The file could not be processed. It may be empty, corrupted, or in an unsupported layout.",
-        )
+        result = await _run_document_ingestion(db, kb, doc)
     except Exception as exc:
-        logger.error("Retry ingestion failed for doc %s: %s", doc.id, exc, exc_info=True)
-        raise HTTPException(status_code=500, detail="Document ingestion retry failed.")
-
-    chunk_count = int(result.get("chunks", 0) or 0)
-    _record_embedding_usage(
-        db, kb, user_id=current_user.id, request_id=doc.request_id, chunk_count=chunk_count
-    )
-    crud.write_audit(
-        db,
-        "DOCUMENT_RETRY",
-        user_id=current_user.id,
-        kb_id=kb.id,
-        ip_addr=get_client_ip(request),
-        extra={"document_id": doc.id, "filename": doc.filename, "chunks": chunk_count},
-    )
-    return UploadResponse(
-        document_id=doc.id,
-        kb_id=kb.id,
-        file=doc.filename,
-        chunks=chunk_count,
-        status="success",
-        stage="indexed",
-        is_sample=bool(doc.is_sample),
-    )
+        if not isinstance(exc, ValueError):
+            logger.error("Retry ingestion failed for doc %s: %s", doc.id, exc, exc_info=True)
+        raise _ingestion_http_error(exc, "Document ingestion retry failed.")
+    return _finish_ingestion(db, kb, doc, current_user, request, result, "DOCUMENT_RETRY")
 
 
 def _purge_document(
     db: Session,
-    *,
     kb: KnowledgeBase,
     filename: str,
     doc: Optional[DocumentRecord],
-    user_id: str,
-    ip_addr: str,
+    user: User,
+    request: Request,
 ) -> None:
     """
     Mark document as deleting (immediately excluded from retrieval),
@@ -1453,37 +1196,22 @@ def _purge_document(
     if doc:
         crud.update_document_stage(db, doc.id, "deleting", progress=0)
 
-    success = delete_file_chunks(kb.qdrant_col, filename)
-    if not success:
+    if not delete_file_chunks(kb.qdrant_col, filename):
+        message = f"Failed to delete chunks for '{filename}' from vector store."
         if doc:
             crud.update_document_stage(
-                db,
-                doc.id,
-                "failed",
-                error_code="purge_error",
-                error_message=f"Failed to delete chunks for '{filename}' from vector store.",
+                db, doc.id, "failed", error_code="purge_error", error_message=message
             )
         logger.error("Failed to delete chunks for '%s' in collection '%s'", filename, kb.qdrant_col)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to delete chunks for '{filename}' from vector store.",
-        )
+        raise HTTPException(status_code=500, detail=message)
 
     invalidate_kb_cache(kb.qdrant_col)
     crud.delete_file_audit_logs(db, kb.id, filename)
-
     if doc:
         _delete_staged_file(doc.storage_path)
         crud.update_document_stage(db, doc.id, "purged", progress=100, chunks_count=0)
-
-    crud.write_audit(
-        db,
-        "DOCUMENT_DELETE",
-        user_id=user_id,
-        kb_id=kb.id,
-        ip_addr=ip_addr,
-        extra={"filename": filename, "document_id": doc.id if doc else None},
-    )
+    _audit(db, "DOCUMENT_DELETE", request, user, kb.id,
+           filename=filename, document_id=doc.id if doc else None)
 
 
 @router.delete("/documents/{doc_id}", status_code=204, tags=["Knowledge Base"])
@@ -1495,22 +1223,12 @@ async def delete_document_by_id(
 ):
     """Delete and purge a document by its ID."""
     owner_id = _require_write_access(db, current_user)
-    doc = crud.get_owned_document(db, doc_id, owner_id)
-    if not doc:
-        raise HTTPException(status_code=404, detail="Document not found.")
+    doc = _get_owned_document_or_404(db, doc_id, owner_id)
     kb = get_owned_kb_or_404(doc.kb_id, current_user, db)
-    _purge_document(
-        db,
-        kb=kb,
-        filename=doc.filename,
-        doc=doc,
-        user_id=current_user.id,
-        ip_addr=get_client_ip(request),
-    )
+    _purge_document(db, kb, doc.filename, doc, current_user, request)
 
 
-@router.delete("/knowledge-bases/{kb_id}/documents/{filename:path}", status_code=204, tags=["Knowledge Base"])
-@router.delete("/kbs/{kb_id}/documents/{filename:path}", status_code=204, tags=["Knowledge Base"])
+@_kb_route("DELETE", "/{kb_id}/documents/{filename:path}", status_code=204, tags=["Knowledge Base"])
 async def delete_kb_document(
     kb_id: str,
     filename: str,
@@ -1521,14 +1239,7 @@ async def delete_kb_document(
     """Delete a document and all its chunks from the knowledge base by filename."""
     owner_id = _require_write_access(db, current_user)
     if not filename or len(filename) > 255:
-        raise HTTPException(status_code=400, detail="Invalid filename.")
+        raise _bad_request("Invalid filename.")
     kb = get_owned_kb_or_404(kb_id, current_user, db)
     doc = crud.get_owned_document_by_filename(db, kb.id, owner_id, filename)
-    _purge_document(
-        db,
-        kb=kb,
-        filename=filename,
-        doc=doc,
-        user_id=current_user.id,
-        ip_addr=get_client_ip(request),
-    )
+    _purge_document(db, kb, filename, doc, current_user, request)

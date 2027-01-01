@@ -10,6 +10,7 @@ import {
   StatusChip,
   SuccessBanner,
 } from '../components/Primitives';
+import { DocLimitTarget, SetDocLimitModal } from '../components/SetDocLimitModal';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export const KbOpsPage: React.FC = () => {
@@ -19,6 +20,7 @@ export const KbOpsPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [limitTarget, setLimitTarget] = useState<DocLimitTarget | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -97,7 +99,8 @@ export const KbOpsPage: React.FC = () => {
                 <th className="py-2">Tenant</th>
                 <th className="py-2">Env</th>
                 <th className="py-2">Status</th>
-                <th className="py-2 text-right">Docs / Chunks</th>
+                <th className="py-2 text-right">Docs / Limit</th>
+                <th className="py-2 text-right">Chunks</th>
                 <th className="py-2 text-right">Actions</th>
               </tr>
             </thead>
@@ -108,12 +111,31 @@ export const KbOpsPage: React.FC = () => {
                   <td className="py-2.5">{k.tenant_name}</td>
                   <td className="py-2.5"><StatusChip status={k.environment} /></td>
                   <td className="py-2.5"><StatusChip status={k.status} /></td>
-                  <td className="py-2.5 text-right font-mono">{k.doc_count} / {k.chunk_count}</td>
+                  <td className="py-2.5 text-right font-mono tabular-nums">
+                    {k.quota_doc_count ?? k.doc_count} / {k.max_documents ?? 3}
+                  </td>
+                  <td className="py-2.5 text-right font-mono tabular-nums">{k.chunk_count}</td>
                   <td className="py-2.5 text-right">
                     {canWrite('kb_ops') && (
-                      <ActionButton variant="info" onClick={() => triggerReindex(k.kb_id)}>
-                        Re-index (Blue/Green)
-                      </ActionButton>
+                      <div className="flex justify-end gap-1.5">
+                        <ActionButton
+                          variant="neutral"
+                          onClick={() =>
+                            setLimitTarget({
+                              kbId: k.kb_id,
+                              name: k.name,
+                              tenantName: k.tenant_name,
+                              currentLimit: k.max_documents ?? 3,
+                              usedDocs: k.quota_doc_count ?? k.doc_count,
+                            })
+                          }
+                        >
+                          Set Limit
+                        </ActionButton>
+                        <ActionButton variant="info" onClick={() => triggerReindex(k.kb_id)}>
+                          Re-index (Blue/Green)
+                        </ActionButton>
+                      </div>
                     )}
                   </td>
                 </tr>
@@ -189,6 +211,15 @@ export const KbOpsPage: React.FC = () => {
           </Panel>
         </div>
       )}
+
+      <SetDocLimitModal
+        target={limitTarget}
+        onClose={() => setLimitTarget(null)}
+        onSaved={async (_kbId, newLimit) => {
+          setNotice(`Document upload limit updated to ${newLimit}.`);
+          await load();
+        }}
+      />
     </div>
   );
 };

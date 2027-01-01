@@ -150,7 +150,9 @@ export const KBListView: React.FC<{
                     <EnvironmentBadge environment={kb.environment} />
                   </div>
                 </td>
-                <td className="px-4 py-3.5 text-right font-mono tabular-nums">{kb.document_count}</td>
+                <td className="px-4 py-3.5 text-right font-mono tabular-nums">
+                  {kb.quota_document_count ?? kb.document_count} / {kb.max_documents ?? 3}
+                </td>
                 <td className="px-4 py-3.5 text-right font-mono tabular-nums">{kb.chunk_count}</td>
                 <td className="px-4 py-3.5">
                   <KBStateBadge kb={kb} kbsCount={kbs.length} />

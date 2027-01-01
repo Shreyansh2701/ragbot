@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import threading
 from contextlib import asynccontextmanager
+from multiprocessing import util as mp_util
 from typing import TYPE_CHECKING, Optional
 
 from app.core.config import PROJECT_ROOT, settings
@@ -74,6 +75,7 @@ async def lifespan(app: FastAPI):
 
     logger.info("Startup complete.")
     yield
+    mp_util._run_finalizers(0)
 
 
 def create_app() -> FastAPI:

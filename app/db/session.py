@@ -135,6 +135,7 @@ def ensure_schema_compatible(target_engine: Engine | None = None) -> None:
         "knowledge_bases": {
             "environment": "VARCHAR(10) NOT NULL DEFAULT 'test'",
             "pipeline_settings": "TEXT",
+            "max_documents": "INTEGER NOT NULL DEFAULT 3",
             "updated_at": dt_type,
         },
         "widget_keys": {

@@ -32,9 +32,6 @@ dependencies = [
 
 [project.scripts]
 globalchatbot-server = "app.main:main"
-globalchatbot-ingest = "app.cli.ingest:main"
-globalchatbot-setup-collection = "app.cli.setup_collection:main"
-globalchatbot-migrate-legacy = "app.cli.migrate_legacy:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]
